@@ -683,12 +683,16 @@ class CableManager:
         """
         from ..dialogs.cable_dialog import CablePickerDialog
         from ..models.element_defs import NASTAVAK_DEF, ELEMENT_DEFS
+        from ..utils.legacy_bridge import is_name_like
 
-        # Collect selections from all element layers (+ Poles + Manholes)
+        # Collect selections from all element layers (+ Poles + Manholes), also
+        # under a name the schema takes for one of them, such as "Patch Panel"
+        # or "Nastavci", where find_layer_like puts a new element (WP5-FU-37)
         relevant_names = [NASTAVAK_DEF['name']] + [d['name'] for d in ELEMENT_DEFS] + ['Poles', 'Stubovi', 'OKNA', 'Manholes']
         selected = []
         for lyr in QgsProject.instance().mapLayers().values():
-            if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and lyr.name() in relevant_names:
+            is_point = isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry
+            if is_point and is_name_like(lyr.name(), relevant_names):
                 feats = lyr.selectedFeatures()
                 for f in feats:
                     selected.append((lyr, f))

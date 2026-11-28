@@ -48,7 +48,8 @@ from fiberq.utils import routing
 from fiberq.utils.compat import FieldType, new_field
 from fiberq.utils.measure import distance_area
 
-#: 6 screen pixels at 0.5 map units per pixel: the tolerance lay cable passes (core/cable_manager.py:948).
+#: 6 screen pixels at 0.5 map units per pixel: the tolerance lay cable passes (CableManager.lay_cable's joined-routes
+#: fallback, mapUnitsPerPixel() * 6).
 TOL = 3.0
 
 #: The T junction: a west arm, an east arm and a stem north from (60, 0), each its own route.

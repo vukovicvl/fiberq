@@ -270,6 +270,73 @@ def _apply_objects_field_aliases(layer):
     apply_objects_field_aliases(layer)
 
 
+def is_name_like(name, names) -> bool:
+    """True when ``name`` is one of ``names``, or a name the schema takes for
+    the same layer as one of them (``models.schema.canonical_layer_name``:
+    "Nastavci" for Joint Closures, "Patch Panel" for Patch panel).
+
+    WP5-FU-37. :func:`find_layer_like` puts a new or moved element into a
+    layer under such a name, so the checks that ask whether a layer holds
+    elements (Lay cable's two ends, Change element type, Smart selection,
+    Draw route's snapping) take it as well. A name the schema takes for a
+    layer outside ``names`` (an optical slack or fiber break layer) is still
+    refused.
+    """
+    if name in names:
+        return True
+    from ..models.schema import canonical_layer_name
+    canonical = canonical_layer_name(name)
+    return canonical is not None and any(canonical_layer_name(other) == canonical for other in names)
+
+
+def _keeps_its_features(layer) -> bool:
+    """True when ``layer`` is saved in a file or a database whose provider can
+    add features: not a memory layer, and not one its provider cannot write
+    (delimited text, a file without write permission). A layer the project
+    only flags read-only still counts: writing into it is refused with a
+    message, so nothing is lost."""
+    if layer.providerType() == "memory":
+        return False
+    provider = layer.dataProvider()
+    return provider is not None and bool(provider.capabilities() & provider.Capability.AddFeatures)
+
+
+def find_layer_like(name: str, geometry_type):
+    """The project's layer of ``geometry_type`` that holds what ``name`` names, or None.
+
+    WP5-FU-37. The layer named ``name``, or one under a name the schema takes
+    for the same layer (``models.schema.canonical_layer_name``: "Nastavci" for
+    Joint Closures, "Patch Panel" for Patch panel, "Service area" and "Rejon"
+    for Service Area, "Objekti" for Objects). The geometry is matched by type,
+    as every other ensure function matches it, so polygons with Z or M, or
+    curved ones, are polygons too. When several qualify, a layer saved in a
+    file or a database whose provider can add features comes first, then the
+    layer named ``name``, then the order of ``QgsProject.mapLayers()``.
+
+    The ensure functions and the placement tool looked for exact names (and
+    the Objects functions for four polygon types), although Place Joint
+    Closure, validation and the interchange format read these layers through
+    the schema. A project holding the type under such a name got a second,
+    memory layer beside it; Change element type then moved the element into
+    that memory layer, out of the project's file. A project saved after that
+    keeps the memory layer, empty, beside its own: an exact name alone would
+    keep choosing it.
+    """
+    from ..models.schema import canonical_layer_name
+    canonical = canonical_layer_name(name)
+    best, best_rank = None, None
+    for layer in QgsProject.instance().mapLayers().values():
+        if not isinstance(layer, QgsVectorLayer) or layer.geometryType() != geometry_type:
+            continue
+        exact = layer.name() == name
+        if not exact and (canonical is None or canonical_layer_name(layer.name()) != canonical):
+            continue
+        rank = (not _keeps_its_features(layer), not exact)
+        if best is None or rank < best_rank:
+            best, best_rank = layer, rank
+    return best
+
+
 def _ensure_region_layer(core):
     """
     Ensure a polygon layer for service areas exists.
@@ -279,27 +346,20 @@ def _ensure_region_layer(core):
     try:
         proj = QgsProject.instance()
 
-        # 1) Find existing layer (either 'Rejon' or 'Service Area')
-        for lyr in proj.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry  # noqa: W503
-                    and lyr.name() in ('Rejon', 'Service Area')  # noqa: W503
-                ):
-                    # If old name 'Rejon', rename so user sees 'Service Area'
-                    if lyr.name() == 'Rejon':
-                        try:
-                            lyr.setName('Service Area')
-                        except Exception as e:
-                            logger.debug(f"Error in _ensure_region_layer: {e}")
-                    # False where the column cannot be added (reason logged).
-                    from .uuid_utils import ensure_uuid_field
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Skipping layer while ensuring region layer: {e}")
-                continue
+        # 1) Find existing layer: 'Service Area', or a name the schema takes
+        #    for it ('Service area', 'Rejon'), as a polygon layer (WP5-FU-37)
+        lyr = find_layer_like('Service Area', QgsWkbTypes.GeometryType.PolygonGeometry)
+        if lyr is not None:
+            # If old name 'Rejon', rename so user sees 'Service Area'
+            if lyr.name() == 'Rejon':
+                try:
+                    lyr.setName('Service Area')
+                except Exception as e:
+                    logger.debug(f"Error in _ensure_region_layer: {e}")
+            # False where the column cannot be added (reason logged).
+            from .uuid_utils import ensure_uuid_field
+            ensure_uuid_field(lyr)
+            return lyr
 
         # 2) If doesn't exist – create new layer named 'Service Area'
         crs = proj.crs().authid() if proj and proj.crs().isValid() else 'EPSG:3857'
@@ -342,27 +402,16 @@ def _ensure_objects_layer(core):
     try:
         prj = QgsProject.instance()
 
-        # 1) If layer exists - accept both "Objekti" and "Objects"
-        for lyr in prj.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.wkbType() in (  # noqa: W503
-                        QgsWkbTypes.Type.Polygon,
-                        QgsWkbTypes.Type.MultiPolygon,
-                        QgsWkbTypes.Type.PolygonZM,
-                        QgsWkbTypes.Type.MultiPolygonZM,
-                    )
-                    and lyr.name() in ("Objekti", "Objects")  # noqa: W503
-                ):
-                    _apply_objects_field_aliases(lyr)
-                    _set_objects_layer_alias(lyr)
-                    # False where the column cannot be added (reason logged).
-                    from .uuid_utils import ensure_uuid_field
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Error in _ensure_objects_layer: {e}")
+        # 1) If layer exists - "Objects", or a name the schema takes for it
+        #    ("Objekti"), with polygons of any kind (WP5-FU-37)
+        lyr = find_layer_like("Objects", QgsWkbTypes.GeometryType.PolygonGeometry)
+        if lyr is not None:
+            _apply_objects_field_aliases(lyr)
+            _set_objects_layer_alias(lyr)
+            # False where the column cannot be added (reason logged).
+            from .uuid_utils import ensure_uuid_field
+            ensure_uuid_field(lyr)
+            return lyr
 
         # 2) If doesn't exist – create new layer named "Objects"
         crs = core.iface.mapCanvas().mapSettings().destinationCrs().authid()

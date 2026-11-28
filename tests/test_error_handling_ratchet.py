@@ -548,7 +548,11 @@ ALLOWED_WRITES = {
 #: project-open identity backfill are logged at warning or gone. Q19 took
 #: one: initGui's handler around its call to ``_ensure_global_shortcuts``, a
 #: method gone since v1.2.2 that raised at every start, went with the call.
-SILENCE_CEILING = 661
+#: WP5-FU-37 took five: the per-layer handlers of the five loops that looked
+#: for a layer by exact name (the element, region and objects lookups of
+#: layer_manager, and legacy_bridge's region and objects copies), which went
+#: with the loops when legacy_bridge.find_layer_like replaced them.
+SILENCE_CEILING = 656
 
 
 # ---------------------------------------------------------------------------

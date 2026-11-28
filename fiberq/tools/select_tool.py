@@ -16,7 +16,7 @@ from qgis.core import (
 from qgis.gui import QgsMapTool, QgsVertexMarker
 
 # Import from legacy bridge for compatibility
-from ..utils.legacy_bridge import ELEMENT_DEFS, NASTAVAK_DEF
+from ..utils.legacy_bridge import ELEMENT_DEFS, NASTAVAK_DEF, is_name_like
 
 # Phase 5.2: Logging
 from ..utils.logger import get_logger
@@ -58,29 +58,32 @@ class SmartMultiSelectTool(QgsMapTool):
         100 - other
         """
         try:
-            name = (lyr.name() or "").lower()
+            raw_name = lyr.name() or ""
+            name = raw_name.lower()
             gtype = lyr.geometryType()
         except Exception:
             return 100
 
-        # 1) elements + joint closures (highest priority)
+        # 1) elements + joint closures (highest priority), also under a name
+        #    the schema takes for one of them, such as "Nastavci", where
+        #    find_layer_like puts a new element (WP5-FU-37)
         element_names = set()
         try:
             try:
-                element_names.add(NASTAVAK_DEF.get('name', 'Nastavci').lower())
+                element_names.add(NASTAVAK_DEF.get('name', 'Nastavci'))
             except Exception:
-                element_names.add('nastavci')
+                element_names.add('Nastavci')
             try:
                 for d in ELEMENT_DEFS:
                     nm = d.get('name')
                     if nm:
-                        element_names.add(nm.lower())
+                        element_names.add(nm)
             except Exception as e:
                 logger.debug(f"Error in SmartMultiSelectTool._layer_priority: {e}")
         except Exception as e:
             logger.debug(f"Error in SmartMultiSelectTool._layer_priority: {e}")
 
-        if name in element_names:
+        if name in {n.lower() for n in element_names} or is_name_like(raw_name, element_names):
             return 0
 
         # 2) poles / manholes
@@ -297,7 +300,10 @@ class SmartMultiSelectTool(QgsMapTool):
                     gtype = lyr.geometryType()
 
                     if gtype == QgsWkbTypes.GeometryType.PointGeometry:
-                        if name in valid_point_names or lname in low_point:
+                        # Also under a name the schema takes for one of them,
+                        # such as "Nastavci", where find_layer_like puts a new
+                        # element (WP5-FU-37)
+                        if is_name_like(name, valid_point_names) or lname in low_point:
                             layers.append(lyr)
                     elif gtype == QgsWkbTypes.GeometryType.LineGeometry:
                         if name in valid_line_names or lname in low_line:
