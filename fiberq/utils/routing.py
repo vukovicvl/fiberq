@@ -5,11 +5,12 @@ This module contains path finding algorithms for routing cables
 and other network elements across the route network.
 
 The algorithms support:
-- BFS-based shortest path finding on network graphs
+- shortest path finding on the network's vertex graph (A*, by distance)
 - Virtual merging of disconnected route segments
 - Handling of both simple and multi-part geometries
 """
 
+import heapq
 import math
 from typing import Optional, List, Dict, Tuple, Set
 from collections import defaultdict, deque
@@ -84,17 +85,19 @@ def _process_line_part(
     if len(line_points) < 2:
         return
 
-    # Add all vertices
-    for i, pt in enumerate(line_points):
+    # Add all vertices. Each is keyed once: the segments below reuse the keys,
+    # where they used to key every vertex again, twice for an inner one (the
+    # same keys, a fifth of the graph build on the benchmark city, WP5-FU-31).
+    keys = []
+    for pt in line_points:
         point = QgsPointXY(pt)
         key = fuzzy_key(point, tolerance)
         if key not in key_to_point:
             key_to_point[key] = point
+        keys.append(key)
 
     # Add segments
-    for i in range(len(line_points) - 1):
-        u_key = fuzzy_key(QgsPointXY(line_points[i]), tolerance)
-        v_key = fuzzy_key(QgsPointXY(line_points[i + 1]), tolerance)
+    for u_key, v_key in zip(keys, keys[1:]):
         if u_key != v_key:
             segments.append((u_key, v_key))
 
@@ -132,7 +135,10 @@ def find_path_bfs(
     end_key: Tuple[int, int]
 ) -> Optional[List[Tuple[int, int]]]:
     """
-    Find shortest path using Breadth-First Search.
+    Find the path of fewest segments using Breadth-First Search.
+
+    Not the shortest path in distance: ``build_path_across_network`` uses
+    :func:`find_shortest_path` for that (WP5-FU-31).
 
     Args:
         adj: Adjacency list mapping vertex keys to neighbors
@@ -171,6 +177,83 @@ def find_path_bfs(
         path_keys.append(current)
         current = parent[current]
 
+    path_keys.reverse()
+    return path_keys
+
+
+def find_shortest_path(
+    adj: Dict[Tuple[int, int], List[Tuple[int, int]]],
+    key_to_point: Dict[Tuple[int, int], QgsPointXY],
+    start_key: Tuple[int, int],
+    end_key: Tuple[int, int]
+) -> Optional[List[Tuple[int, int]]]:
+    """The shortest path from ``start_key`` to ``end_key``, in map units (WP5-FU-31).
+
+    Each edge weighs the planar distance between the points that stand for its
+    two cells (``key_to_point``), the points the path is drawn through, so the
+    path is the shortest line the caller can draw. Breadth first
+    (:func:`find_path_bfs`) took the path of fewest segments instead: a cable
+    along a street of two long segments rather than the short one of four,
+    about four times too long in the repro.
+
+    A* search: Dijkstra's, ordered by the distance walked plus the straight
+    line still to go. The straight line is never longer than any path the
+    graph holds, from any cell, so the first time the end is taken off the
+    heap its path is a shortest one, as Dijkstra's would be; the search only
+    reads fewer cells to get there (on the benchmark city, 13% to 47% of the
+    cells Dijkstra's reads between two random streets, about 80% from one
+    corner of the city to the other; measured). Deterministic: the heap breaks a
+    tie by the order the cells were reached, and a cell keeps the first parent
+    that reached it at its shortest distance, so between equally short paths
+    the order the routes are read decides, as it did for the breadth-first
+    search.
+
+    Returns:
+        The path's cell keys, start first, or None when ``end_key`` cannot be
+        reached. ``[start_key]`` when the two are one cell.
+    """
+    if start_key == end_key:
+        return [start_key]
+
+    goal = key_to_point[end_key]
+    goal_x, goal_y = goal.x(), goal.y()
+    start = key_to_point[start_key]
+    dist: Dict[Tuple[int, int], float] = {start_key: 0.0}
+    parent: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {start_key: None}
+    done: Set[Tuple[int, int]] = set()
+    heap = [(math.hypot(start.x() - goal_x, start.y() - goal_y), 0, start_key)]
+    pushed = 1
+
+    while heap:
+        _estimate, _order, current = heapq.heappop(heap)
+        if current in done:
+            continue
+        if current == end_key:
+            break
+        done.add(current)
+        walked = dist[current]
+        here = key_to_point[current]
+        x, y = here.x(), here.y()
+        for neighbor in adj.get(current, []):
+            if neighbor in done:
+                continue
+            there = key_to_point[neighbor]
+            nx, ny = there.x(), there.y()
+            nd = walked + math.hypot(nx - x, ny - y)
+            if nd < dist.get(neighbor, math.inf):
+                dist[neighbor] = nd
+                parent[neighbor] = current
+                heapq.heappush(heap, (nd + math.hypot(nx - goal_x, ny - goal_y), pushed, neighbor))
+                pushed += 1
+
+    if end_key not in parent:
+        return None
+
+    path_keys = []
+    current = end_key
+    while current is not None:
+        path_keys.append(current)
+        current = parent[current]
     path_keys.reverse()
     return path_keys
 
@@ -252,7 +335,8 @@ def build_path_across_network(
     Find a path across the network including all intermediate vertices.
 
     Routes through ALL vertices (including breakpoints) without
-    physically merging features. Uses BFS for shortest path finding.
+    physically merging features. The path is the shortest in map units
+    (:func:`find_shortest_path`, WP5-FU-31).
 
     Args:
         layer: Route layer to path through
@@ -280,13 +364,13 @@ def build_path_across_network(
 
         # Build adjacency list and find path
         adj = build_adjacency_list(segments)
-        path_keys = find_path_bfs(adj, start_key, end_key)
+        path_keys = find_shortest_path(adj, key_to_point, start_key, end_key)
 
         if path_keys is None:
             return None
 
         # WP5-FU-33: a path needs two points. When both points are nearest one
-        # vertex, find_path_bfs answers that key alone, and Lay cable and the
+        # vertex, the search answers that key alone, and Lay cable and the
         # Pipe tool wrote the path as a line of one vertex and length 0. GEOS
         # cannot measure such a line, so with the cable layer in an open edit
         # session FiberQ Undo took the newest saved cable for the new one, and
