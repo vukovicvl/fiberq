@@ -41,6 +41,7 @@ from qgis.core import (
 # Phase 5.2: Logging
 from . import interchange_fields as fm
 from ..i18n import safe_format
+from ..models.schema import total_fibers_of
 from ..utils.errors import OperationErrors, add_columns, check_commit, describe
 from ..utils.geometry import line_parts
 from ..utils.logger import get_logger
@@ -771,7 +772,9 @@ class CableManager:
         konstr_bez_metalnih = vals["konstr_bez_metalnih"]
         # Phase 0.3: Fiber schema for FiberQ Designer
         fibers_per_tube = vals.get("fibers_per_tube", 0)
-        total_fibers = vals.get("total_fibers", 0)
+        # WP5-FU-57: tubes x fibers per tube, or Number of fibers when that is
+        # 0, whatever the picker computed (the rule is the schema's).
+        total_fibers = total_fibers_of(broj_cevcica, fibers_per_tube, broj_vlakana)
         color_standard = vals.get("color_standard", "")
 
         # Select cable layer

@@ -188,7 +188,7 @@ Element types: `cable.aerial`, `cable.underground`
 | `slack_m` | `slack_m` | real | m | same name on both sides |
 | `total_length_m` | `total_len_m` | real | m | — |
 | `fibers_per_tube` | `fibers_per_tube` | integer | — | same name on both sides |
-| `total_fibers` | `total_fibers` | integer | — | same name on both sides |
+| `total_fibers` | `total_fibers` | integer | — | `tube_count` × `fibers_per_tube` when that product is above 0, otherwise `fiber_count` (`broj_vlakana`); in every row, 0 or NULL means not given: use `fiber_count` (rows written before 1.8.0 hold 0 where `fibers_per_tube` was left at 0); same name on both sides |
 | `color_standard` | `color_standard` | text | — | same name on both sides |
 | `branch_index` | `branch_index` | integer | — | **on demand** — created only when a feature needs it, so a layer may not carry this column; same name on both sides |
 | `fiberq_uuid` | `fiberq_uuid` | text | — | identity, never renamed |

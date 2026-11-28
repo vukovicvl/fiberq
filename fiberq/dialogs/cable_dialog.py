@@ -13,6 +13,7 @@ from .base import (
 )
 
 # Phase 5.2: Logging
+from ..models.schema import total_fibers_of
 from ..utils.logger import get_logger
 logger = get_logger(__name__)
 
@@ -121,7 +122,7 @@ class CablePickerDialog(QDialog):
 
         self.lbl_total_fibers = QLabel("0")
         self.lbl_total_fibers.setStyleSheet("font-weight: bold; color: #1a56db;")
-        self.lbl_total_fibers.setToolTip("Computed: tubes × fibers per tube")
+        self.lbl_total_fibers.setToolTip("Computed: tubes × fibers per tube, or Number of fibers when that is 0")
 
         self.cb_color_standard = QComboBox()
         self.cb_color_standard.addItems([
@@ -137,7 +138,6 @@ class CablePickerDialog(QDialog):
             tubes = self.sb_cevcice.value()
             fpt = self.sb_fibers_per_tube.value()
             total = tubes * fpt
-            self.lbl_total_fibers.setText(str(total))
             # Sync the legacy "Number of fibers" field to the computed total until
             # the user manually overrides it. blockSignals so our own setValue does
             # not trip the manual-edit flag.
@@ -145,9 +145,16 @@ class CablePickerDialog(QDialog):
                 self.sb_vlakna.blockSignals(True)
                 self.sb_vlakna.setValue(total)
                 self.sb_vlakna.blockSignals(False)
+            # The rule OK applies (WP5-FU-57), here to the counts typed in the
+            # dialog: the product, or Number of fibers when the product is 0.
+            # OK also takes the counts from the Cable type text where they are
+            # 0 ("2x12", "12F"), and estimates the tubes where Number of tubes
+            # is 0 (values()), so it can save another value.
+            self.lbl_total_fibers.setText(str(total_fibers_of(tubes, fpt, self.sb_vlakna.value())))
 
         self.sb_cevcice.valueChanged.connect(lambda _: _recompute_total())
         self.sb_fibers_per_tube.valueChanged.connect(lambda _: _recompute_total())
+        self.sb_vlakna.valueChanged.connect(lambda _: _recompute_total())
 
         # Detail fields
         self.le_tip_kabla = QLineEdit()
@@ -351,7 +358,9 @@ class CablePickerDialog(QDialog):
             "konstr_bez_metalnih": 1 if self.ch_bez_metalnih.isChecked() else 0,
             # Phase 0.3: Fiber schema for FiberQ Designer
             "fibers_per_tube": int(self.sb_fibers_per_tube.value()),
-            "total_fibers": broj_cevcica * int(self.sb_fibers_per_tube.value()),
+            # WP5-FU-57: tubes x fibers per tube, or Number of fibers when that
+            # is 0 (a 12-fibre cable laid with the defaults was saved with 0).
+            "total_fibers": total_fibers_of(broj_cevcica, self.sb_fibers_per_tube.value(), broj_vlakana),
             "color_standard": (self.cb_color_standard.currentText() or "").strip(),
         }
 

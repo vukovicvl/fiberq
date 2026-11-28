@@ -39,3 +39,20 @@ def test_every_cable_type_the_dialog_offers_is_one_the_form_lists(qgis_app):
         offered |= {dlg.cb_tip.itemData(i) for i in range(dlg.cb_tip.count())}
     assert offered, "premise: the dialog offers cable types"
     assert offered <= set(CABLE_TYPE_VALUE_MAP.values()), offered
+
+
+def test_total_fibers_falls_back_to_the_number_of_fibers(qgis_app):
+    """WP5-FU-57: with Fibers per tube left at 0, a 12-fibre cable was saved with Total fibers 0. The product of
+    tubes and fibers per tube stands when it is above 0, Number of fibers otherwise, in the label and in what OK
+    saves; Number of tubes is still estimated from Number of fibers on OK (1 for up to 12)."""
+    from fiberq.dialogs.cable_dialog import CablePickerDialog
+    dlg = CablePickerDialog()
+    dlg.sb_vlakna.setValue(12)
+    assert dlg.lbl_total_fibers.text() == "12"
+    vals = dlg.values()
+    assert (vals["broj_vlakana"], vals["broj_cevcica"], vals["fibers_per_tube"], vals["total_fibers"]) == (
+        12, 1, 0, 12)
+    dlg.sb_cevcice.setValue(2)
+    dlg.sb_fibers_per_tube.setValue(12)
+    assert dlg.lbl_total_fibers.text() == "24"
+    assert dlg.values()["total_fibers"] == 24
