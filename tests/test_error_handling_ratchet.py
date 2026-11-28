@@ -432,6 +432,11 @@ CRITICAL = {
         "add_and_save",
         "add_columns",
         "check_commit",
+        # WP5-FU-11, unclaimed: the commit that hands each new feature the fid
+        # it was saved under, which FiberQ Undo records instead of a guess.
+        "commit_and_take_ids",
+        "_take_saved_ids",
+        "_same_feature",
     }),
     # Q14, unclaimed: the restyle's rewrite of the old cable types.
     "fiberq/utils/field_aliases.py": frozenset({
@@ -875,8 +880,11 @@ def test_d_package_wide_silence_does_not_grow():
 #: ExportManager._free_at_write, the free name looked at again before each
 #: layer's write, gone because that read of the file's whole schema, once a
 #: layer, made Save all 2% slower than v1.5.0 (the final benchmark's save_gpkg
-#: row). No R-row moved: Q18 is unclaimed.
-HARDENED_FUNCTIONS = 216
+#: row). No R-row moved: Q18 is unclaimed. Then three, unclaimed (WP5-FU-11):
+#: utils.errors.commit_and_take_ids and its _take_saved_ids and _same_feature,
+#: the commit that hands each new feature the fid it was saved under. No R-row
+#: moved.
+HARDENED_FUNCTIONS = 219
 HARDENED_FILES = 26
 
 

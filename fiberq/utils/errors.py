@@ -320,6 +320,79 @@ def check_commit(layer, errors, what=None) -> bool:
     return False
 
 
+def commit_and_take_ids(layer, features, errors, what=None) -> bool:
+    """:func:`check_commit`, after which each of ``features`` carries the fid it was saved under.
+
+    WP5-FU-11. ``addFeature`` gives a feature the id it has in the edit
+    buffer, a temporary negative one, and the commit saves it under another
+    that the feature object never learns. FiberQ Undo then looked the saved
+    feature up by its shape -- the newest within 1 mm of it -- and that can be
+    another feature: one that touches it and was saved later, a one-vertex
+    line GEOS measures as -1 from everything, a row an undo put back under its
+    old fid. Undoing the add then deleted that other feature.
+
+    The commit says which fid each add went to: ``committedFeaturesAdded``
+    lists the session's adds in the order they were added, which is their
+    temporary ids from the highest down, each with its new fid (measured the
+    same on QGIS 3.22, 3.40, 3.44, 4.0, 4.2 and 4.4, also when the user's own
+    adds were in the session first, and in a buffered transaction group). The
+    feature whose temporary id matches takes that fid, once its
+    ``fiberq_uuid`` -- or, on a layer without one, its geometry -- agrees. A
+    feature this cannot match keeps its temporary id, and the commit's answer
+    is :func:`check_commit`'s either way. In an automatic transaction group
+    ``addFeature`` writes at once and gives the saved fid itself, and nothing
+    here changes it.
+    """
+    try:
+        buffer = layer.editBuffer()
+        pending = sorted(buffer.addedFeatures(), reverse=True) if buffer is not None else []
+        signal = layer.committedFeaturesAdded
+    except (AttributeError, RuntimeError) as exc:
+        # Not a vector layer, or its C++ object is gone: check_commit says so.
+        logger.warning("could not watch the commit of %s for the saved ids: %s", what, describe(exc))
+        return check_commit(layer, errors, what)
+    saved = []
+
+    def took(_layer_id, added):
+        saved.extend(added)
+
+    signal.connect(took)
+    try:
+        committed = check_commit(layer, errors, what)
+    finally:
+        signal.disconnect(took)
+    if committed:
+        _take_saved_ids(features, pending, saved)
+    return committed
+
+
+def _take_saved_ids(features, pending, saved) -> None:
+    """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``."""
+    if len(saved) != len(pending):
+        # In an automatic transaction group nothing is listed, and each
+        # feature already carries its saved fid: nothing to say then.
+        if any(feature.id() < 0 for feature in features):
+            logger.warning("a commit saved %d new features where its session held %d; the undo record looks "
+                           "them up", len(saved), len(pending))
+        return
+    by_temporary_id = dict(zip(pending, saved))
+    for feature in features:
+        row = by_temporary_id.get(feature.id())
+        if row is not None and _same_feature(feature, row):
+            feature.setId(row.id())
+
+
+def _same_feature(feature, row) -> bool:
+    """True when ``row``, as the commit saved it, is ``feature``: the same uuid, else the same geometry."""
+    from .compat import geometries_equal
+    name = "fiberq_uuid"
+    if feature.fields().indexOf(name) != -1 and row.fields().indexOf(name) != -1:
+        mine = feature[name]
+        if isinstance(mine, str) and mine:
+            return row[name] == mine
+    return geometries_equal(feature.geometry(), row.geometry())
+
+
 #: The sentence for columns that could not be added. Held as a constant
 #: because it is used twice: as the source pylupdate6 extracts and as
 #: safe_format's fallback if a translator renames a placeholder.
@@ -460,8 +533,9 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
 
     Args:
         layer: The vector layer the features go into.
-        features: The new :class:`QgsFeature` objects. ``addFeature`` gives each
-            the id it has in the edit buffer, which the undo manager reads.
+        features: The new :class:`QgsFeature` objects. Each carries the fid it
+            was saved under when the commit says (:func:`commit_and_take_ids`),
+            else its id in the edit buffer; the undo manager reads it.
         errors: The :class:`OperationErrors` collecting this operation.
         what: What to call the layer in the message. Defaults to its own name.
         save_open_session: See above.
@@ -489,8 +563,8 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
         return False
     if was_editing and not save_open_session:
         return True
-    return check_commit(layer, errors, what)
+    return commit_and_take_ids(layer, features, errors, what)
 
 
-__all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'describe',
+__all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',
            'report_error']
