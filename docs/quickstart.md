@@ -1,0 +1,72 @@
+# FiberQ 1.7.0 quickstart
+
+A first FTTH design in eleven steps: four manholes in a row, the route through them, an ODF and an
+OTB, one cable with its slack loops, then the check and the outputs. It takes about fifteen minutes.
+The [user guide](user-guide.md) explains every tool in full.
+
+**1. Install FiberQ.** In QGIS 3.22 or later, open **Plugins → Manage and Install Plugins…**, search
+for **FiberQ** and click **Install Plugin**.
+*You will see* the **FiberQ Toolbar** and the shorter **FiberQ Quick** toolbar.
+
+**2. Start a project in metres.** Choose **Project → New**, then **Project → Properties…**. Under
+**CRS**, pick a projected system in metres for your area (your national grid or a UTM zone). Under
+**General**, choose an ellipsoid. Save the project in a new folder (**Project → Save**).
+*You will see* the coordinate system's code in the bottom right corner of QGIS.
+
+**3. Keep your layers.** Click **Auto save to GeoPackage** on the FiberQ Toolbar and accept the
+suggested `Telecom.gpkg`.
+*You will see* "Autosave on GeoPackage." in the message bar. Every layer FiberQ creates from now on
+is saved in that file.
+
+**4. Place four manholes.** Open **Ducting → Placing manholes**. Pick **Standard cable manhole** and
+click OK. Type `1` as the **Manhole ID**, leave **Auto-increment** ticked and click OK. Click four
+times on the map, in a row from left to right, then press Esc.
+*You will see* four manholes labelled MH 1 to MH 4, and "Manhole placed: …" after each click.
+
+**5. Build the route.** Open **Selection → Smart selection (Multiple Layers)** and click the four
+manholes, then press Esc. Open **Routing → Create route**, pick **Underground** and click OK.
+*You will see* "Route has been created!" with the route's length, and a dashed line through the four
+manholes.
+
+**6. Place an ODF and an OTB.** Open **Placing elements → Place ODF** and click on MH 1: the element
+snaps onto it. Type the name `ODF 1`, click OK, click OK again on "Element placed!", then press Esc.
+In the same way, use **Place OTB** on MH 4 with the name `OTB 1`.
+*You will see* the two symbols with their names on MH 1 and MH 4.
+
+**7. Lay a cable.** Open **Selection → Clear selection**, then **Selection → Smart selection
+(Multiple Layers)**, click ODF 1 and OTB 1, and press Esc. Open **Cable laying → Underground →
+Distribution**. In **Cable parameters**, set **Number of tubes** to 2 and **Fibers per tube** to 12,
+and click OK.
+*You will see* "Cable has been laid along the route!" and a red dashed cable along the route.
+
+**8. Add the slack loops.** Open **Selection → Clear selection**. In the Layers panel, click
+**Underground cables**, then choose QGIS's **Edit → Select → Select Feature(s)** and click the cable.
+Open **Optical slacks → Generate terminal slacks at the ends of selected cables**.
+*You will see* "Created 2 slacks." The cable's label now shows its length plus 40 m of slack.
+
+**9. Check the design.** Click **Validate project**.
+*You will see* the **FiberQ validation** panel with the findings, and a headline in the message bar.
+Double-click a finding to go to it, fix it, and click **Re-run**. **Export report…** saves the
+result as an HTML report.
+
+**10. Produce the outputs.** Click **BOM report (XLSX/CSV)** to see the bill of materials, and
+**Export (.xlsx / .csv)** to save it. Click **Optical schematic view** to see the network as a
+diagram, and **PNG** to save it as a picture.
+*You will see* one row per layer in the bill of materials, and ODF 1 linked to OTB 1 in the
+schematic.
+
+**11. Save.** Choose **Project → Save**.
+*You will see* no question about unsaved layers when you close QGIS, because the layers are in
+`Telecom.gpkg`.
+
+What next: the [user guide](user-guide.md) covers poles and aerial cables, ducts, joint closures,
+optical relations, buildings, service areas, and the interchange bundle that takes a design to
+another tool.
+
+---
+
+*FiberQ is free software under the GPL-3.0-or-later licence. Source, issues and releases:
+<https://github.com/vukovicvl/fiberq>.*
+
+*This quickstart was developed with support from the [NLnet](https://nlnet.nl) NGI Zero Commons
+Fund.*

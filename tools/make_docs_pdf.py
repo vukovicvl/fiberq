@@ -27,6 +27,8 @@ OUT = ROOT / "dist" / "docs"
 #: The documents published on the website, in reading order. Anything not
 #: listed here is internal or generated, and is not offered as a download.
 PUBLISHED = [
+    "user-guide.md",
+    "quickstart.md",
     "interchange-guide.md",
     "interchange-format.md",
     "interchange-mapping.md",
@@ -42,6 +44,8 @@ PUBLISHED = [
 #: the links are already out in payment requests and release notes -- so the
 #: renaming happens here, once, rather than by hand on every upload.
 WEB_NAMES = {
+    "user-guide": "FiberQ-User-Guide",
+    "quickstart": "FiberQ-Quickstart",
     "interchange-guide": "FiberQ-Interchange-Guide",
     "interchange-format": "FiberQ-Interchange-Format-Specification",
     "interchange-mapping": "FiberQ-Interchange-Field-Mapping",
