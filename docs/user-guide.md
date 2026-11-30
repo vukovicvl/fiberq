@@ -57,13 +57,13 @@ window.
   menus: Cable laying, Routing, Placing elements, Ducting, Selection, Optical slacks, Drawings,
   Drawing object and Export selected. On a narrow screen, the last buttons sit behind the toolbar's
   » arrow.
-- **FiberQ Quick**, a short toolbar with the most used tools. Show or hide it with **Settings →
-  Show Quick Toolbar** or with **View → Toolbars → FiberQ Quick**.
+- **FiberQ Quick**, a short toolbar with the most used tools. Show or hide it with **Show Quick
+  Toolbar** in FiberQ's **Settings** (2.4), or with **View → Toolbars → FiberQ Quick**.
 - **Plugins → FiberQ**, a menu with Help / About, Publish to PostGIS, Cut infrastructure, Validate
   project, Recalculate lengths…, Export interchange bundle…, Import interchange bundle… and
   Settings. Recalculate lengths… and the two interchange commands are only in this menu.
-- A FiberQ label in the status bar. After you have used a FiberQ tool, it shows which tool a double
-  press of the Space bar starts again ("Space×2 → …").
+- A FiberQ label in the status bar. After you have used a FiberQ tool, it names that tool
+  ("Space×2 → …").
 
 FiberQ adds nothing to your project when it starts. Each FiberQ layer is created the first time a
 tool needs it.
@@ -103,11 +103,13 @@ Keep every FiberQ layer in the project's coordinate system.
 
 ### 2.2 Keep your data: temporary layers and the GeoPackage
 
-New FiberQ layers are **temporary**: they live only in memory until you save them to a file. Pick
-one of two ways to keep them, before or right after your first placements.
+New FiberQ layers are **temporary**: they live only in memory until you save them to a file. Save
+the project in its own folder first (**Project → Save**), then pick one of two ways to keep the
+layers.
 
 **Auto save to GeoPackage** (a toggle on the FiberQ Toolbar). Turn it on and FiberQ asks once for a
-GeoPackage file (it suggests `Telecom.gpkg` in the project's folder). It writes every temporary
+GeoPackage file (it suggests `Telecom.gpkg` in the project's folder, or in your home folder if the project
+has never been saved). It writes every temporary
 layer into that file, makes the layer read from it, and then does the same for every new temporary
 layer the moment it appears. The message bar says "Autosave on GeoPackage."
 
@@ -121,6 +123,8 @@ the project into one GeoPackage you choose (it suggests `FiberQ_Project.gpkg`), 
 read from its copy, and stores FiberQ's project information in the same file. The message bar says
 "All layers saved to …".
 
+- It saves only the layers that exist when you click it. A layer FiberQ creates afterwards is
+  temporary again: click Save all again after new layers appear, or use Auto save.
 - It copies *all* vector layers, including PostGIS, WFS or shapefile layers, which from then on read
   from the copy instead of their original source.
 - If the file already has tables named like your layers that no layer of the project uses, FiberQ
@@ -166,7 +170,7 @@ the window to discard them.
 | Setting | What it does |
 |---|---|
 | Default Cable Type | Pre-fills **Cable type** in the cable dialog (Optical 12F to 144F). When you leave a cable's fibre and tube counts at 0, FiberQ fills them from this type. Saving the settings stores the type shown, even if you did not change it. |
-| Default Snapping Distance (px) | The snap radius of Add pole and Place Pole when QGIS snapping is off. Until you save the settings once, the tool uses 20 px. |
+| Default Snapping Distance (px) | The snap radius of Add pole and Place Pole when QGIS snapping is off. Until you save the settings once, the tool uses 20 px, although the field shows 15; saving stores the value shown. |
 | Show Quick Toolbar | Shows or hides FiberQ Quick, at once and at every start. |
 | Enable keyboard shortcuts | Off by default. Turns on single-letter keys for the FiberQ Quick tools (the letters in their tooltips). They can clash with QGIS's own keys and will change in a later version, so this guide uses the buttons. |
 | Default Slack Length, Enable automatic labels, Default Semantic Diagram Style | Not used in FiberQ 1.7.0. |
@@ -178,14 +182,15 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
 - **Undo (FiberQ)** removes the last feature that a FiberQ tool *added*: poles, manholes, routes made
   with Create route or Create a route manually, cables, joint closures and elements, slack loops
   (each generated loop counts as one step), pipes, buildings drawn with the three drawing tools, and
-  service areas drawn by hand. The message bar says, for example, "Undone: Added MH 3 (Manholes)".
+  service areas drawn by hand. The message bar says, for example, "Undone: Added 3 (Manholes)".
   FiberQ remembers up to 50 steps, for the current QGIS session.
 - **Redo (FiberQ)** puts back what Undo removed, until you add something new.
-- FiberQ Undo does **not** reverse changes or deletions: Delete selected, Merge selected routes,
+- FiberQ Undo reverses nothing else, additions included: Delete selected, Merge selected routes,
   Import route from file, Add breakpoint, Change route type, Route correction, Change element type,
   Move elements, Cut infrastructure, Fiber break, Import points, Create Service Area, Digitized
-  object, Relations, List of latent elements, Recalculate lengths… and Save all layers to GeoPackage.
-  Most of them save at once. Work carefully with them, or keep a copy of your data.
+  object, Import interchange bundle…, Relations, List of latent elements, Color catalog, the picture
+  and drawing commands, Recalculate lengths… and Save all layers to GeoPackage. Most of them save at
+  once. Work carefully with them, or keep a copy of your data.
 - Undoing a slack loop does not update its cable's total length; see section 4.9.
 
 Both buttons are on the FiberQ Toolbar; Undo (FiberQ) is also the last button of FiberQ Quick. Use
@@ -193,8 +198,9 @@ the buttons: their keys change in a later version.
 
 ### 2.6 Help / About
 
-**Help / About** shows FiberQ's version, the author's contact, the project's links and a link to
-support FiberQ. It holds no user help: this guide is the help.
+**Help / About** shows FiberQ's version, the author with an email link, a link to fiberq.net
+(labelled "Preview map URL"), a link to sponsor FiberQ and a short description. It holds no user
+help: this guide is the help.
 
 ---
 
@@ -208,9 +214,10 @@ manhole, a joint closure, an element, or a vertex of another route. That decides
 2. Find your area (Locator) and bring in what you already have: surveyed points with Import points,
    existing alignments with Import route from file (4.1, 4.2).
 3. Place the poles and manholes (4.3, 4.4).
-4. Build the routes through them, then run Route correction (4.5).
+4. Build the routes through them (4.5).
 5. Lay the ducts along the routes, if any (4.6).
-6. Place the optical elements on route vertices, each with a unique name (4.7).
+6. Place the optical elements on route vertices, each with a unique name (4.7), then run Route
+   correction (4.5).
 7. Lay the cables between pairs of elements (4.8), then add the slack loops (4.9).
 8. Group the cables into optical relations and mark pass-through elements (4.10).
 9. Draw the buildings and service areas (4.11, 4.12) and link pictures and drawings (4.13).
@@ -258,7 +265,8 @@ Route correction drop on the map.
 1. Choose **Routing → Import route from file** and pick a file: KML, KMZ, SHP, GPX, GeoJSON, DXF or
    DWG.
 2. Choose one route type for all the lines (see 4.5) and click OK.
-3. FiberQ reports how many routes it imported, named "Imported route 1", "Imported route 2" and so on.
+3. FiberQ reports how many routes it imported. They are named "Imported route N", where N continues
+   from the number of routes already in the layer.
 
 Every line in the file becomes its own route, reprojected to the project's coordinate system; all
 the folders of a KML are read. Only the geometry is imported. Imported lines are not attached to
@@ -294,7 +302,8 @@ Manhole** on FiberQ Quick are the same tool.
 2. **Enter manhole details** opens. Fill in the **Manhole ID** and the other fields: manhole type,
    category, location, address, status, installation year, description, dimensions and the detailed
    construction fields. With **Auto-increment** ticked (the default), type the first ID and FiberQ
-   numbers the following manholes for you.
+   numbers the following manholes for you. If that number or a higher one is already used, numbering
+   starts after the highest existing number; the message bar shows where it starts.
 3. Left-click on the map to place a manhole. Each click places one more, with the same details and
    the next number. The message bar says, for example, "Manhole placed: 1 — next: 2".
 4. Right-click or press Esc to stop.
@@ -303,8 +312,6 @@ Manhole** on FiberQ Quick are the same tool.
   not `MH 1`, or you get "MH MH 1".
 - With Auto-increment off, every manhole placed in one run gets the same ID.
 - The installation year starts at 2025; change it when it differs.
-- A double press of Space starts placing again without the two dialogs, and the numbering continues
-  after the highest existing number.
 
 ### 4.5 Routes
 
@@ -331,8 +338,9 @@ The route commands are in the **Routing** menu; Create Route is also on FiberQ Q
   selection can zigzag, so build such a network as several routes or draw it by hand.
 - Every selected pole and manhole is used, also those outside the view. Clear the selection first
   (Selection → Clear selection).
-- In 1.7.0, **Cancel** in the type dialog still creates the route, as Aerial. Delete it if you did not
-  want it.
+- In 1.7.0, **Cancel** in the route type dialog does not cancel, here and in Create a route
+  manually, Merge selected routes and Import route from file: the command goes ahead with the type
+  Aerial. Delete the result if you did not want it.
 - **Create Route** on FiberQ Quick acts at once on the current selection: clicking it twice makes two
   routes.
 
@@ -346,8 +354,8 @@ The route commands are in the **Routing** menu; Create Route is also on FiberQ Q
 A misplaced vertex cannot be removed while you draw: finish the route and fix it afterwards.
 Snapping to the midpoint of another route does not add a vertex to that route.
 
-**Merge selected routes** joins the selected routes into one route named "Merged route" and deletes
-the originals. Use it for routes that continue one another end to end. Routes that do not touch, or
+**Merge selected routes** asks for a route type, then joins the selected routes into one route named
+"Merged route" and deletes the originals (Cancel in the type dialog does not stop it). Use it for routes that continue one another end to end. Routes that do not touch, or
 that branch, are joined with invented straight segments, and the message names the largest gap. The
 merged route gets a new identity, and cables laid along the old routes are not changed.
 
@@ -356,7 +364,8 @@ split!" with the lengths of both parts. It adds no point feature. The halves are
 and "<name>_b", keep the route type and get new identities. The split falls on the nearest point of
 the route, not on a pole. Split routes this way rather than with QGIS's own Split Features tool,
 which gives both halves the same identity. A typical use: an element sits in the middle of a route
-segment, and a cable must end there.
+segment, and a cable must end there. The route must have a name: give an unnamed route (for
+example one drawn with QGIS's own tools) a name in the attribute table before you split it.
 
 **Change route type** sets the type of the selected routes. The dialog does not show the current
 type.
@@ -376,8 +385,8 @@ type.
   the route.
 - The window keeps the map locked while it is open. Close it to continue working.
 
-Each route command gives the Route layer a dashed line in a new random colour, so a custom style on
-that layer is lost.
+Every route command except Route correction gives the Route layer a dashed line in a new random
+colour, so a custom style on that layer is lost.
 
 ### 4.6 Ducts: PE pipes and transition pipes
 
@@ -385,7 +394,8 @@ that layer is lost.
 several, along the routes.
 
 1. Pick the capacity in **Place PE duct**: from a single duct (1x1) up to a 3x3 duct bank. Click OK.
-2. Click the start, for example a manhole, then the end. A green cross shows each snap point.
+2. Click the start, for example a manhole, then the end. A green cross shows each snap point; in
+   1.7.0 it appears only for the first pipe, but later clicks still snap.
 3. The message bar says "Pipe has been laid." The tool stays on for the next pipe; press Esc to stop.
 
 **Ducting → Place transition pipe** draws the large protective casing (Ø 110 mm) laid where the
@@ -445,7 +455,8 @@ to: …". The point and its attributes, identity included, move into the new typ
 - The change is saved at once, and FiberQ Undo does not record it. To revert, change the type back.
 - The element's pass-through marks (4.10) and its picture and drawing links (4.13) come loose; set
   them again.
-- To leave the tool, choose another map tool, for example Pan.
+- The tool ends after each change: start it again for the next element. If you change nothing, leave
+  it by choosing another map tool, for example Pan; Esc and right-click do not leave it.
 
 **Move elements** moves one feature: click it, move the mouse while a blue copy follows, and click
 again to drop it.
@@ -480,7 +491,7 @@ The **Cable parameters** fields:
 | Cable class | Backbone, Distribution or Drop. |
 | Cable laying | How the cable is laid, stored with the cable. If you change Cable route type, change this too. |
 | Type | Optical or Copper. |
-| Color code | A colour catalogue of the project (4.15). |
+| Color code | A colour catalogue of the project (4.15), or one of three fixed names FiberQ always adds: ANSI/EIA/TIA-598-A, IEC 60793-2-50 and ITU-T (generički). |
 | Number of tubes, Fibers per tube | The cable's construction. |
 | Total fibers | Calculated: tubes × fibres per tube. |
 | Number of fibers | Follows Total fibers until you change it. Shown in the map label. |
@@ -536,8 +547,10 @@ sites, to which you assign cables. They are not QGIS layer relations.
 1. Click **Relations**. The window **Optical relations management** opens.
 2. **New relation**: type a Name, choose a Category (Main, Local, International, Metro network or
    Regional) and click OK.
-3. Select a relation and one or more cables, then click **Add to selected relation**. **Remove from
-   relation** takes the selected cables out of it. **Delete relation** deletes the relation; the
+3. Select a relation in the upper list, then one or more cables in the table below it, and click
+   **Add to selected relation**. The map selection is not used, and the table names cables only by
+   type and class, so cables of the same kind look alike. **Remove from relation** takes the selected
+   cables out of it. **Delete relation** deletes the relation; the
    cables stay.
 4. Close the window. Every action is stored at once, in the project file: save the project.
 
@@ -556,8 +569,9 @@ only; nothing is drawn on the map.
 4. Click **Save**, then **Close**.
 
 - The marks are stored in the project file: save the project.
-- They are tied to the element's layer and feature number, so they come loose when an element changes
-  type or after Cut infrastructure. Check them after such changes.
+- They are tied to the layer and feature number of the cable and of each element, so they come loose
+  when an element changes type or when its cable is cut (Cut infrastructure). Check them after such
+  changes.
 - Elements count as "along the cable" within 5 map units of it.
 
 ### 4.11 Buildings: Drawing object
@@ -573,7 +587,9 @@ menu (the button shows an icon only).
   map.
 - **Digitized object (from selection)**: copies a polygon you have selected in another layer, such as a
   cadastre or OpenStreetMap buildings layer, into Objects. Make that layer active and select the
-  polygon first; only the first selected polygon is copied.
+  polygon first; only the first selected polygon is copied. The outline is copied without
+  reprojection, so the source layer must use the project's coordinate system (2.1); reproject it
+  first if needed.
 
 Each tool then opens **Object data**: Type, Number of floors, Number of underground floors, Street,
 Number, Name/Description and Note. Corners land exactly where you click; there is no snapping.
@@ -623,8 +639,8 @@ active layer.
 - **Drawings → Clear drawing from element** removes the link.
 
 The links are the files' full paths, stored in the project file: save the project. A link breaks
-when the file moves, on another computer, and when its feature moves to another layer (Change
-element type, Cut infrastructure).
+when the file moves, on another computer, and when its feature is replaced: Change element type
+moves it to another layer, and Cut infrastructure replaces a line with two new ones.
 
 ### 4.14 Selection tools
 
@@ -639,7 +655,9 @@ The **Selection** menu has three commands.
   be sure of a cable, click its layer in the Layers panel and use QGIS's Select Features.
 - **Clear selection** deselects everything, on every vector layer.
 - **Delete selected** deletes the selected features from **every** layer that has a selection, FiberQ's
-  or not, hidden or not. It asks no question, saves at once, and cannot be undone. Run Clear
+  or not, hidden or not. It asks no question. On a layer that is not in edit mode it saves at once and
+  cannot be undone; on a layer already in edit mode, the deletion is saved when you save that
+  layer's edits. Run Clear
   selection first, then select only what should go. Deleting a cable, route or element does not delete
   what refers to it, such as the cables at a deleted element.
 
@@ -666,7 +684,7 @@ always lands on the nearest cable, however far away.
 
 **Branch info** shows what passes a point. Click on a cable: the message bar lists the number of
 cables there by type and fibre count, for example "Cables at click: 3 | 2× Optical 12f; 1× Optical
-48f", with the length of those segments. Right-click or Esc stops it.
+48f", with the summed length of those cables (each whole cable, not only the piece at the click). Right-click or Esc stops it.
 
 **Recalculate lengths…** (only in **Plugins → FiberQ**) rewrites the stored lengths of routes,
 cables (length and total) and pipes from their drawn geometry. It first shows how many features will
@@ -675,14 +693,18 @@ edit mode, and cannot be undone. Since FiberQ 1.6.0, lengths follow geometry edi
 this is mainly for older projects, imports and edits made outside QGIS.
 
 **Color catalog** manages the project's colour codes: named, ordered lists of fibre and tube colours,
-such as TIA-598-C. Their names are offered as **Color code** when you lay a cable.
+such as TIA-598-C. Their names, and three fixed names FiberQ always adds, are offered as **Color code** when you
+lay a cable.
 
 - **+** makes a new catalogue from the 12 standard colours, which you can remove or reorder. **✎**
   edits the selected catalogue, and **-** deletes it without asking.
 - **Import** and **Export** read and write a catalogue as a JSON file. Colours beyond the 12 standard
   ones can only come in through Import.
-- Editing a catalogue resets its colours to the standard shades.
-- **Save** stores the catalogues in the project file; **Close** discards the changes.
+- Editing a catalogue (✎, then OK) resets each colour to the standard shade of the same name, and
+  turns grey any colour whose name is not one of the 12 standard ones: imported colours, and Pink in
+  the built-in TIA-598-C. To change an imported catalogue, edit its JSON file and import it again.
+- **Save** stores the catalogues in the project (save the project to keep them); **Close** discards
+  the changes.
 
 ---
 
@@ -694,8 +716,8 @@ allowed values, length coherence, coordinate systems and geometry health. It onl
 project, so it is safe to run at any time.
 
 1. Click **Validate project**. The **FiberQ validation** panel opens on the right, and the message bar
-   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no
-   issues".
+   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no issues (14 rules,
+   5 layers)."
 2. Each row is one finding: Severity, Rule, Layer, Feature and Message. Filter by severity, layer or
    rule. Double-click a row to centre the map on the finding.
 3. Fix what it finds, then click **Re-run**. The panel does not refresh by itself.
@@ -703,7 +725,7 @@ project, so it is safe to run at any time.
    spreadsheets).
 
 When rule D3 reports stored lengths that differ from the drawn geometry, run **Plugins → FiberQ →
-Recalculate lengths…** (4.15); it validates again if the panel is open. After **Project → New**,
+Recalculate lengths…** (4.15); if you ran Validate project earlier in this session, it validates again and shows the panel. After **Project → New**,
 the panel still shows the previous project's result until you run it again.
 
 The [validation guide](validation-guide.md) explains every check and what to do about each finding;
@@ -773,7 +795,7 @@ such as Google Earth, a GPS device or another GIS. Open its arrow to choose:
 ### 6.4 Interchange bundle: Export and Import
 
 **Plugins → FiberQ → Export interchange bundle…** writes the whole design as an open interchange
-bundle: a GeoPackage (complete), or a folder of GeoJSON files (without the relations). Features are
+bundle: a GeoPackage (complete), or a folder of GeoJSON files (without the relations and the pass-through elements). Features are
 keyed by their FiberQ identity and keep their links: which cable a slack loop belongs to, the
 pass-through elements, the optical relations. Your project is not changed. Use it to hand a design to
 another tool or to archive it.
@@ -828,7 +850,7 @@ PostGIS does not appear in the Preview Map.
 | My layers are gone after closing QGIS | They were temporary. Turn on Auto save to GeoPackage, or use Save all layers to GeoPackage, and save the project (2.2). |
 | A tool made a new, empty layer | A FiberQ layer was renamed. Give it its standard name back (2.3). |
 | Distances and tolerances behave oddly | The project uses degrees. Switch to a projected system in metres (2.1). |
-| Undo (FiberQ) does not reverse a change | It reverses additions only (2.5). |
+| Undo (FiberQ) does not reverse a change | It reverses only the additions of the tools listed in 2.5. |
 | A cable's total length is wrong after deleting a slack loop | Delete loops with Selection → Delete selected, or place another loop on that cable to update it (4.9). |
 
 **Show shortcuts** on the FiberQ Toolbar opens a small window about keyboard shortcuts. Its text is
@@ -843,6 +865,8 @@ log said.
 ## 10. Reference: every toolbar button and menu entry
 
 ### FiberQ Toolbar
+
+From the language button to Export selected:
 
 | Button | What it does | See |
 |---|---|---|
@@ -863,6 +887,11 @@ log said.
 | Optical schematic view | The network as a diagram | 6.2 |
 | Import points | Point positions from a file | 4.2 |
 | Export selected | Menu: Export selected..., Export all... | 6.3 |
+
+From Locator to the end of the toolbar:
+
+| Button | What it does | See |
+|---|---|---|
 | Locator | Finds an address on the map | 4.1 |
 | Hide locator | Removes the red cross | 4.1 |
 | Relations | Optical relations | 4.10 |
