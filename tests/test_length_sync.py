@@ -35,6 +35,7 @@ from qgis.core import (
 )
 from qgis.PyQt.QtCore import QVariant
 
+from fiberq.core.commit_dispatch import CommitDispatch
 from fiberq.core.length_manager import length_values, plan_recalculation
 from fiberq.core.length_sync import LengthSync, _user_edit_command_is_open
 from fiberq.utils.measure import clear_cache, ground_length, measures_metres
@@ -70,12 +71,21 @@ def project():
     clear_cache()
 
 
-@pytest.fixture
-def sync(project):
-    """An attached LengthSync, detached again however the test ends."""
+def _following(project):
+    """A LengthSync and the CommitDispatch that runs its sweep at every save, both attached, as initGui wires them."""
     following = LengthSync(project)
     following.attach()
+    dispatch = CommitDispatch(project, [following])
+    dispatch.attach()
+    return following, dispatch
+
+
+@pytest.fixture
+def sync(project):
+    """An attached LengthSync, swept at commit as the plugin wires it, detached again however the test ends."""
+    following, dispatch = _following(project)
     yield following
+    dispatch.detach()
     following.detach()
 
 
@@ -599,8 +609,7 @@ def test_a_layer_without_a_usable_ellipsoid_is_left_alone():
     project.setCrs(QgsCoordinateReferenceSystem())
     project.setEllipsoid("NONE")
     clear_cache()
-    following = LengthSync(project)
-    following.attach()
+    following, dispatch = _following(project)
     layer = QgsVectorLayer("LineString", "Route", "memory")
     # The memory provider defaults to EPSG:4326, which does name an ellipsoid.
     layer.setCrs(QgsCoordinateReferenceSystem())
@@ -618,6 +627,7 @@ def test_a_layer_without_a_usable_ellipsoid_is_left_alone():
     assert layer.commitChanges(), layer.commitErrors()
 
     assert _on_disk(layer, "duzina") == pytest.approx(0.0)
+    dispatch.detach()
     following.detach()
     clear_cache()
 
@@ -641,8 +651,7 @@ def test_a_buffered_transaction_group_keeps_the_live_path_and_loses_the_sweep(
     from qgis.core import Qgis
 
     project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
-    following = LengthSync(project)
-    following.attach()
+    following, dispatch = _following(project)
     layer, uri = _gpkg_route(project, tmp_path)
     try:
         assert following._uses_buffered_groups(), "the premise of this test"
@@ -668,6 +677,7 @@ def test_a_buffered_transaction_group_keeps_the_live_path_and_loses_the_sweep(
         assert stale.attribute("duzina") == pytest.approx(metres), \
             "no beforeCommitChanges here: the stale length is the documented cost"
     finally:
+        dispatch.detach()
         following.detach()
 
 
@@ -676,18 +686,21 @@ def test_a_buffered_transaction_group_keeps_the_live_path_and_loses_the_sweep(
 # ---------------------------------------------------------------------------
 
 def test_detach_stops_the_updates(project):
-    following = LengthSync(project)
-    following.attach()
+    """Both paths stop, the sweep too while the dispatcher that runs it is still attached."""
+    following, dispatch = _following(project)
     layer = _route(project)
     before = _stored(layer, "duzina")
 
     following.detach()
 
-    layer.startEditing()
-    _move_vertex(layer)
-    assert _stored(layer, "duzina") == pytest.approx(before)
-    assert layer.commitChanges(), layer.commitErrors()
-    assert _on_disk(layer, "duzina") == pytest.approx(before)
+    try:
+        layer.startEditing()
+        _move_vertex(layer)
+        assert _stored(layer, "duzina") == pytest.approx(before)
+        assert layer.commitChanges(), layer.commitErrors()
+        assert _on_disk(layer, "duzina") == pytest.approx(before)
+    finally:
+        dispatch.detach()
 
 
 def test_detach_twice_is_harmless(project, sync):
@@ -711,8 +724,8 @@ def test_attaching_twice_follows_each_layer_once(project, sync):
     sync._layers_added([layer])    # and the one in _connect_layer
 
     assert len(sync._geometry_slots) == 1
-    assert len(sync._commit_slots) == 1
     assert layer.receivers(layer.geometryChanged) == 1
+    # The dispatcher's one slot: the sweep connects none of its own.
     assert layer.receivers(layer.beforeCommitChanges) == 1
 
     written = []
@@ -742,7 +755,6 @@ def test_a_layer_removed_mid_edit_leaves_no_connection(project, sync):
     project.removeMapLayer(layer_id)
 
     assert layer_id not in sync._geometry_slots
-    assert layer_id not in sync._commit_slots
 
 
 # ---------------------------------------------------------------------------
@@ -822,6 +834,7 @@ QgsApplication.setPrefixPath("/usr", True)
 APP = QgsApplication([], False)
 APP.initQgis()
 
+from fiberq.core.commit_dispatch import CommitDispatch
 from fiberq.core.length_sync import LengthSync
 
 URI = ("LineString?crs=EPSG:3857&field=duzina:double&field=duzina_km:double"
@@ -855,6 +868,8 @@ project.addMapLayer(layer)
 sync = LengthSync(project)
 sync.attach()
 assert layer.id() in sync._geometry_slots, "the layer was not followed"
+dispatch = CommitDispatch(project, [sync])
+dispatch.attach()
 
 layer.startEditing()
 gesture = {gesture!r}
@@ -901,6 +916,7 @@ for i in range(3):
 say("commit", layer.commitChanges(), layer.commitErrors()[:2])
 say("lengths", sorted(round(f.attribute("duzina") or 0.0, 2)
                       for f in layer.dataProvider().getFeatures()))
+dispatch.detach()
 sync.detach()
 say("DONE")
 sys.stdout.flush()

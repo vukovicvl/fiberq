@@ -2200,6 +2200,22 @@ class FiberQPlugin:
             logger.warning(f"Stored lengths will not follow edits this session: {e}")
             self._length_sync = None
 
+        # --- One commit-time slot for every layer (core/commit_dispatch.py) ---
+        # It runs the length sweep above when a layer is saved. In "Automatic
+        # transaction groups" a hook writing from any layer's slot but the one
+        # whose save started the group's commit crashes QGIS; that module says
+        # why. Idempotent re-init, as above.
+        try:
+            previous = getattr(self, "_commit_dispatch", None)
+            if previous is not None:
+                previous.detach()
+            from .core.commit_dispatch import install as install_commit_dispatch
+            self._commit_dispatch = install_commit_dispatch(
+                QgsProject.instance(), hooks=[self._length_sync])
+        except Exception as e:
+            logger.warning(f"FiberQ's commit-time hooks will not run this session: {e}")
+            self._commit_dispatch = None
+
         # --- FiberQ Settings button (toolbar + menu) ---
         try:
             import os
@@ -2837,6 +2853,16 @@ class FiberQPlugin:
             self._length_sync = None
         except Exception as e:
             logger.warning(f"Could not stop the length sync: {e}")
+
+        # The same for the commit-time slot every layer has: one surviving a
+        # reload would run every hook twice per save, on a dead plugin's hooks.
+        try:
+            dispatch = getattr(self, "_commit_dispatch", None)
+            if dispatch is not None:
+                dispatch.detach()
+            self._commit_dispatch = None
+        except Exception as e:
+            logger.warning(f"Could not stop FiberQ's commit-time hooks: {e}")
 
         # Clear undo stacks (v1.2 — Feature 2)
         try:

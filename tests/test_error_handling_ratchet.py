@@ -469,6 +469,13 @@ CRITICAL = {
         "build_path_across_joined_routes",
         "build_path_across_network",
     }),
+    # v1.8.0, unclaimed: the one commit-time slot every vector layer has, and
+    # its choice of the layers a save may write into. Every commit-time hook
+    # writes from here, so nothing in it may go quiet.
+    "fiberq/core/commit_dispatch.py": frozenset({
+        "CommitDispatch._before_commit",
+        "commit_targets",
+    }),
 }
 
 #: Silent handlers still standing on a hardened path, with the branch that
@@ -883,9 +890,12 @@ def test_d_package_wide_silence_does_not_grow():
 #: row). No R-row moved: Q18 is unclaimed. Then three, unclaimed (WP5-FU-11):
 #: utils.errors.commit_and_take_ids and its _take_saved_ids and _same_feature,
 #: the commit that hands each new feature the fid it was saved under. No R-row
+#: moved. Then two, unclaimed (v1.8.0), in a file of their own:
+#: core/commit_dispatch.py's slot, from which every commit-time hook writes,
+#: and commit_targets, which picks the layers a save may write into. No R-row
 #: moved.
-HARDENED_FUNCTIONS = 219
-HARDENED_FILES = 26
+HARDENED_FUNCTIONS = 221
+HARDENED_FILES = 27
 
 
 def test_the_hardened_set_is_not_quietly_narrowed():

@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 134 test files and 2,678 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 136 test files and 2,702 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -20,7 +20,7 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
 | Fast | `pure` | the python image, with no QGIS | the 43 test files that import with no QGIS, GDAL or Qt: 634 of their tests run, and the 468 that do not stop on QGIS or GDAL are its pure items (467 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,678 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,702 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 18 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -196,8 +196,9 @@ stage is the reference.
 
 Core logic is the modules of `fiberq/core/`, `fiberq/utils/` and `fiberq/models/`, without the packages'
 `__init__.py` files: 50 at v1.6.0 and v1.7.0, with 29,277 and 29,299 lines, blank lines and comments
-included, and 51 with v1.8.0's `utils/units.py`. These are the managers, their helpers, and the schema.
-This command counts their lines on any checkout (29277 on v1.6.0):
+included, and 53 with v1.8.0's `utils/units.py`, `utils/commit_window.py` and `core/commit_dispatch.py`. These
+are the managers, their helpers, and the schema. This command counts their lines on any checkout (29277 on
+v1.6.0):
 
 ```sh
 git ls-files 'fiberq/core/*.py' 'fiberq/utils/*.py' 'fiberq/models/*.py' | grep -v '/__init__\.py$' | xargs cat | wc -l
@@ -660,7 +661,7 @@ root nor lrelease, and the same files are picked, so the other two columns follo
 | | Python image, uid 1000 (host mode) | Python image, root (GitLab, in place) | A machine with QGIS, GDAL and lrelease (in place) |
 |---|--:|--:|--:|
 | test files picked | 43 | 43 | 43 |
-| test files left out | 91 | 91 | 91 |
+| test files left out | 93 | 93 | 93 |
 | tests collected | 662 | 662 | 662 |
 | tests deselected (a pytest-qgis fixture) | 28 | 28 | 28 |
 | tests run | 634 | 634 | 634 |

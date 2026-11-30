@@ -216,11 +216,13 @@ it look like.
    saved yet, a split, a tool such as Route correction) are re-measured when the
    layer is saved. A line edited in another program, with the plugin switched off,
    or in a FiberQ older than 1.6.0 keeps its old value. In a project that uses
-   buffered transaction groups (Project Properties → Data Sources) there is no
-   re-measuring at save, so FiberQ follows only the vertices you move on lines
-   already saved: a feature you add there (including the new part of a split, or
-   a paste), or a line that a tool such as Route correction changes, keeps its old
-   value.
+   automatic transaction groups (Project Properties → Data Sources), FiberQ 1.8.0
+   measures every edited line when the layer is saved instead: the length of a line
+   whose vertex you move changes at the save, not while you move it. In a project
+   that uses buffered transaction groups there is no re-measuring at save, so
+   FiberQ follows only the vertices you move on lines already saved: a feature you
+   add there (including the new part of a split, or a paste), or a line that a tool
+   such as Route correction changes, keeps its old value.
 2. **It was written in map units.** Versions of FiberQ before 1.4.0 stored the
    projected length for routes and cables. Until 1.6.0, **Cut infrastructure** did
    the same for the two parts it creates whenever the project had no ellipsoid set;
