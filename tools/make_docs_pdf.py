@@ -160,6 +160,23 @@ tr:nth-child(even) td { background: #fafafa; }
 
 hr { border: none; border-top: 0.5pt solid #ddd; margin: 14pt 0; }
 
+img { max-width: 100%; }
+figure {
+    margin: 4pt 0 10pt;
+    text-align: center;
+    page-break-inside: avoid;
+}
+figure img {
+    max-height: 125mm;
+    border: 0.5pt solid #c8c8c8;
+}
+figcaption {
+    font-family: "DejaVu Sans", sans-serif;
+    font-size: 8.5pt;
+    color: #555;
+    margin-top: 3pt;
+}
+
 .subject {
     font-family: "DejaVu Sans", sans-serif;
     font-size: 8.5pt;
@@ -195,6 +212,16 @@ def _relative_links_to_absolute(html, base_url):
     return re.sub(r'href="([^"]+)"', fix, html)
 
 
+def _figures(html):
+    """Turn a picture that stands alone in its paragraph into a figure, captioned with its alt text.
+
+    The guides' pictures (docs/images/, taken by tools/guide-screenshots.sh) carry what they show in their alt
+    text. GitHub shows the picture alone; the PDF prints the alt text under it, and keeps the two on one page.
+    """
+    return re.sub(r'<p>(<img [^>]*?alt="([^"]*)"[^>]*>)</p>',
+                  r'<figure>\1<figcaption>\2</figcaption></figure>', html)
+
+
 def render(md_path, out_dir=OUT, base_url=None):
     """Render one Markdown file to a PDF and return the output path."""
     try:
@@ -219,7 +246,7 @@ def render(md_path, out_dir=OUT, base_url=None):
         extensions=["extra", "sane_lists", "toc"],
         output_format="html5",
     )
-    body = _relative_links_to_absolute(body, base_url)
+    body = _figures(_relative_links_to_absolute(body, base_url))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / (WEB_NAMES.get(md_path.stem, md_path.stem) + ".pdf")

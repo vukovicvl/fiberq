@@ -65,6 +65,10 @@ window.
 - A FiberQ label in the status bar. After you have used a FiberQ tool, it names that tool
   ("Space×2 → …").
 
+![The FiberQ Toolbar, with the window wide enough for every button](images/toolbar-fiberq.png)
+
+![The FiberQ Quick toolbar](images/toolbar-quick.png)
+
 FiberQ adds nothing to your project when it starts. Each FiberQ layer is created the first time a
 tool needs it.
 
@@ -166,6 +170,8 @@ schema version. The message bar says, for example, "FiberQ: Upgraded project sch
 **Settings** on the FiberQ Toolbar (or **Plugins → FiberQ → Settings**) opens **FiberQ Settings**.
 The values are stored in your QGIS user profile. Click **Save Settings** to keep your changes; close
 the window to discard them.
+
+![The FiberQ Settings dialog](images/settings.png)
 
 | Setting | What it does |
 |---|---|
@@ -305,8 +311,12 @@ Manhole** on FiberQ Quick are the same tool.
    numbers the following manholes for you. If that number or a higher one is already used, numbering
    starts after the highest existing number; the message bar shows where it starts.
 3. Left-click on the map to place a manhole. Each click places one more, with the same details and
-   the next number. The message bar says, for example, "Manhole placed: 1 — next: 2".
+   the next number. The message bar says, for example, "Manhole placed: 1 — next: 2". In an empty
+   project, Manholes is the first layer, and QGIS zooms in close on the first manhole: zoom out
+   before you place the next one.
 4. Right-click or press Esc to stop.
+
+![Enter manhole details, with Manhole ID 1 and Auto-increment ticked](images/manhole-details.png)
 
 - FiberQ writes "MH " in front of the ID in labels and end names. Type a plain number such as `1`,
   not `MH 1`, or you get "MH MH 1".
@@ -332,6 +342,8 @@ The route commands are in the **Routing** menu; Create Route is also on FiberQ Q
    Layers)** (4.14).
 2. Choose **Routing → Create route**, pick the route type and click OK.
 3. FiberQ says "Route has been created!" with the length.
+
+![The route type question of Create route](images/route-type.png)
 
 - FiberQ orders the points itself: it starts at the westernmost point and goes each time to the
   nearest remaining one. It does not follow your selection order. An L-shaped or branching
@@ -438,6 +450,8 @@ element.
    Click OK. FiberQ says "Element placed!".
 5. Click again for the next element. Right-click or press Esc to stop.
 
+![The form Element information — ODF, with the name ODF 1](images/element-information.png)
+
 **Place Joint Closure** works the same way, except that a click only asks "Enter joint closure
 name:" and FiberQ then says "Joint closure placed!".
 
@@ -498,6 +512,8 @@ The **Cable parameters** fields:
 | Color standard | TIA-598-C, IEC 60304 or Custom. |
 | Cable type | Free text for the cable model, pre-filled from Settings (2.4). |
 
+![Cable parameters for a distribution cable of 2 tubes of 12 fibres](images/cable-parameters.png)
+
 **How FiberQ finds the path.** The cable is built from route vertices only: first along one route
 that has vertices at both end points; otherwise across connected routes that share vertices, using
 the fewest segments. If there is no path, FiberQ says "Joint closures or elements are not at the
@@ -521,6 +537,8 @@ length. The slack commands are in the **Optical slacks** menu (the button shows 
 **Generate terminal slacks at the ends of selected cables** adds a 20 m terminal loop at each end of
 every selected cable, without clicking, and reports "Created N slacks." Running it twice adds two
 more loops per cable, so run it once.
+
+![A cable after Generate terminal slacks: its label shows 220 m, 180 m of cable and 40 m of slack](images/quickstart-slacks.png)
 
 **Place terminal slack (interactive)** and **Place mid span slack (interactive)** place one loop
 per click. **Optical Slack** on FiberQ Quick is the terminal version.
@@ -724,6 +742,11 @@ project, so it is safe to run at any time.
 4. **Export report…** saves the result as HTML (for a hand-over), JSON (for tools) or CSV (for
    spreadsheets).
 
+![The FiberQ validation panel after validating the demo project: 4 errors, 9 warnings and 1 info](images/validation-demo.png)
+
+The [demo project](samples/README.md) has faults planted on purpose; validating it gives the panel
+above.
+
 When rule D3 reports stored lengths that differ from the drawn geometry, run **Plugins → FiberQ →
 Recalculate lengths…** (4.15); if you ran Validate project earlier in this session, it validates again and shows the panel. After **Project → New**,
 the panel still shows the previous project's result until you run it again.
@@ -748,6 +771,8 @@ lengths and slack.
 4. **Export (.xlsx / .csv)** saves the report. Excel output needs the Python module `xlsxwriter`;
    without it, FiberQ offers CSV only.
 
+![The BOM report of the quickstart's design, tab By Layers](images/bom.png)
+
 - The report has one row per layer, with no breakdown by cable type or fibre count and no prices.
 - Every point and line layer counts, FiberQ's or not. Polygon layers, such as Objects and Service
   Area, are left out.
@@ -761,6 +786,8 @@ lengths and slack.
 **Optical schematic view** opens a separate window that draws the network as a diagram: named
 elements as nodes, and cables and pipes as coloured lines between them. It changes nothing in the
 project.
+
+![The optical schematic view of the quickstart's design](images/schematic.png)
 
 - **Pan** (on by default), the mouse wheel, **Zoom +**, **Zoom −** and **Fit** move around the
   drawing.

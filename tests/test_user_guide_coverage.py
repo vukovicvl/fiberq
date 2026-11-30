@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The user guide names every toolbar, menu and action FiberQ builds, and its links resolve (WP6 6.1).
+"""The user guide names every toolbar, menu and action FiberQ builds, its links resolve, and each of its
+pictures can be taken again (WP6 6.1).
 
 FiberQ's user interface is recorded in ``tests/initgui_golden.json``, the initGui golden file (see
 docs/testing.md, "The initGui golden file"). These tests read that file and the guides as text: when a
-toolbar button or menu entry is added or renamed and the guide is not updated, the first test fails and
-names the missing labels. They need no QGIS, so the fast stage runs them.
+toolbar button or menu entry is added or renamed and the guide is not updated, the second test fails and
+names the missing labels. The pictures in docs/images/ are taken in the real QGIS app by
+``tests/app/guide.py`` (``sh tools/guide-screenshots.sh``), which lists them in ``PICTURES``. The tests
+need no QGIS, so the fast stage runs them.
 """
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -14,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "tests" / "initgui_golden.json"
 GUIDES = (ROOT / "docs" / "user-guide.md", ROOT / "docs" / "quickstart.md")
+SCENARIO = ROOT / "tests" / "app" / "guide.py"
+IMAGES = ROOT / "docs" / "images"
 
 # A Markdown link or image: [text](target) or ![alt](target); the target ends at a space or ")".
 _LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -64,3 +70,24 @@ def test_the_relative_links_of_the_guides_resolve():
             if path and not (guide.parent / path).exists():
                 broken.append(f"{guide.name}: {target}")
     assert not broken, "links to missing files: " + "; ".join(broken)
+
+
+def _pictures():
+    """``PICTURES`` of tests/app/guide.py, read without importing it: it needs QGIS."""
+    for node in ast.parse(SCENARIO.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "PICTURES" for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError("tests/app/guide.py has no PICTURES")
+
+
+def test_every_picture_of_the_guides_can_be_taken_again():
+    shown = set()
+    for guide in GUIDES:
+        for target in _LINK.findall(guide.read_text(encoding="utf-8")):
+            if target.startswith("images/"):
+                shown.add(target[len("images/"):])
+    taken = {name + ".png" for name in _pictures()}
+    held = {path.name for path in IMAGES.iterdir()}
+    assert sorted(shown - taken) == [], "pictures the guides show that tests/app/guide.py does not take"
+    assert sorted(taken - shown) == [], "pictures tests/app/guide.py takes that no guide shows"
+    assert sorted(held ^ taken) == [], "docs/images/ does not hold exactly the pictures tests/app/guide.py takes"
