@@ -21,13 +21,15 @@ guides show no picture that is not listed here, so that each one can be taken ag
 
 The main window is 1366 x 768 pixels, a laptop's screen, with the Browser panel hidden, so that the map and the
 Layers panel fill it. The project is in WGS 84 / UTM zone 34N (metres); the four manholes stand 60 m apart on a line
-from west to east. Each wait is for a condition, with a time limit, as in tests/app/smoke.py.
+from west to east. Its new layers get one colour instead of a random one (``ROUTE_COLOUR``), so that a retake changes
+a picture only when FiberQ or QGIS changed what it shows. Each wait is for a condition, with a time limit, as in
+tests/app/smoke.py.
 """
 import os
 import shutil
 
 import qgis.utils
-from qgis.core import QgsCoordinateReferenceSystem, QgsProject, QgsRectangle, QgsWkbTypes
+from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsLineSymbol, QgsProject, QgsRectangle, QgsWkbTypes
 from qgis.PyQt.QtCore import QPoint, QRect, Qt
 from qgis.PyQt.QtTest import QTest
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog, QInputDialog, QLineEdit,
@@ -39,6 +41,11 @@ from app.runner import layer_named, message_box, title_starts
 #: The project: WGS 84 / UTM zone 34N (metres) and the WGS 84 ellipsoid, as step 2 of the quickstart sets them.
 CRS = "EPSG:32634"
 ELLIPSOID = "EPSG:7030"
+
+#: The route's colour, "r,g,b,a". QGIS gives each new layer a colour at random, and FiberQ's route style keeps it, so
+#: the project's new layers get this one instead, as Project > Properties > Styles sets it: the default line symbol
+#: in this colour, and Assign random colors to symbols turned off.
+ROUTE_COLOUR = "225,89,137,255"
 
 #: The four manholes, MH 1 to MH 4 from west to east, 60 m apart; the extent the map is zoomed to, as (x min,
 #: y min, x max, y max).
@@ -277,13 +284,17 @@ def toolbars(r):
 
 def project(r, work):
     """Step 2: a new project in metres, with an ellipsoid, saved in a new folder; return the map units per pixel."""
-    r.step("project", "Project > New; Project > Properties: WGS 84 / UTM zone 34N, ellipsoid WGS 84; Project > Save")
+    r.step("project", "Project > New; Project > Properties: WGS 84 / UTM zone 34N, ellipsoid WGS 84, Styles: no random "
+                      "colours, lines %s; Project > Save" % ROUTE_COLOUR)
     canvas = r.iface.mapCanvas()
     r.iface.actionNewProject().trigger()
     r.wait_until(lambda: canvas.isVisible() and canvas.width() > 600, 5000, what="the map shown")
     prj = QgsProject.instance()
     prj.setCrs(QgsCoordinateReferenceSystem(CRS))
     prj.setEllipsoid(ELLIPSOID)
+    style = prj.styleSettings()
+    style.setRandomizeDefaultSymbolColor(False)
+    style.setDefaultSymbol(Qgis.SymbolType.Line, QgsLineSymbol.createSimple({"line_color": ROUTE_COLOUR}))
     path = os.path.join(work, "quickstart.qgz")
     r.require("saved", True, prj.write(path), what="Project > Save writes %s" % path)
     mupp = zoom(r)
