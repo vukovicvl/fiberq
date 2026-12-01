@@ -137,7 +137,8 @@ creates, and the **Service Area** tools stored `perim_m` and `area_m2` in map un
 A Service Area made before 1.6.0 keeps the figures it was stored with: neither D3 nor
 **Recalculate lengths** looks at them, so draw it again to replace them.) From 1.6.0 lengths
 also stay correct as you edit: move a vertex of a saved line and the stored length
-follows in the same undo step, and other edits are re-measured when you save. Rule
+follows in the same undo step (from 1.8.0, in a project that uses automatic transaction
+groups, when you save instead), and other edits are re-measured when you save. Rule
 [D3](validation-rules.md#d3--stored-lengths-agree-with-geometry) lists the edits
 FiberQ cannot follow.
 

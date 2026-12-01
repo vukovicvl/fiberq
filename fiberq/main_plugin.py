@@ -48,7 +48,9 @@ from .utils import file_filters
 from .utils.geometry import line_endpoint, line_part_count, transformed
 from .utils.spatial import box_around
 from .models.schema import canonical_layer_name
-from .utils.errors import OperationErrors, check_commit, describe, report_error
+from .utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe, report_error
+from .utils.uuid_utils import (FIBERQ_UUID_FIELD, bind_carrier, bind_carriers, carrier, forget_trusted, is_trusted,
+                               needs_check, trust_once)
 
 # =============================================================================
 # Phase 5.1: Logging infrastructure
@@ -1097,7 +1099,32 @@ class FiberQPlugin:
         if not dst_was_editing and not dst_layer.startEditing():
             errors.report()
             raise RuntimeError("The target layer could not be opened for editing.")
+        # The moved element keeps its FiberQ ID (core/identity_sync.py): FiberQ
+        # vouches for it until the save that carries the copy, and the source,
+        # which still holds it until it is deleted below, is not counted as
+        # another holder. Every failure from here on takes the trust back, so a
+        # later copy of the element cannot keep the ID by mistake. A source that
+        # is itself a new feature FiberQ does not vouch for -- a QGIS paste still
+        # waiting in its session -- carries a copied ID: the save then still
+        # looks for the feature it was copied from. FiberQ vouches for the source
+        # when it trusts the ID, bound it to that feature or to none, and has no
+        # check pending on it (a paste moved twice keeps its check).
+        moved_uuid = vals.get(FIBERQ_UUID_FIELD)
+        source = (src_layer.id(), int(src_fid))
+        bound = carrier(moved_uuid)
+        vouched = is_trusted(moved_uuid) and bound in (None, source) and not needs_check(moved_uuid)
+        src_buffer = src_layer.editBuffer()
+        copied = src_buffer is not None and int(src_fid) in src_buffer.addedFeatures() and not vouched
+        # The ID this move vouches for, or None when it leaves the registry
+        # alone: a QGIS copy of a feature FiberQ bound the ID to, still waiting
+        # for its save, keeps that binding, so the moved copy is an ordinary copy
+        # at its save and no failure below takes anything from that feature.
+        vouch = moved_uuid
+        if copied and is_trusted(moved_uuid) and bound not in (None, source):
+            vouch = None
+        trust_once(vouch, moving_from=source, check=copied)
         if not dst_layer.addFeature(new_f):
+            forget_trusted(vouch)
             # Only a session THIS call opened may be rolled back. The old code
             # rolled back unconditionally, which threw away whatever else the
             # user had unsaved on the destination layer -- the same defect as
@@ -1107,8 +1134,17 @@ class FiberQPlugin:
                 dst_layer.rollBack()
             errors.report()
             raise RuntimeError("Failed to insert into target layer (constraint/PK conflict).")
+        # The copy carries the ID from here on: in the user's session it waits
+        # for their save, and a QGIS copy of it made meanwhile is not vouched for.
+        # In a layer already in edit mode the source is deleted below before
+        # that save, which then checks it still is (a Discard or QGIS's Undo
+        # takes the delete back, and the move with it).
+        bind_carrier(vouch, dst_layer.id(), new_f.id(), source_goes=dst_was_editing)
 
-        if not dst_was_editing and not check_commit(dst_layer, errors):
+        # A commit this call makes gives the copy its saved fid, which FiberQ
+        # Undo follows the element to below.
+        if not dst_was_editing and not commit_and_take_ids(dst_layer, [new_f], errors):
+            forget_trusted(vouch)
             errors.report()
             raise RuntimeError("Failed to commit changes to target layer.")
 
@@ -1121,27 +1157,37 @@ class FiberQPlugin:
         # move itself succeeded, and raising here would tell the user the
         # opposite of what happened.
         src_was_editing = src_layer.isEditable()
+        removed = False
         if not src_was_editing and not src_layer.startEditing():
+            forget_trusted(vouch)
             errors.add(src_layer.name(), QCoreApplication.translate(
                 'FiberQPlugin', "this layer could not be opened for editing"))
         elif not src_layer.deleteFeature(int(src_fid)):
+            forget_trusted(vouch)
             errors.add(src_layer.name(), QCoreApplication.translate(
                 'FiberQPlugin',
                 "the element was copied but the original could not be removed, so it is now in"
                 " both layers"))
             if not src_was_editing:
                 src_layer.rollBack()
-        elif not src_was_editing:
+        else:
+            removed = True
+        if removed and not src_was_editing:
             # The CONSEQUENCE goes in check_commit's `what`, not in a second
             # add(). OperationErrors renders its first few distinct reasons and
             # COUNTS the rest, and the provider's own text is several lines, so
             # a separate line saying "it is now in both layers" was exactly the
             # one being counted. As `what` it leads the entry and the provider's
             # reason follows it.
-            check_commit(src_layer, errors, what=QCoreApplication.translate(
-                'FiberQPlugin',
-                "the element was copied but the original could not be removed, so it is now in"
-                " both layers"))
+            if not check_commit(src_layer, errors, what=QCoreApplication.translate(
+                    'FiberQPlugin',
+                    "the element was copied but the original could not be removed, so it is now in"
+                    " both layers")):
+                forget_trusted(vouch)
+        if removed and getattr(self, "undo_manager", None) is not None:
+            # FiberQ Undo of the element's placement follows it here: the
+            # element moved, it was not copied (core/undo_manager.py).
+            self.undo_manager.follow(src_layer.id(), int(src_fid), dst_layer, new_f.id(), uuid=moved_uuid)
         src_layer.triggerRepaint()
         errors.report()
 
@@ -2200,18 +2246,32 @@ class FiberQPlugin:
             logger.warning(f"Stored lengths will not follow edits this session: {e}")
             self._length_sync = None
 
+        # --- Each new feature gets a FiberQ ID of its own at the save (core/identity_sync.py) ---
+        # Copies, split parts and features added with QGIS's own tools; the
+        # dispatcher below runs it first at every save. Idempotent re-init, as
+        # above.
+        try:
+            previous = getattr(self, "_identity_sync", None)
+            if previous is not None:
+                previous.detach()
+            from .core.identity_sync import install as install_identity_sync
+            self._identity_sync = install_identity_sync(QgsProject.instance())
+        except Exception as e:
+            logger.warning(f"Copies and new features will not get their own FiberQ ID this session: {e}")
+            self._identity_sync = None
+
         # --- One commit-time slot for every layer (core/commit_dispatch.py) ---
-        # It runs the length sweep above when a layer is saved. In "Automatic
-        # transaction groups" a hook writing from any layer's slot but the one
-        # whose save started the group's commit crashes QGIS; that module says
-        # why. Idempotent re-init, as above.
+        # It runs the identity and length sweeps above, in that order, when a
+        # layer is saved. In "Automatic transaction groups" a hook writing from
+        # any layer's slot but the one whose save started the group's commit
+        # crashes QGIS; that module says why. Idempotent re-init, as above.
         try:
             previous = getattr(self, "_commit_dispatch", None)
             if previous is not None:
                 previous.detach()
             from .core.commit_dispatch import install as install_commit_dispatch
             self._commit_dispatch = install_commit_dispatch(
-                QgsProject.instance(), hooks=[self._length_sync])
+                QgsProject.instance(), hooks=[self._identity_sync, self._length_sync])
         except Exception as e:
             logger.warning(f"FiberQ's commit-time hooks will not run this session: {e}")
             self._commit_dispatch = None
@@ -2853,6 +2913,15 @@ class FiberQPlugin:
             self._length_sync = None
         except Exception as e:
             logger.warning(f"Could not stop the length sync: {e}")
+
+        # And the FiberQ ID sweep, with the per-layer slots it connected.
+        try:
+            identity = getattr(self, "_identity_sync", None)
+            if identity is not None:
+                identity.detach()
+            self._identity_sync = None
+        except Exception as e:
+            logger.warning(f"Could not stop the FiberQ ID sweep: {e}")
 
         # The same for the commit-time slot every layer has: one surviving a
         # reload would run every hook twice per save, on a dead plugin's hooks.
@@ -3764,6 +3833,9 @@ class FiberQPlugin:
             errors.add(layer.name(), QCoreApplication.translate(
                 'FiberQPlugin', "a point was rejected by the layer"))
             return False
+        # Into the user's open session it waits for their save, carrying its
+        # FiberQ ID (utils/uuid_utils.py).
+        bind_carriers(layer, [new_feat])
         return True
 
     def export_all_features(self):

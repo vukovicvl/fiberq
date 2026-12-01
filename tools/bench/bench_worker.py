@@ -106,7 +106,7 @@ class Session:
         self.after = None
         #: Dataset copies the previous repetition finished with. Deleted once the
         #: next project read has replaced them: an L repetition copies ~20 MB, and
-        #: 23 scenarios x 9 repetitions of that would be several GB of scratch.
+        #: 33 scenarios x 9 repetitions of that would be several GB of scratch.
         self.stale = []
         common.before_exit(self.discard_copies)
 
@@ -126,6 +126,9 @@ class Session:
         """
         from fiberq.main_plugin import FiberQPlugin
 
+        # The last row's after() has run, or must not run again: a factory
+        # that raises below leaves this row with none.
+        self.after = None
         name = scenario or self.args.scenario
         work, files = support.copy_dataset(self.args.data, self.scratch)
         self.load_s, self.layer_count = support.read_project(work, files)
@@ -172,6 +175,12 @@ class Session:
         return len(wanted)
 
     def finish(self):
+        """Run the row's ``after()``, outside the timed region, after each call of the row.
+
+        A row that is not mutating is built once and called many times here, and
+        its ``after()`` closes what each call opened. ``bench_smoke.py`` takes the
+        ``after()`` from the session instead, and runs it once per row.
+        """
         if self.after is not None:
             self.after()
 

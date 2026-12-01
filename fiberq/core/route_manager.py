@@ -39,7 +39,7 @@ from ..utils import file_filters
 from ..utils.geometry import line_parts, transformed
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
-from ..utils.uuid_utils import ensure_uuid_field
+from ..utils.uuid_utils import bind_carriers, ensure_uuid_field
 logger = get_logger(__name__)
 
 #: The columns every Route layer FiberQ writes to is given, in this order.
@@ -698,6 +698,9 @@ class RouteManager:
                 route_layer.rollBack()
             return _NOT_WRITTEN
         route_layer.endEditCommand()
+        # In the user's session the merged route waits for their save, carrying
+        # its FiberQ ID (utils/uuid_utils.py).
+        bind_carriers(route_layer, [feat])
 
         if not was_editing and not check_commit(route_layer, errors):
             # The merged route did not reach the file, so the originals stay
@@ -985,6 +988,9 @@ class RouteManager:
             errors.add(route_layer.name(), QCoreApplication.translate(
                 'FiberQRoutes', "a route was rejected by the layer"))
             return False
+        # Into the user's open session it waits for their save, carrying its
+        # FiberQ ID (utils/uuid_utils.py).
+        bind_carriers(route_layer, [new_feat])
         return True
 
     def _import_sources(self, filename, imported_layer, dst_crs, errors):

@@ -191,6 +191,18 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   service areas drawn by hand. The message bar says, for example, "Undone: Added 3 (Manholes)".
   FiberQ remembers up to 50 steps, for the current QGIS session.
 - **Redo (FiberQ)** puts back what Undo removed, until you add something new.
+- From FiberQ 1.8.0, when FiberQ cannot tell which feature it added, Undo (FiberQ) removes nothing
+  and says so in the message bar: "FiberQ cannot tell which feature in Underground cables it
+  recorded, so nothing was removed: it is gone or was changed outside FiberQ, a save of it failed,
+  another feature holds its FiberQ ID, FiberQ saved its layer to a GeoPackage, or the project was
+  opened again". The usual causes: the feature was deleted, or its FiberQ UUID changed, outside
+  FiberQ; Add breakpoint, Merge selected routes or Cut infrastructure replaced it with new features;
+  saving it failed; another feature, for example a copy of it, holds its FiberQ UUID; Save all
+  layers to GeoPackage or Auto save to GeoPackage moved its layer into a GeoPackage, which can give
+  the layer's features new numbers; or you opened the project again since, and the layer is not
+  stored in a GeoPackage or SQLite file. If the layer still has unsaved edits, the step stays in
+  FiberQ's history: if you deleted the feature in this editing session, bring it back with QGIS's
+  Undo and press Undo (FiberQ) again. Otherwise the step is dropped.
 - FiberQ Undo reverses nothing else, additions included: Delete selected, Merge selected routes,
   Import route from file, Add breakpoint, Change route type, Route correction, Change element type,
   Move elements, Cut infrastructure, Fiber break, Import points, Create Service Area, Digitized
@@ -372,12 +384,19 @@ that branch, are joined with invented straight segments, and the message names t
 merged route gets a new identity, and cables laid along the old routes are not changed.
 
 **Add breakpoint** splits a route in two at the point you click, then says "The route has been
-split!" with the lengths of both parts. It adds no point feature. The halves are named "<name>_a"
-and "<name>_b", keep the route type and get new identities. The split falls on the nearest point of
-the route, not on a pole. Split routes this way rather than with QGIS's own Split Features tool,
-which gives both halves the same identity. A typical use: an element sits in the middle of a route
-segment, and a cable must end there. The route must have a name: give an unnamed route (for
-example one drawn with QGIS's own tools) a name in the attribute table before you split it.
+split!" with the lengths of both parts. It adds no point feature. The halves are named "<name>_a" and
+"<name>_b", keep the route type, get new identities and have their lengths stored at once. The split
+falls on the nearest point of the route, not on a pole. A typical use: an element sits in the middle
+of a route segment, and a cable must end there. The route must have a name: give an unnamed route
+(for example one drawn with QGIS's own tools) a name in the attribute table before you split it.
+
+QGIS's own **Split Features** tool splits a route differently: both parts keep the route's name and
+type, and one of them keeps its identity. When you save the Route layer, FiberQ stores the lengths
+of both and, from FiberQ 1.8.0, gives the other part an identity of its own; in 1.7.0 both parts
+keep the route's identity, so split routes with Add breakpoint there. In a project that uses
+buffered transaction groups (**Project → Properties… → Data Sources**), nothing happens at the save:
+the new part keeps the route's identity, which Validate project reports, and a copied length, which
+Recalculate lengths… corrects.
 
 **Change route type** sets the type of the selected routes. The dialog does not show the current
 type.
@@ -822,10 +841,12 @@ such as Google Earth, a GPS device or another GIS. Open its arrow to choose:
 ### 6.4 Interchange bundle: Export and Import
 
 **Plugins → FiberQ → Export interchange bundle…** writes the whole design as an open interchange
-bundle: a GeoPackage (complete), or a folder of GeoJSON files (without the relations and the pass-through elements). Features are
-keyed by their FiberQ identity and keep their links: which cable a slack loop belongs to, the
-pass-through elements, the optical relations. Your project is not changed. Use it to hand a design to
-another tool or to archive it.
+bundle: a GeoPackage (complete), or a folder of GeoJSON files (without the relations and the
+pass-through elements). Features are keyed by their FiberQ identity and keep their links: which
+cable a slack loop belongs to, the pass-through elements, the optical relations. From FiberQ 1.8.0,
+when two features share a FiberQ identity (Validate project reports it), their relations and
+pass-through elements are left out, and the export says how many identities are shared. Your project
+is not changed. Use it to hand a design to another tool or to archive it.
 
 **Plugins → FiberQ → Import interchange bundle…** reads a GeoPackage bundle into the open project.
 An import adds features and never updates them: a feature that is already in the project (with the

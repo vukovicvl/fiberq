@@ -453,6 +453,10 @@ class InterchangeBundleWriter:
         self._unreadable_entries = []
         self._unavailable = []
         self._replaced_keys = 0
+        #: What build_uuid_index found: the (layer_id, fid) keys whose identity is
+        #: ambiguous, and those identities.
+        self._ambiguous = set()
+        self._duplicated = set()
 
     @staticmethod
     def _detect_version():
@@ -678,8 +682,19 @@ class InterchangeBundleWriter:
         Relations and latent path stops are stored against ``(layer_id, fid)``,
         which is local to one QGIS project. This index is what turns them into
         references the format can actually carry.
+
+        It also finds the identities that are ambiguous (unclaimed, v1.8.0).
+        Two features holding one ``fiberq_uuid`` (validation rule B4) used to
+        leave the bundle with one of them chosen by chance: the later relation
+        member replaced the earlier, and the later cable's path stops deleted
+        the earlier one's. An identity that two or more exported features hold
+        is now ambiguous, wherever each was stored -- the bundle is one data
+        source, and its reader binds a reference to one of them as surely as if
+        they had shared a file -- and the relation members and path stops naming
+        a feature that holds one are left out.
         """
         index = {}
+        holders = {}
         for lyr, _canonical, _t, _p in mapped:
             if lyr.fields().indexFromName(FIBERQ_UUID_FIELD) < 0:
                 continue
@@ -689,8 +704,23 @@ class InterchangeBundleWriter:
                     continue
                 text = str(value).strip()
                 if text and text.lower() != "null":
-                    index[(lyr.id(), int(feat.id()))] = text
+                    key = (lyr.id(), int(feat.id()))
+                    index[key] = text
+                    holders.setdefault(text, []).append(key)
+        self._ambiguous = set()
+        self._duplicated = set()
+        for text, keys in holders.items():
+            if len(keys) > 1:
+                self._ambiguous.update(keys)
+                self._duplicated.add(text)
         return index
+
+    def _is_ambiguous(self, layer_id, fid):
+        """True when the feature ``(layer_id, fid)`` holds an identity :meth:`build_uuid_index` found ambiguous."""
+        try:
+            return (str(layer_id), int(fid)) in self._ambiguous
+        except (TypeError, ValueError):
+            return False
 
     # -- feature layers ----------------------------------------------------
 
@@ -1118,6 +1148,10 @@ class InterchangeBundleWriter:
                 if member is None:
                     unresolved += 1
                     continue
+                if self._is_ambiguous(cable.get("layer_id"), cable.get("fid")):
+                    # Another feature holds its identity: which one is meant
+                    # cannot be told, so neither is written (B4 names both).
+                    continue
                 order = _order(cable, None)
                 if order is None:
                     # One the dialog added to a relation an import brought in
@@ -1191,6 +1225,12 @@ class InterchangeBundleWriter:
             if cable_uuid is None:
                 unresolved += len(elements)
                 continue
+            if self._is_ambiguous(layer_id, fid):
+                # As for relation members: another cable holds this identity, so
+                # its stops are left out, and so are the other cable's. Deleting
+                # this identity's rows here, the second cable used to delete the
+                # first one's.
+                continue
             # This cable's stops are rewritten from the project, so one removed
             # since the last export over this file goes -- unless a FiberQ layer
             # cannot be read, as for relation members above.
@@ -1205,6 +1245,8 @@ class InterchangeBundleWriter:
                     element_uuid = element.get("element_uuid")
                 if element_uuid is None:
                     unresolved += 1
+                    continue
+                if "layer_id" in element and self._is_ambiguous(element.get("layer_id"), element.get("fid")):
                     continue
                 extra = {str(k).lower(): v for k, v in (element.get("extra") or {}).items()}
                 values = [cable_uuid, element_uuid, _order(element, position),
@@ -1687,6 +1729,14 @@ class InterchangeBundleWriter:
                     f"{unresolved_members + unresolved_stops} reference(s) could not be "
                     "resolved to a fiberq_uuid and were left out rather than guessed at."
                 )
+            if self._duplicated:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQInterchange',
+                    "{count} FiberQ ID(s) are used by more than one feature (Validate rule B4); their "
+                    "relations and pass-through elements were left out of the bundle.")
+                result.warnings.append(safe_format(
+                    QCoreApplication.translate('FiberQInterchange', src), src,
+                    count=len(self._duplicated)))
 
             result.preserved = ic.foreign_keys(existing)
             # A table this export could not write, or could not remove, stays

@@ -1,15 +1,54 @@
 """
-FiberQ v1.3 - UUID Utilities
+FiberQ - Feature identity: the fiberq_uuid of every FiberQ feature
 
-Provides UUID generation and migration for FiberQ Designer compatibility.
-Every feature created by FiberQ gets a stable `fiberq_uuid` field that
-persists across GPKG export/import and enables cross-system identification
-between the QGIS plugin and FiberQ Designer web app.
+Every feature of a FiberQ layer carries a ``fiberq_uuid``: a stable identity that
+stays with the feature through edits, saves, exports and imports, so that a
+record that names a feature by it still finds that feature later. This module
+adds the column, fills a blank value on demand (``set_feature_uuid``), and
+backfills the features that have none when a project opens
+(``migrate_project_uuids``).
 
-Phase 0.1 of FiberQ Designer preparation.
+It also keeps the registry of the identities FiberQ vouches for. A uuid made
+with :func:`generate_uuid` is recorded as FiberQ's own, and so is one that
+FiberQ is moving to another feature (:func:`trust_once`: Change element type,
+FiberQ Undo putting a feature back). When the layer is saved,
+:mod:`fiberq.core.identity_sync` keeps such a value on the feature that carries
+it without looking anywhere else, and consumes the trust. Any other new value
+is checked against the rest of the project first, so a feature copied, pasted
+or split with QGIS's own tools gets an identity of its own. The registry is
+capped (the oldest values go first) and empties when the plugin reloads; a
+value that is no longer in it only costs a look at the project.
+
+An add that can wait in an open edit session for a later save binds its value
+to the feature that carries it (:func:`bind_carrier`, right after the add): a
+QGIS copy of that feature made meanwhile carries the value too, and only the
+carrier is vouched for. A move of a feature that was itself an unsaved copy is
+vouched for with a check (``trust_once(..., check=True)``): the save still
+looks for the feature the value was copied from, and the move names no
+original. A move stands only while the features it deleted stay deleted
+(:func:`deleted_sources`, which the sweep keeps past the save of the copy the
+move adds): a feature whose delete the user takes back, with QGIS's Undo or a
+roll-back, is the feature brought back. The save that finds it never gives it a
+new identity, also when a saved feature holds the value too, the moved copy
+among them (validation rule B4 then reports the pair), and ranks it ahead of
+any other new feature that holds the value; the save that decides on it, or on
+the feature the value is bound to, ends the trust
+(:mod:`fiberq.core.identity_sync`).
+
+``is_blank`` is the one test of "this feature has no identity": None, NULL, a
+text that is empty once stripped, and QGIS's unset value (3.28+).
+
+Copyright (C) Vladimir Vukovic
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
 """
 
 import uuid
+from collections import OrderedDict
 
 from qgis.core import (
     QgsProject, QgsVectorLayer, QgsMessageLog,
@@ -19,6 +58,13 @@ from .compat import FieldType, new_field
 
 from .errors import OperationErrors, add_columns
 from .logger import get_logger
+
+try:
+    # QGIS 3.28 and later: what a field's split or duplicate policy "Unset
+    # field" leaves in a new part's attribute until the commit stores NULL.
+    from qgis.core import QgsUnsetAttributeValue
+except ImportError:
+    QgsUnsetAttributeValue = None
 
 logger = get_logger(__name__)
 
@@ -108,9 +154,251 @@ def _log(msg):
         pass  # nosec B110
 
 
+def is_blank(value) -> bool:
+    """True when ``value`` is no identity: None, NULL, an empty text, or QGIS's unset value.
+
+    NULL comes back as None on QGIS 4 and as a NULL QVariant on QGIS 3. A text
+    counts as empty once stripped. QGIS's unset value (``QgsUnsetAttributeValue``,
+    3.28+) is what a field's split or duplicate policy "Unset field" leaves in a
+    new part until the commit stores NULL; its text is "<QgsUnsetAttributeValue>",
+    which a test of the text alone took for an identity.
+    """
+    if value is None:
+        return True
+    if QgsUnsetAttributeValue is not None and isinstance(value, QgsUnsetAttributeValue):
+        return True
+    if hasattr(value, "isNull") and value.isNull():
+        return True
+    return str(value).strip() == ""
+
+
+#: The most identities the registry holds; past it, the oldest go first. A value
+#: that dropped out only costs its feature one look at the project when it is
+#: saved.
+TRUSTED_CAP = 50000
+
+
+class _Trust:
+    """What the registry knows about one value FiberQ vouches for."""
+
+    __slots__ = ("moving_from", "carrier", "check", "source_goes", "origins")
+
+    def __init__(self, moving_from=None, check=False, origins=()):
+        #: The feature a FiberQ move takes the value from, as (layer id, fid), or None.
+        self.moving_from = moving_from
+        #: The feature that carries the value, as (layer id, fid), once its add has bound it; None before.
+        self.carrier = None
+        #: True when the save must still look for the feature the value was copied from.
+        self.check = check
+        #: True when the move deletes ``moving_from`` before the carrier's save (see bind_carrier).
+        self.source_goes = False
+        #: The sources of the earlier moves of the value, each deleted by its move, as (layer id, fid).
+        self.origins = origins
+
+
+#: value -> its :class:`_Trust`. Insertion-ordered, so the oldest entry is the
+#: first one dropped, with its move, its carrier, its check and its sources.
+_trusted = OrderedDict()
+
+#: Two indexes of the registry, so that a save skips the lookups per value it
+#: has no use for: the values with a deleted source (:func:`deleted_sources`),
+#: and, by layer id, how many values are bound to a feature of that layer
+#: (:func:`bind_carrier`). The functions below are the only ones that change the
+#: registry, and each keeps them.
+_sourced = set()
+_bound = {}
+
+
+def _index(key, trust) -> None:
+    """Enter ``trust``, the registry's entry for ``key``, in the indexes."""
+    if trust.origins or (trust.source_goes and trust.moving_from is not None):
+        _sourced.add(key)
+    if trust.carrier is not None:
+        _bound[trust.carrier[0]] = _bound.get(trust.carrier[0], 0) + 1
+
+
+def _unindex(key, trust) -> None:
+    """Take ``trust``, the registry's entry for ``key``, out of the indexes."""
+    _sourced.discard(key)
+    if trust.carrier is not None:
+        left = _bound.get(trust.carrier[0], 0) - 1
+        if left > 0:
+            _bound[trust.carrier[0]] = left
+        else:
+            _bound.pop(trust.carrier[0], None)
+
+
+def _drop(key):
+    """Take ``key`` out of the registry and its indexes: its trust, or None."""
+    trust = _trusted.pop(key, None)
+    if trust is not None:
+        _unindex(key, trust)
+    return trust
+
+
+def _trust(value, moving_from, check=False, origins=()) -> None:
+    _drop(value)
+    trust = _trusted[value] = _Trust(moving_from, check, origins)
+    _index(value, trust)
+    while len(_trusted) > TRUSTED_CAP:
+        _drop(next(iter(_trusted)))
+
+
 def generate_uuid() -> str:
-    """Generate a new UUID4 string for a FiberQ feature."""
+    """A new UUID4 string for a feature FiberQ makes, recorded as one FiberQ vouches for."""
+    value = str(uuid.uuid4())
+    _trust(value, None)
+    return value
+
+
+def fresh_uuid() -> str:
+    """A new UUID4 string, not recorded: for the backfill and the identities given at a save."""
     return str(uuid.uuid4())
+
+
+def trust_once(value, moving_from=None, check=False) -> None:
+    """Vouch for ``value`` until the next save of the feature FiberQ is about to add with it.
+
+    For FiberQ's moves, which add a feature with an identity that already
+    exists: Change element type, FiberQ Undo putting a feature back. Called
+    immediately before the add, or the commit, that carries the copy.
+    ``moving_from`` is the feature the move takes the value from, as
+    ``(layer id, fid)``: that one feature is not counted as another holder of
+    it, so a source still waiting in an edit session does not take the identity
+    back. The exemption goes with the trust. ``check`` is True when that source
+    is itself a new feature FiberQ does not vouch for -- a QGIS paste still
+    waiting in its session -- so the value is a copied one: the save then looks
+    for its other holders, the source excepted, before it keeps it. A carrier
+    bound before is dropped, since the value is about to move: the add that
+    carries it binds the new one. When the source is that carrier -- the copy
+    an earlier move added, moved again -- the earlier moves' sources are kept
+    (:func:`deleted_sources`): up to the new copy's save, each move stands only
+    while they stay deleted. A blank value is ignored.
+    """
+    if is_blank(value):
+        return
+    key = str(value)
+    source = tuple(moving_from) if moving_from is not None else None
+    earlier = _trusted.get(key)
+    origins = ()
+    if earlier is not None and source is not None and earlier.carrier == source:
+        origins = earlier.origins + ((earlier.moving_from,) if earlier.moving_from is not None else ())
+    _trust(key, source, bool(check), origins)
+
+
+def bind_carrier(value, layer_id, fid, source_goes=False) -> None:
+    """Bind the trusted ``value`` to the feature that carries it, ``(layer_id, fid)``, right after its add.
+
+    For an add that can wait in an open edit session for a later save: a QGIS
+    copy of the feature made meanwhile carries the value too. From then on only
+    the carrier is kept with no look at the project, and only the carrier's
+    save may use the move's exemption (:mod:`fiberq.core.identity_sync`).
+    ``source_goes`` is True for a move whose source is deleted before the
+    carrier's save, Change element type into a layer already in edit mode: that
+    save checks the source is still deleted. A value FiberQ does not vouch for,
+    or no longer does, is left alone, and so is a blank one.
+    """
+    if is_blank(value):
+        return
+    key = str(value)
+    trust = _trusted.get(key)
+    if trust is not None:
+        _unindex(key, trust)
+        trust.carrier = (str(layer_id), int(fid))
+        trust.source_goes = bool(source_goes)
+        _index(key, trust)
+
+
+def bind_carriers(layer, features) -> None:
+    """:func:`bind_carrier` for each of ``features`` just added to ``layer``, by the FiberQ ID each carries."""
+    index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+    if index < 0:
+        return
+    for feature in features:
+        if index < feature.attributeCount():
+            bind_carrier(feature.attribute(index), layer.id(), feature.id())
+
+
+def is_trusted(value) -> bool:
+    """True while FiberQ vouches for ``value``."""
+    return not is_blank(value) and str(value) in _trusted
+
+
+def moving_from(value):
+    """The feature a FiberQ move takes ``value`` from, as ``(layer id, fid)``, or None."""
+    if is_blank(value):
+        return None
+    trust = _trusted.get(str(value))
+    return trust.moving_from if trust is not None else None
+
+
+def carrier(value):
+    """The feature ``value`` is bound to, as ``(layer id, fid)``, or None: unbound, or not vouched for."""
+    if is_blank(value):
+        return None
+    trust = _trusted.get(str(value))
+    return trust.carrier if trust is not None else None
+
+
+def needs_check(value) -> bool:
+    """True when the save must still look for the feature ``value`` was copied from (see :func:`trust_once`)."""
+    if is_blank(value):
+        return False
+    trust = _trusted.get(str(value))
+    return trust is not None and trust.check
+
+
+def deleted_sources(value) -> tuple:
+    """The features FiberQ's moves of ``value`` deleted before the carrier's save, as ``(layer id, fid)``.
+
+    The sources of the earlier moves of the value (:func:`trust_once`), and the
+    move's own source when :func:`bind_carrier` was told it goes before that
+    save. Up to that save the move stands only while each of them is still
+    deleted: one that holds the value again had its delete rolled back or
+    undone. Empty for a value FiberQ made, or does not vouch for.
+    """
+    if is_blank(value):
+        return ()
+    trust = _trusted.get(str(value))
+    if trust is None:
+        return ()
+    if trust.source_goes and trust.moving_from is not None:
+        return trust.origins + (trust.moving_from,)
+    return trust.origins
+
+
+def has_deleted_sources() -> bool:
+    """True while some value FiberQ vouches for has a deleted source (:func:`deleted_sources`).
+
+    False: no move waits on a feature it deleted, and a save looks up no value's
+    sources.
+    """
+    return bool(_sourced)
+
+
+def binds_in(layer_id) -> bool:
+    """True while some value FiberQ vouches for is bound to a feature of the layer ``layer_id``.
+
+    False: no new feature of that layer is a carrier (:func:`bind_carrier`), and
+    its save ranks them with no carrier lookup per feature.
+    """
+    return str(layer_id) in _bound
+
+
+def take_trusted(value) -> bool:
+    """Consume the trust in ``value`` (its exemption, carrier, check and sources with it). True when it was trusted."""
+    if is_blank(value):
+        return False
+    return _drop(str(value)) is not None
+
+
+def forget_trusted(values) -> None:
+    """Stop vouching for ``values``: one value, or several. Unknown ones are ignored."""
+    if isinstance(values, str) or not hasattr(values, "__iter__"):
+        values = [values]
+    for value in values:
+        if not is_blank(value):
+            _drop(str(value))
 
 
 def set_feature_uuid(feature, force_new=False):
@@ -130,8 +418,7 @@ def set_feature_uuid(feature, force_new=False):
         if force_new:
             feature.setAttribute(FIBERQ_UUID_FIELD, generate_uuid())
         else:
-            current = feature.attribute(FIBERQ_UUID_FIELD)
-            if current is None or (hasattr(current, 'isNull') and current.isNull()) or str(current).strip() == '':
+            if is_blank(feature.attribute(FIBERQ_UUID_FIELD)):
                 feature.setAttribute(FIBERQ_UUID_FIELD, generate_uuid())
     except Exception as e:
         _log(f"Error in set_feature_uuid: {e}")
@@ -253,9 +540,10 @@ def migrate_layer_uuids(layer):
         count = 0
         features_to_update = {}
         for feat in layer.getFeatures():
-            val = feat.attribute(field_idx)
-            if val is None or (hasattr(val, 'isNull') and val.isNull()) or str(val).strip() == '':
-                features_to_update[feat.id()] = generate_uuid()
+            if is_blank(feat.attribute(field_idx)):
+                # Not recorded as FiberQ's own: nothing adds these features, so
+                # no save has a trust to consume for them.
+                features_to_update[feat.id()] = fresh_uuid()
                 count += 1
     except Exception as e:
         _log(f"Error scanning UUIDs in '{layer.name()}': {e}")
@@ -403,7 +691,22 @@ __all__ = [
     'FIBERQ_FIELD_SIGNATURES',
     'layer_is_fiberq',
     'project_has_fiberq_layers',
+    'TRUSTED_CAP',
+    'is_blank',
     'generate_uuid',
+    'fresh_uuid',
+    'trust_once',
+    'bind_carrier',
+    'bind_carriers',
+    'is_trusted',
+    'moving_from',
+    'carrier',
+    'needs_check',
+    'deleted_sources',
+    'has_deleted_sources',
+    'binds_in',
+    'take_trusted',
+    'forget_trusted',
     'set_feature_uuid',
     'ensure_uuid_field',
     'migrate_layer_uuids',

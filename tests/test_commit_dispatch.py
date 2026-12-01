@@ -11,13 +11,15 @@ of its slots ran while the transaction was open.
 ``core/commit_dispatch.py`` gives every vector layer one slot instead. It runs first, while the transaction is open,
 and sweeps every FiberQ layer of that transaction, whatever started the save; a layer renamed into a FiberQ name
 counts from its next save. The length hook's live path is off in such a group (it wrote a length that QGIS's Undo
-after a Redo did not take back), so lengths there are stored at the save.
+after a Redo did not take back), so lengths there are stored at the save. The FiberQ ID sweep runs from the same
+slot, before the lengths.
 
 The saves run in a child process each, because the crash takes the process with it (exit -11, SIGSEGV): a GeoPackage
 with a route, a cable layer, poles, slacks and a table FiberQ does not know, the plugin started as QGIS starts it
-(``initGui`` with ``FakeIface``), the edits made as QGIS's own tools make them, then the save. Each case asserts the
-exit code first, then the lengths in the file. QGIS's own Split stays out of these: headless, in an automatic group,
-it hangs on QGIS 3.40, 4.2 and 4.4 with no plugin code involved.
+(``initGui`` with ``FakeIface``), the edits made as QGIS's own tools make them, a paste of a cable among them, then
+the save. Each case asserts the exit code first, then that every row in the file has a FiberQ ID of its own, then
+the lengths. QGIS's own Split stays out of these: headless, in an automatic group, it hangs on QGIS 3.40, 4.2 and
+4.4 with no plugin code involved.
 
 The rest checks the dispatcher itself on memory layers: one slot per layer, gone again at detach and when a layer
 is removed, hooks isolated from each other, a save started from inside a hook not dispatched twice, and, in a child,
@@ -178,6 +180,21 @@ def add(layer, geom, **attrs):
     layer.endEditCommand()
 
 
+def paste(layer, name, new_name):
+    """QGIS's Paste Features of one feature into its own layer: its attributes by name, never fid, one edit
+    command. The copy carries the original's FiberQ ID until the save gives it one of its own."""
+    original = layer.getFeature(fid_of(layer, name))
+    copy = QgsFeature(layer.fields())
+    copy.setGeometry(QgsGeometry(original.geometry()))
+    for field in layer.fields().names():
+        if field != "fid":
+            copy.setAttribute(field, original[field])
+    copy.setAttribute("naziv", new_name)
+    layer.beginEditCommand("Features pasted")
+    assert layer.addFeature(copy)
+    layer.endEditCommand()
+
+
 def move(layer, name, dx):
     """QGIS's vertex tool: one edit command around moveVertex. Returns the moved geometry."""
     fid = fid_of(layer, name)
@@ -209,6 +226,7 @@ if CASE == "vertex_undo":
 else:
     new_cable = line(120.0, length=250.0)
     add(cables, new_cable, naziv="C-new", slack_m=0.0)
+    paste(cables, "C-1", "C-1 copy")
     EXPECTED["C-new"] = ground_length(new_cable, cables, project=project)
     EXPECTED["C-1"] = ground_length(move(cables, "C-1", 200.0), cables, project=project)
     trigger = None
@@ -275,8 +293,11 @@ for table_name, field in (("Route", "duzina"), ("Underground_cables", "duzina_m"
 with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % PATH, uri=True)) as db:
     slacks = db.execute('SELECT duzina_m FROM "Optical_slack"').fetchall()
     slack_m = dict(db.execute('SELECT naziv, slack_m FROM "Underground_cables"').fetchall())
+    # The FiberQ ID of every row of every table that has the column.
+    UUIDS = {name: [row[0] for row in db.execute('SELECT fiberq_uuid FROM "%s"' % name)]
+             for name in ("Route", "Underground_cables", "Poles", "Optical_slack")}
 print("RESULT " + json.dumps({"stored": STORED, "expected": EXPECTED, "saved": SAVED, "live": LIVE,
-                              "slacks": slacks, "slack_m": slack_m, "lines": LINES}), flush=True)
+                              "slacks": slacks, "slack_m": slack_m, "uuids": UUIDS, "lines": LINES}), flush=True)
 plugin.unload()
 print("DONE", flush=True)
 sys.stdout.flush()
@@ -302,9 +323,17 @@ def _assert_lengths(result, names, output):
 
 
 def _saved(tmp_path, case):
+    """One case's save in a child: exit 0, and every row in the file with a FiberQ ID of its own (the FiberQ ID
+    sweep runs first at every save the dispatcher runs; the cases add with QGIS's Add Feature, which leaves the ID
+    blank, and paste C-1, whose copy carries C-1's)."""
     code, result, output = _save(tmp_path, case)
     assert code == 0 and result is not None, "%s exited %s (-11 is SIGSEGV):\n%s" % (case, code, output)
     assert "DONE" in output, output
+    values = [value for rows in result["uuids"].values() for value in rows]
+    assert all(value is not None and str(value).strip() for value in values), (
+        "a feature was saved with no FiberQ ID: %r\n%s" % (result["uuids"], output))
+    shared = sorted({value for value in values if values.count(value) > 1})
+    assert not shared, "FiberQ IDs saved twice: %r in %r\n%s" % (shared, result["uuids"], output)
     return result, output
 
 
@@ -610,7 +639,7 @@ def test_the_plugin_installs_it_with_the_length_sync_and_takes_it_down():
 
     initgui = inspect.getsource(mp.FiberQPlugin.initGui)
     assert "install_commit_dispatch(" in initgui
-    assert "hooks=[self._length_sync]" in initgui
+    assert "hooks=[self._identity_sync, self._length_sync]" in initgui
     assert initgui.index("install_length_sync(") < initgui.index("install_commit_dispatch(")
     unload = inspect.getsource(mp.FiberQPlugin.unload)
     assert "dispatch.detach()" in unload and "self._commit_dispatch = None" in unload

@@ -12,7 +12,7 @@ also what ``tests/test_bench_harness.py`` asks in CI.
 
 One process for all rows, where ``bench.py`` gives each row its own: fairness
 rule 9 (nothing leaks between scenarios) is there to protect a published
-number, and a smoke run publishes none. The 23 QgsApplication starts it saves
+number, and a smoke run publishes none. The 33 QgsApplication starts it saves
 are most of the cost. The timings in the output are there to tell a human which
 row is slow; they are not comparable with anything, having had no warm-up and
 no repetitions.
@@ -41,9 +41,9 @@ import bench_common as common                                        # noqa: E40
 import bench_worker as worker                                        # noqa: E402
 import bench_support as support                                      # noqa: E402
 
-#: Cables for the ``slack_generate`` row. The benchmark measures 50; a smoke run
-#: only has to show the post-condition holds, and 50 cables are 11 of the 17
-#: seconds the whole pass costs.
+#: Cables for the three ``slack_generate`` rows. The benchmark measures 50; a
+#: smoke run only has to show the post-conditions hold, and 50 cables would
+#: make every pass longer.
 DEFAULT_K = 2
 
 
@@ -59,7 +59,7 @@ def parse_args(argv):
                         help="run only these rows; repeatable")
     parser.add_argument("--size", default=None, help="label for the dataset")
     parser.add_argument("--k", type=int, default=DEFAULT_K,
-                        help="cables for slack_generate (default %d)" % DEFAULT_K)
+                        help="cables for the three slack_generate rows (default %d)" % DEFAULT_K)
     parser.add_argument("--expect-digest", default=None,
                         help="refuse to run unless the manifest digest matches")
     parser.add_argument("--keep-samples", type=int, default=3)
@@ -71,12 +71,18 @@ def run_row(session, spec, keep):
 
     Every failure is caught, including ``SystemExit``: the scenario factories
     raise it when the dataset cannot support a row, and one such row must be
-    reported by name rather than take the other twenty-one with it.
+    reported by name rather than take the other rows with it. The row's
+    ``after()`` is taken from the session as soon as the row is built, and runs
+    once whatever happened, so a row that failed or was skipped still takes its
+    commit-time hooks off the project before the next row; a failure there is
+    recorded in the row, never raised.
     """
     row = spec.describe()
     started = time.perf_counter()
+    after = value = None
     try:
         run = session.prepare(spec.name)
+        after, session.after = session.after, None
         missing = spec.missing_layers()
         if missing:
             row.update(status="skipped",
@@ -87,10 +93,18 @@ def run_row(session, spec, keep):
             value = run()
         finally:
             row["sanity"] = support.sanity_off(probe, restore)
-        session.finish()
     except BaseException:
         row["status"] = "failed"
         row["traceback"] = traceback.format_exc().splitlines()[-12:]
+        return row
+    finally:
+        if after is not None:
+            try:
+                after()
+            except BaseException:
+                row["status"] = "failed"
+                row["after_traceback"] = traceback.format_exc().splitlines()[-12:]
+    if row.get("status") == "failed":
         return row
     row.update(status="ok", result=value, result_digest=common.result_digest(value),
                seconds=round(time.perf_counter() - started, 3))
@@ -182,7 +196,7 @@ def main(argv=None):
              tally["errors"]))
     for row in rows:
         if row.get("status") != "ok":
-            why = row.get("detail") or row.get("traceback") or ""
+            why = row.get("detail") or row.get("traceback") or row.get("after_traceback") or ""
             print("  not ok: %-24s %s" % (row["scenario"], str(why)[:160]))
     common.flush_and_exit(0 if result["status"] == "ok" else 1)
 

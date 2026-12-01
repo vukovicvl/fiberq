@@ -74,9 +74,15 @@ identifier that stays with the feature no matter what happens to it:
 - It is a **standing invariant**, not a one-time conversion: an idempotent backfill
   runs on **every** project load, so features that appear later (imports, external
   edits, interchange round-trips) are healed and given an identity too.
-- Splitting a feature (for example **Cut infrastructure**) gives each resulting
-  half a **fresh** `fiberq_uuid` — the two parts are genuinely distinct features,
-  not two copies sharing one identity.
+- Splitting a feature gives each resulting part its own `fiberq_uuid`: the two
+  parts are distinct features, not two copies sharing one identity. One part may
+  keep the original's. From FiberQ 1.8.0, after QGIS's **Split Features** one part
+  keeps it, and FiberQ gives the other a fresh one when you save the layer, except
+  in a project that uses buffered transaction groups, where nothing runs at the
+  save: there both parts keep the original's, which Validate project reports;
+  clear the `fiberq_uuid` of one of them, and it gets a fresh one when the project
+  is next opened. **Cut infrastructure** and **Add breakpoint** give both halves
+  fresh ones.
 
 `fiberq_uuid` is shown in the attribute table under the display alias
 **"FiberQ UUID"**.

@@ -210,6 +210,9 @@ CRITICAL = {
         "ExportManager._project_is_unreadable",
         "ExportManager._replace_with_fresh_layer",
         "ExportManager._repoint",
+        # v1.8.0, unclaimed (WP5-FU-2): whether the move into a GeoPackage
+        # keeps the fids FiberQ Undo's places in the layer go by.
+        "_written_as_read",
         "ExportManager._save_style",
         "ExportManager._write_layer",
         "ExportManager._write_metadata",
@@ -341,6 +344,33 @@ CRITICAL = {
         "FiberQUndoManager._add_feature",
         "FiberQUndoManager._delete_feature",
         "FiberQUndoManager._restore_feature",
+        # v1.8.0, unclaimed (WP5-FU-2): FiberQ Undo follows its own features by
+        # fid, through Change element type and the commits that save them, and
+        # says when it cannot name one.
+        "FiberQUndoManager.follow",
+        "FiberQUndoManager._committed",
+        "FiberQUndoManager._prune",
+        "FiberQUndoManager._unwatch",
+        "FiberQUndoManager._refuse",
+        # ... a buffered transaction group's save only once it went through, or
+        # once its call returned, leaving its wait open while the call runs,
+        "FiberQUndoManager._confirmed",
+        "FiberQUndoManager._ended",
+        "_still_saving",
+        "FiberQUndoManager._saving",
+        "FiberQUndoManager._settle",
+        "FiberQUndoManager._settle_all",
+        "FiberQUndoManager._move",
+        "_disconnect",
+        # ... a place only in the layer it was recorded in, unless FiberQ moved
+        # that layer into a GeoPackage,
+        "_token",
+        "_same_layer",
+        "FiberQUndoManager.mark_of",
+        "FiberQUndoManager.names",
+        "FiberQUndoManager.moved_into_geopackage",
+        # ... and does not vouch for a re-add beside the add it starts from.
+        "_waits_holding",
     }),
     # R4
     # R4. _export picks the writer and _measured_length / _note_lines are where
@@ -475,6 +505,15 @@ CRITICAL = {
     "fiberq/core/commit_dispatch.py": frozenset({
         "CommitDispatch._before_commit",
         "commit_targets",
+    }),
+    # v1.8.0, unclaimed (WP5-FU-2): the commit-time hook that gives copies, split
+    # parts and new features their own FiberQ ID, and its write. It writes into
+    # the user's edit buffer from inside the save, so nothing in it may go quiet.
+    "fiberq/core/identity_sync.py": frozenset({
+        "IdentitySync.sweep",
+        "IdentitySync._sweep",
+        "IdentitySync._stamp",
+        "IdentitySync._project_cleared",
     }),
 }
 
@@ -893,9 +932,22 @@ def test_d_package_wide_silence_does_not_grow():
 #: moved. Then two, unclaimed (v1.8.0), in a file of their own:
 #: core/commit_dispatch.py's slot, from which every commit-time hook writes,
 #: and commit_targets, which picks the layers a save may write into. No R-row
-#: moved.
-HARDENED_FUNCTIONS = 221
-HARDENED_FILES = 27
+#: moved. Then three, unclaimed (v1.8.0, WP5-FU-2), in a file of their own:
+#: core/identity_sync.py's sweep, its per-layer step and the write that gives a
+#: feature its own FiberQ ID. No R-row moved. Then twenty-one, unclaimed
+#: (v1.8.0, WP5-FU-2), in files already here: the slot that empties the sweep's
+#: records when the project is cleared, and FiberQ Undo's following of its
+#: features by fid (follow, _committed, _prune, _unwatch), through a buffered
+#: transaction group's save only once it went through or its call returned
+#: (_confirmed, _ended, _still_saving, _settle, _settle_all, _move,
+#: _disconnect), with its wait left open by a press while the call runs
+#: (_saving), in the layer a place was recorded in only (_token, _same_layer)
+#: unless FiberQ moved that layer into a GeoPackage (mark_of, names,
+#: moved_into_geopackage, and export_manager's _written_as_read), its re-add
+#: that does not vouch for an ID beside an add of it still waiting
+#: (_waits_holding), and its refusal (_refuse). No R-row moved.
+HARDENED_FUNCTIONS = 245
+HARDENED_FILES = 28
 
 
 def test_the_hardened_set_is_not_quietly_narrowed():

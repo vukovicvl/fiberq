@@ -15,8 +15,8 @@ Dev tooling. Never shipped: the plugin zip holds committed ``fiberq/`` files onl
 import os
 import random
 
-from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
-                       QgsVectorLayer)
+from qgis.core import (Qgis, QgsFeature, QgsFeatureRequest, QgsGeometry, QgsPointXY,
+                       QgsProject, QgsVectorLayer)
 
 from bench_support import (centre_canvas, first_name, layer_by_name, point_of,
                            polyline)
@@ -571,6 +571,322 @@ def sc_route_path(ctx):
             lengths.append(len(path))
         return {"paths": len(lengths), "vertices": lengths}
     return run
+
+
+# --- v1.8.0: the commit-time hooks (WP5-FU-2) ------------------------------
+#: Poles copied by each paste row: the "100 features" of the identity record
+#: halved, enough for the sweep's IN lists and the memory provider's column read.
+PASTED = 50
+
+
+def _module(name):
+    """The fiberq module ``name``, or None on a tree that does not have it."""
+    import importlib
+    import importlib.util
+    if importlib.util.find_spec(name) is None:
+        return None
+    return importlib.import_module(name)
+
+
+def _install_hooks():
+    """The commit-time hooks initGui installs, on whichever tree is measured; the callable that detaches them.
+
+    The worker builds the plugin without ``initGui``, so no other row runs a
+    commit-time hook. v1.7.0 has LengthSync alone, connected to the layers'
+    own commit signals; v1.8.0 runs the FiberQ ID sweep and LengthSync from one
+    commit dispatcher, in that order.
+    """
+    project = QgsProject.instance()
+    length = _module("fiberq.core.length_sync").install(project)
+    installed = [length]
+    dispatch = _module("fiberq.core.commit_dispatch")
+    if dispatch is not None:
+        identity = _module("fiberq.core.identity_sync")
+        hooks = [length]
+        if identity is not None:
+            hooks.insert(0, identity.install(project))
+            installed.append(hooks[0])
+        installed.append(dispatch.install(project, hooks=hooks))
+
+    def detach():
+        for hook in reversed(installed):
+            if hook is not None:
+                hook.detach()
+    #: What was attached, for the rows that report it: v1.7.0 has LengthSync alone.
+    detach.hooks = sorted(type(hook).__name__ for hook in installed if hook is not None)
+    return detach
+
+
+def _paste(source, target, count=PASTED):
+    """QGIS's Paste Features of the first ``count`` features of ``source`` into ``target``: their attributes by
+    name (never ``fid``), so each copy keeps its source's FiberQ ID, in one edit command. The source IDs."""
+    names = [name for name in target.fields().names()
+             if name != "fid" and source.fields().indexOf(name) >= 0]
+    copies, ids = [], set()
+    for fid in sorted_fids(source)[:count]:
+        original = source.getFeature(fid)
+        copy = QgsFeature(target.fields())
+        copy.setGeometry(QgsGeometry(original.geometry()))
+        for name in names:
+            copy.setAttribute(name, original[name])
+        copies.append(copy)
+        ids.add(str(original["fiberq_uuid"]))
+    assert len(copies) == count, "the dataset has %d features to copy, not %d" % (len(copies), count)
+    target.beginEditCommand("Features pasted")
+    for copy in copies:
+        assert target.addFeature(copy)
+    target.endEditCommand()
+    return ids, copies
+
+
+def _committed(layer):
+    """The features a plain commit of ``layer`` saves, as its ``committedFeaturesAdded`` lists them."""
+    saved = []
+
+    def took(_layer_id, features):
+        saved.extend(features)
+    layer.committedFeaturesAdded.connect(took)
+    return saved, lambda: layer.committedFeaturesAdded.disconnect(took)
+
+
+def _paste_commit(ctx, target, source=None):
+    """Paste ``PASTED`` poles into ``target`` outside the timed region; time the commit of ``target``."""
+    if source is None:
+        source = role("poles")
+    detach = _install_hooks()
+    try:
+        assert target.startEditing()
+        ids, _copies = _paste(source, target)
+        saved, disconnect = _committed(target)
+    except BaseException:
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert target.commitChanges(), target.commitErrors()
+        assert len(saved) == PASTED, (len(saved), PASTED)
+        kept = sum(1 for feature in saved if str(feature["fiberq_uuid"]) in ids)
+        return {"pasted": PASTED, "saved": len(saved),
+                # v1.8.0 gives each copy its own FiberQ ID; v1.7.0 kept every copied one.
+                "_given_their_own_id": PASTED - kept}
+
+    def after():
+        disconnect()
+        detach()
+    return run, after
+
+
+@scenario("hooked_place_commit", pf="FU-2", mutating=True, needs=("poles",),
+          post="the placed pole is saved with the FiberQ ID it was placed with")
+def sc_hooked_place_commit(ctx):
+    """The commit of one pole that FiberQ placed, with a FiberQ ID it generated, into an open edit session."""
+    from fiberq.utils.uuid_utils import set_feature_uuid
+    layer = role("poles")
+    detach = _install_hooks()
+    try:
+        origin = a_route_vertex()
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(origin.x() + 3.0, origin.y() + 3.0)))
+        set_feature_uuid(feature)
+        placed = str(feature["fiberq_uuid"])
+        assert layer.startEditing() and layer.addFeature(feature)
+        saved, disconnect = _committed(layer)
+    except BaseException:
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert layer.commitChanges(), layer.commitErrors()
+        assert [str(f["fiberq_uuid"]) for f in saved] == [placed], [f.attributes() for f in saved]
+        return {"saved": len(saved), "kept_its_id": True}
+
+    def after():
+        disconnect()
+        detach()
+    return run, after
+
+
+@scenario("hooked_paste_commit", pf="FU-2", mutating=True, needs=("poles",),
+          post="the pasted poles are all saved")
+def sc_hooked_paste_commit(ctx):
+    """The commit of 50 poles pasted into their own GeoPackage layer, each with its source's FiberQ ID."""
+    layer = role("poles")
+    return _paste_commit(ctx, layer)
+
+
+@scenario("hooked_paste_commit_memory", pf="FU-2", mutating=True, needs=("poles",),
+          post="the pasted poles are all saved")
+def sc_hooked_paste_commit_memory(ctx):
+    """The same paste into a memory layer of poles (a layer FiberQ made this session), read by its column.
+
+    The layer is a copy of the poles under their pre-1.0 name, which is a
+    FiberQ layer name; the copies are pasted from it into it.
+    """
+    source = role("poles")
+    layer = QgsVectorLayer("Point?crs=%s" % source.crs().authid(), "Stubovi", "memory")
+    layer.dataProvider().addAttributes([field for field in source.fields().toList() if field.name() != "fid"])
+    layer.updateFields()
+    copies = []
+    for feature in source.getFeatures():
+        clone = QgsFeature(layer.fields())
+        clone.setGeometry(feature.geometry())
+        for name in layer.fields().names():
+            clone.setAttribute(name, feature[name])
+        copies.append(clone)
+    assert layer.dataProvider().addFeatures(copies)[0]
+    QgsProject.instance().addMapLayer(layer)
+    return _paste_commit(ctx, layer, source=layer)
+
+
+@scenario("hooked_paste_commit_cross_layer", pf="FU-2", mutating=True, needs=("poles", "manholes"),
+          post="the pasted poles are all saved")
+def sc_hooked_paste_commit_cross_layer(ctx):
+    """The same 50 poles pasted into the Manholes layer of the same GeoPackage."""
+    return _paste_commit(ctx, role("manholes"))
+
+
+@scenario("hooked_paste_commit_auto_keep", pf="FU-2", mutating=True, needs=("poles",),
+          post="the pasted poles are all saved and the layer stays editable")
+def sc_hooked_paste_commit_auto_keep(ctx):
+    """The paste of 50 poles into their own layer in "Automatic transaction groups", saved keeping editing.
+
+    The whole GeoPackage is one group, so the save starts every layer's
+    commit; in v1.8.0 the sweep runs once, from the slot of the layer saved,
+    for every FiberQ layer of the group.
+    """
+    project = QgsProject.instance()
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+    layer = role("poles")
+    detach = _install_hooks()
+    try:
+        assert layer.startEditing()
+        ids, copies = _paste(role("poles"), layer)
+        fids = [copy.id() for copy in copies]
+        assert all(fid >= 0 for fid in fids), "not saved through the group's transaction"
+    except BaseException:
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert layer.commitChanges(False), layer.commitErrors()
+        assert layer.isEditable()
+        saved = list(layer.getFeatures(QgsFeatureRequest().setFilterFids(fids)))
+        assert len(saved) == PASTED, (len(saved), PASTED)
+        kept = sum(1 for feature in saved if str(feature["fiberq_uuid"]) in ids)
+        return {"pasted": PASTED, "saved": len(saved), "_given_their_own_id": PASTED - kept}
+
+    def after():
+        detach()
+        for other in project.mapLayers().values():
+            if getattr(other, "isEditable", lambda: False)():
+                other.rollBack()
+        if hasattr(project, "setTransactionMode"):
+            project.setTransactionMode(Qgis.TransactionMode.Disabled)
+        else:
+            project.setAutoTransaction(False)
+    return run, after
+
+
+# --- v1.8.0: the user paths above with the commit-time hooks attached ------
+#: Cables of the automatic-group Generate row: 40 commits on the XS city, each
+#: one running every hook for every layer of the group. Fewer when the run's
+#: ``--k`` is lower (the smoke run's 2).
+AUTO_K = 10
+
+
+def _hooked(ctx, factory, ctx_k=None):
+    """``factory``'s row with the commit-time hooks initGui installs, which no other tool row runs.
+
+    The hooks are attached before the row's own setup and detached in
+    ``after()``, or at once when the setup raises (a factory raises SystemExit
+    on a dataset that cannot support its row). Which hooks ran is reported
+    under ``_hooks``, left out of the digest: v1.7.0 runs LengthSync alone,
+    v1.8.0 the FiberQ ID sweep and LengthSync from one commit dispatcher.
+    """
+    detach = _install_hooks()
+    if ctx_k is not None:
+        ctx = dict(ctx, k=ctx_k)
+    try:
+        built = factory(ctx)
+    except BaseException:
+        detach()
+        raise
+    run, after = built if isinstance(built, tuple) else (built, None)
+
+    def hooked_run():
+        facts = run()
+        facts["_hooks"] = detach.hooks
+        return facts
+
+    def both():
+        try:
+            if after is not None:
+                after()
+        finally:
+            detach()
+    return hooked_run, both
+
+
+@scenario("hooked_manhole_click", pf="FU-2", mutating=True, needs=("route",),
+          post="one manhole feature per click")
+def sc_hooked_manhole_click(ctx):
+    """``manhole_click`` with the hooks attached: the placement's own commit runs them."""
+    return _hooked(ctx, sc_manhole_click)
+
+
+@scenario("hooked_slack_click", pf="FU-2", mutating=True, needs=("underground", "slack"),
+          post="one slack feature per click")
+def sc_hooked_slack_click(ctx):
+    """``slack_click`` with the hooks attached: the slack's commit and its cable's re-total run them."""
+    return _hooked(ctx, sc_slack_click)
+
+
+@scenario("hooked_lay_cable", pf="FU-2", mutating=True,
+          needs=("route", "joint_closures", "underground"),
+          post="exactly one new cable feature")
+def sc_hooked_lay_cable(ctx):
+    """``lay_cable`` with the hooks attached: the new cable's commit runs them."""
+    return _hooked(ctx, sc_lay_cable)
+
+
+@scenario("hooked_slack_generate", pf="FU-2", mutating=True, needs=("underground", "slack"),
+          post="two terminal slacks per selected cable")
+def sc_hooked_slack_generate(ctx):
+    """``slack_generate`` with the hooks attached, for the run's ``--k`` cables (50 by default)."""
+    return _hooked(ctx, sc_slack_generate)
+
+
+@scenario("hooked_slack_generate_auto", pf="FU-2", mutating=True, needs=("underground", "slack"),
+          post="two terminal slacks per selected cable")
+def sc_hooked_slack_generate_auto(ctx):
+    """``slack_generate`` for ``AUTO_K`` cables in "Automatic transaction groups", with the hooks attached.
+
+    The whole GeoPackage is one group, so every commit of the tool runs the
+    dispatcher's slot of every layer of the group, and v1.8.0 sweeps every
+    FiberQ layer of the group from the slot of the layer saved.
+    """
+    project = QgsProject.instance()
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+    run, after = _hooked(ctx, sc_slack_generate, ctx_k=min(int(ctx["k"]), AUTO_K))
+
+    def back_to_plain():
+        try:
+            after()
+        finally:
+            for other in project.mapLayers().values():
+                if getattr(other, "isEditable", lambda: False)():
+                    other.rollBack()
+            if hasattr(project, "setTransactionMode"):
+                project.setTransactionMode(Qgis.TransactionMode.Disabled)
+            else:
+                project.setAutoTransaction(False)
+    return run, back_to_plain
 
 
 # --- controls: these must NOT change. They detect noise. ------------------

@@ -6,6 +6,120 @@ Independent undo/redo system for FiberQ toolbar operations.
 This operates separately from QGIS's built-in undo (Ctrl+Z) to provide
 reliable undo for plugin-created features across multiple layers.
 
+FiberQ Undo follows its own features by fid, never by a copied FiberQ ID. An
+operation names the layer, the fid and the ``fiberq_uuid`` of its feature, and
+acts only on the feature at that fid while it still holds that ID; otherwise it
+refuses and says so, and removes or changes nothing. FiberQ's own operations
+that move or put back a feature give the operations that name it its new place:
+Change element type (``follow``, from the source to the target and back), FiberQ
+Undo's re-add of a deleted feature and Redo's re-add of an added one. The places
+they moved it from stay with the operation, oldest first: when the user takes
+such a move back with QGIS's Undo or a discard, the feature back at one of them,
+still holding the ID, is the one the operation is about. Splitting a route,
+merging routes and Cut infrastructure replace a feature with new features that
+have IDs of their own: an operation that named it then refuses. An add left
+waiting in an edit session has a temporary fid until its layer is saved, and the
+commit gives the operation the saved one (``committedFeaturesAdded``) when the
+add there still holds the operation's ID and no other feature of that commit
+holds it, in an ordinary edit buffer and in a buffered transaction group, also
+after the project was read again, which gives its layers the ids the closed
+project's layers had. Any other temporary fid of that layer, in an operation
+that recorded an ID, names nothing from then on. In a buffered transaction group
+the save can still fail once the commit has saved the adds, and the operation
+waits: it takes the saved fid when the save goes through, which QGIS says with
+the layer's afterCommitChanges inside the commit call, and, when the data source
+refused the save, at the first look after the call returned; both times only
+while the feature saved there then holds the ID. That look comes at the first
+turn of the event loop after the call returned, unless code connected to the
+save ran an event loop inside the commit call (processEvents, a modal dialog):
+while the layer's data provider holds the group's transaction, which it does at
+each signal QGIS emits for the layers' saved adds and changes, but not at the
+checks before them, at afterCommitChanges, editingStopped, layerModified or a
+refused save's dataChanged, which QGIS emits inside the call too, nor before or
+after the call, or an add of the wait is still among the layer's edit buffer's
+adds, the save is still running, so the wait is not decided then and is looked
+at again a moment later, also once the call returned. A FiberQ Undo or Redo
+pressed in such an event loop then leaves the wait open, undoes or redoes
+nothing and says that the layer is still being saved; one pressed in an event
+loop that code connected to a layer's afterCommitChanges or editingStopped runs
+is handled as once the call returned (see the limits below). QGIS drops a
+refused save's adds from its edit buffer and takes the file back, so their
+temporary fids name nothing from then on, but a table also open in a second
+layer can keep an add in the file, and FiberQ Undo then removes FiberQ's own
+feature there. In a script that goes on before the event loop runs, a wait ends
+at the layer's next save that adds features to it, at the next FiberQ Undo or
+Redo once the call returned, at clear() or at detach(), and the wait's temporary
+fids name nothing from then on, also where a second layer kept the add in the
+file: FiberQ Undo then refuses FiberQ's own feature there. A wait whose layer
+was deleted, removed from the project or with the project cleared, ends at the
+next look at it, and its temporary fids name nothing. In an automatic
+transaction group an add has its saved fid at once.
+
+A place recorded in a GeoPackage layer, an SQLite file or a SpatiaLite layer
+stays valid when the project is read again: the layer read again has the id it
+had, and its features their fids. A place recorded in a layer of any other data
+source names a feature only while the project holds the layer object it was
+recorded in (``_token``): a memory layer read again with the project comes back
+empty under the same id and hands its fids out again, so a place recorded before
+the read names nothing after it. When FiberQ itself moves a layer into a
+GeoPackage (Save all layers to GeoPackage, auto-save), the places recorded in it
+under the mark it carried, or under none, outlive the layer object from then on,
+as those of a GeoPackage layer do, only where the fids show that the move kept
+them and only at a fid the layer held at the move: a GeoPackage layer read it,
+or the memory, OGR or SpatiaLite provider did and its fids ran from 1 without a
+gap; each feature held its own fid, or none, in a column named fid other than
+the layer's key, where there is one; and it reads the same fids after the move.
+QGIS's writer numbers the features from 1 in the order the layer hands them out,
+which those three providers do by fid, except an OGR file whose features carry
+ids of their own in another order, such as a GeoJSON file written elsewhere,
+until QGIS saves an edit to it, and takes a column named fid, as a GeoPackage
+table's key usually is, for the fids; so after a gap, from a shapefile, whose
+fids start at 0, and from a column named fid that holds other fids, the features
+get other fids, while a GeoPackage layer's features keep theirs, a gap included,
+where its key column is named fid; a table keyed by a column of another name has
+its features numbered from 1 too, so after a gap its places name nothing. A
+place whose feature was deleted before the move or hidden by a filter, which the
+writer leaves out, names nothing from then on: the GeoPackage hands a fid above
+its highest out to the next feature saved there. Everywhere else those places
+name nothing from then on too, and FiberQ Undo refuses them
+(``moved_into_geopackage``). The move reads the layer's fids, and tells FiberQ
+Undo, only for a layer one of its operations names (``names``).
+
+Limits: in an automatic transaction group a GeoPackage can hand a recorded fid
+out again after Rollback Edits, or after QGIS's Undo of an add, and a QGIS copy
+holding the ID that takes that fid is then taken for the feature, as it is in a
+table whose key has no AUTOINCREMENT, which hands the largest fid out again once
+that row's delete is saved, in the session and after the project was read again.
+A script that saves again before the event loop runs while a wait is still open,
+in the buffered group or after switching the project to automatic transaction
+groups, lets that save's afterCommitChanges give the wait the fid of a QGIS copy
+holding the ID, and FiberQ Undo then removes that copy. A FiberQ Undo or Redo
+pressed in an event loop that code connected to a layer's afterCommitChanges or
+editingStopped runs inside a buffered save's commit call, once QGIS let the
+group's transaction go, is handled as once the call returned: it ends the wait
+as for a failed save and refuses the operation of a save that went through,
+naming causes none of which holds (measured on 4.4), or undoes only in the edit
+buffer, which QGIS then discards, and says that it did (measured on 3.40, 4.2
+and 4.4; a redo likewise on 4.4), or says that the layer could not be opened for
+editing and drops the operation (measured on 3.40, 4.2 and 4.4). A place
+recorded in a PostGIS layer, or in one of another database provider, names
+nothing once the project was read again, and so does a place recorded before
+QGIS's Make Permanent or Change Data Source moved its layer into a GeoPackage:
+FiberQ Undo refuses those, and removes nothing. QGIS's own Make Permanent of a
+memory layer whose fids have a gap, done in the session, gives the features
+above the gap new fids, and FiberQ is not told of that move: FiberQ Undo then
+refuses an operation on such a feature that recorded an ID, as changed outside
+FiberQ, and for one that recorded none it removes another feature, the one now
+at the recorded fid (measured on 3.40 and 4.4). After FiberQ's own move of a
+layer into a GeoPackage whose fids do not show that the move kept them, FiberQ
+Undo refuses its own feature there, also in a layer of another provider, such as
+a database's or a virtual layer, whose fids the move can keep too. A step that a
+script recorded with no ID, in a file whose features carry ids of their own in
+another order, such as a GeoJSON file written elsewhere, before QGIS saved an
+edit to it, can name another feature once FiberQ moved the layer into a
+GeoPackage, and FiberQ Undo then removes that feature (measured on 3.22, 3.40,
+4.2 and 4.4).
+
 Usage:
     # After placing a feature:
     undo_manager.record_add(layer, feature)
@@ -18,17 +132,22 @@ Usage:
     undo_manager.redo()
 """
 
+import functools
 import time
 from collections import deque
 from enum import Enum
+from uuid import uuid4
 
 from qgis.core import (
     QgsExpression, QgsFeatureRequest, QgsProject, QgsRectangle, QgsVectorLayer, QgsFeature, QgsGeometry
 )
-from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
+from ..utils.commit_window import uses_buffered_groups
 from ..utils.errors import OperationErrors, commit_and_take_ids
+from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carrier, forget_trusted, trust_once
 from ..utils.logger import get_logger
 from ..utils.spatial import indexable_box
 logger = get_logger(__name__)
@@ -42,6 +161,19 @@ _HELD_BACK = QT_TRANSLATE_NOOP(
     'FiberQUndo',
     "this could not be saved to {layer} and has been left on the undo list, still showing on the"
     " map. Clear whatever is holding the file and undo again.")
+_UNDO_SAVING = QT_TRANSLATE_NOOP(
+    'FiberQUndo',
+    "{layer} is still being saved, so nothing was undone and this has been left on the undo list. Undo"
+    " again once the save is done.")
+_REDO_SAVING = QT_TRANSLATE_NOOP(
+    'FiberQUndo',
+    "{layer} is still being saved, so nothing was redone and this has been left on the redo list. Redo"
+    " again once the save is done.")
+_GONE = QT_TRANSLATE_NOOP(
+    'FiberQUndo',
+    "FiberQ cannot tell which feature in {layer} it recorded, so nothing was removed: it is gone or was"
+    " changed outside FiberQ, a save of it failed, another feature holds its FiberQ ID, FiberQ saved its"
+    " layer to a GeoPackage, or the project was opened again")
 _FIELDS_GONE = QT_TRANSLATE_NOOP(
     'FiberQUndo',
     "{layer} no longer has the column(s) {columns}, so what was restored is missing those values")
@@ -49,6 +181,10 @@ _GEOMETRY_REFUSED = QT_TRANSLATE_NOOP(
     'FiberQUndo', "the layer would not take the earlier shape of this feature")
 _ATTRIBUTES_REFUSED = QT_TRANSLATE_NOOP(
     'FiberQUndo', "{count} of this feature's earlier values were refused by the layer")
+
+#: How long, in milliseconds, FiberQUndoManager._ended waits before it looks
+#: again at a buffered save that still saves the layers' changes.
+_STILL_SAVING_MS = 50
 
 
 # =============================================================================
@@ -76,25 +212,57 @@ class UndoOp:
     """
 
     __slots__ = (
-        'op_type', 'layer_id', 'layer_name', 'feature_id',
+        'op_type', 'layer_id', 'layer_name', 'feature_id', 'layer_token',
         'geometry_wkt', 'attributes', 'old_geometry_wkt', 'old_attributes',
-        'timestamp', 'description'
+        'timestamp', 'description', 'earlier', 'readds'
     )
 
     def __init__(self, op_type, layer_id, layer_name, feature_id,
                  geometry_wkt=None, attributes=None,
                  old_geometry_wkt=None, old_attributes=None,
-                 description=''):
+                 description='', layer_token=None):
         self.op_type = op_type
         self.layer_id = layer_id
         self.layer_name = layer_name
         self.feature_id = feature_id
+        self.layer_token = layer_token
         self.geometry_wkt = geometry_wkt          # current/new geometry
         self.attributes = attributes              # current/new attributes dict
         self.old_geometry_wkt = old_geometry_wkt  # previous geometry (MODIFY only)
         self.old_attributes = old_attributes      # previous attributes (MODIFY only)
         self.timestamp = time.time()
         self.description = description
+        # The places FiberQ's own operations moved the feature from, oldest
+        # first, as (layer id, layer name, fid, token): Change element type's
+        # sources and the places FiberQ Undo's and Redo's re-adds replaced. The
+        # feature at one of them is the one this operation is about again when
+        # the user takes the moves after it back (a QGIS Undo of the move's
+        # delete, of the re-add, a discard). (layer_id, layer_name, feature_id,
+        # layer_token) is the place the feature was moved to last, or recorded
+        # at. A fid of None names nothing: no feature was found for it, or it
+        # was a temporary fid its layer's save gave no saved fid: the add was
+        # gone, held another ID, or shared its ID with another feature of that
+        # save, or the save was one of a buffered transaction group that the
+        # data source refused (_ended, _settle); or FiberQ moved its layer
+        # into a GeoPackage, and its fids did not show that the move kept them
+        # or the layer did not hold the fid at the move
+        # (moved_into_geopackage). The token is None for a place recorded in a
+        # GeoPackage layer, an SQLite file or a SpatiaLite layer, and for one
+        # recorded under the mark a layer carried when FiberQ moved it into a
+        # GeoPackage since, its fids showing that the move kept them
+        # (moved_into_geopackage); for a place recorded in a layer of any
+        # other data source it marks that layer object (_token), and the place
+        # names nothing in another layer with that id, such as the same layer
+        # read again with the project.
+        self.earlier = []
+        # The places of FiberQ Redo's re-adds of an added feature, appended
+        # while each waits in its session under a temporary fid; _resolve
+        # never cuts them back. Read only so that FiberQ Redo does not vouch
+        # for a re-add beside an earlier one still waiting there with the ID
+        # (_waits_holding); they never name a feature to remove. FiberQ's
+        # move of the layer into a GeoPackage changes them as it changes the
+        # other places (moved_into_geopackage).
+        self.readds = []
 
     def __repr__(self):
         return (f"UndoOp({self.op_type.value}, {self.layer_name}, "
@@ -181,6 +349,26 @@ class FiberQUndoManager:
         #: then dropped so the provider would accept it; undo 2 reported success
         #: and never attempted a commit, and both rows were still on disk.
         self._unsaved = set()
+        #: layer id -> (layer, slot) connected to the layer's
+        #: committedFeaturesAdded while an operation names a feature of it by a
+        #: temporary fid, an add still waiting in an edit session: the commit
+        #: says the fid it was saved under (_committed). Only those layers.
+        self._watched = {}
+        #: layer id -> (layer, slot, places) for a commit of a buffered
+        #: transaction group that has saved the layer's adds and may still fail:
+        #: ``places`` maps (place, ID) to the place the commit gave it, and
+        #: ``slot`` is connected to the layer's afterCommitChanges, which QGIS
+        #: emits inside the commit call when the save goes through (_confirmed).
+        #: A wait still there with that slot at the first turn of the event loop
+        #: after the call returned belongs to a save QGIS refused, and is
+        #: decided the same way (_ended), which looks again a moment later while
+        #: the call still saves the layers' changes (_still_saving), when FiberQ
+        #: Undo and Redo leave it open too (_saving), and ends a wait whose
+        #: layer was deleted. In a script that goes on before the event loop
+        #: runs, a wait is ended by the layer's next commit that adds features
+        #: to it, a FiberQ Undo or Redo once the call returned, and the layer
+        #: let go (_unwatch: clear(), detach()) (_settle).
+        self._pending = {}
 
     # -----------------------------------------------------------------
     # Recording operations
@@ -220,10 +408,16 @@ class FiberQUndoManager:
                 feature_id=fid,
                 geometry_wkt=geom_wkt,
                 attributes=attrs,
-                description=_make_description(OpType.ADD, layer.name(), feature)
+                description=_make_description(OpType.ADD, layer.name(), feature),
+                layer_token=_token(layer)
             )
             self._undo_stack.append(op)
             self._redo_stack.clear()
+            # An add waiting in the session is named by its temporary fid until
+            # the commit of its layer says the saved one.
+            if fid is not None and fid < 0:
+                self._watch(layer)
+            self._prune()
             logger.debug(f"Undo recorded: {op}")
         except Exception as e:
             logger.debug(f"Error recording add for undo: {e}")
@@ -247,10 +441,12 @@ class FiberQUndoManager:
                 feature_id=feature.id(),
                 geometry_wkt=geom_wkt,
                 attributes=attrs,
-                description=_make_description(OpType.DELETE, layer.name(), feature)
+                description=_make_description(OpType.DELETE, layer.name(), feature),
+                layer_token=_token(layer)
             )
             self._undo_stack.append(op)
             self._redo_stack.clear()
+            self._prune()
             logger.debug(f"Undo recorded: {op}")
         except Exception as e:
             logger.debug(f"Error recording delete for undo: {e}")
@@ -278,10 +474,14 @@ class FiberQUndoManager:
                 attributes=attrs,
                 old_geometry_wkt=old_geom_wkt,
                 old_attributes=old_attrs,
-                description=_make_description(OpType.MODIFY, layer.name(), feature)
+                description=_make_description(OpType.MODIFY, layer.name(), feature),
+                layer_token=_token(layer)
             )
             self._undo_stack.append(op)
             self._redo_stack.clear()
+            if feature.id() < 0:
+                self._watch(layer)
+            self._prune()
             logger.debug(f"Undo recorded: {op}")
         except Exception as e:
             logger.debug(f"Error recording modify for undo: {e}")
@@ -297,8 +497,21 @@ class FiberQUndoManager:
         Returns:
             True if the undo was successful, False otherwise.
         """
+        # A buffered group's save that has not gone through by now never will,
+        # unless it still holds the group's transaction or an add of the wait:
+        # then the save decides. (Pressed in an event loop that code runs at a
+        # layer's afterCommitChanges inside the commit call, after the
+        # transaction, this ends the wait of a save that went through too.)
+        saving = self._saving()
+        if saving is None:
+            self._settle_all()
         if not self._undo_stack:
             self.iface.messageBar().pushInfo("FiberQ Undo", "Nothing to undo.")
+            return False
+        if saving is not None:
+            self.iface.messageBar().pushWarning(
+                "FiberQ Undo",
+                safe_format(QCoreApplication.translate('FiberQUndo', _UNDO_SAVING), _UNDO_SAVING, layer=saving))
             return False
 
         op = self._undo_stack.pop()
@@ -309,9 +522,11 @@ class FiberQUndoManager:
                 "FiberQ Undo",
                 f"Cannot undo — layer '{op.layer_name}' no longer exists."
             )
+            self._prune()
             return False
 
         success = False
+        refused = False
 
         # absorb=True because this is reached from a Qt slot: an exception
         # leaving here is QGIS's "unhandled Python error" dialog.
@@ -319,22 +534,32 @@ class FiberQUndoManager:
                              self.iface, absorb=True) as errors:
             if op.op_type == OpType.ADD:
                 # Undo add = delete the feature
-                success = self._delete_feature(layer, _resolve(layer, op), errors)
+                target = _resolve(op)
+                refused = target is None
+                if target is not None:
+                    layer = target[0]
+                    success = self._delete_feature(layer, target[1], errors)
 
             elif op.op_type == OpType.DELETE:
                 # Undo delete = re-add the feature
-                new_fid = self._add_feature(layer, op.geometry_wkt, op.attributes, errors)
+                new_fid = self._add_feature(layer, op.geometry_wkt, op.attributes, errors,
+                                            old_fid=op.feature_id)
                 if new_fid is not None:
-                    # Update the op with the new FID for redo
-                    op.feature_id = new_fid
+                    # The op, and any other that named the feature, name the
+                    # feature put back, for redo.
+                    self._replaced(op, layer, new_fid)
                     success = True
 
             elif op.op_type == OpType.MODIFY:
                 # Undo modify = restore old geometry/attributes
-                success = self._restore_feature(
-                    layer, _resolve(layer, op),
-                    op.old_geometry_wkt, op.old_attributes, errors
-                )
+                target = _resolve(op)
+                refused = target is None
+                if target is not None:
+                    layer = target[0]
+                    success = self._restore_feature(
+                        layer, target[1],
+                        op.old_geometry_wkt, op.old_attributes, errors
+                    )
 
         if success:
             # Hoisted out of the three arms, which pushed the identical text.
@@ -343,8 +568,11 @@ class FiberQUndoManager:
             )
             self._redo_stack.append(op)
             layer.triggerRepaint()
+        elif refused:
+            self._refuse(op, layer, self._undo_stack)
         else:
             self._stack_back(op, layer, errors)
+        self._prune()
 
         return success
 
@@ -364,6 +592,8 @@ class FiberQUndoManager:
         something to save; False when the target feature was simply not there.
         So a recoverable operation goes back on the undo stack and says so, and
         a hopeless one is still dropped rather than blocking the stack forever.
+        An operation whose feature FiberQ cannot name goes to :meth:`_refuse`
+        instead: nothing is held back by the file there.
         """
         try:
             recoverable = layer.isModified()
@@ -377,6 +607,42 @@ class FiberQUndoManager:
             safe_format(QCoreApplication.translate('FiberQUndo', _HELD_BACK), _HELD_BACK,
                         layer=layer.name()))
 
+    def _refuse(self, op, layer, stack):
+        """Say that FiberQ cannot name the feature ``op`` is about, and decide whether ``op`` stays on ``stack``.
+
+        No place FiberQ recorded for the feature holds it with the recorded
+        FiberQ ID, or, with no ID recorded, the place names no fid: the user
+        deleted it, or changed it, outside FiberQ; Split route, the merge of
+        routes or Cut infrastructure replaced it; QGIS dropped it at a save of a
+        buffered transaction group the data source refused, or, in a script that
+        went on before the event loop ran, reported it dropped while a second
+        layer of the same table kept it in the file; the save that gave it a fid
+        also saved another feature holding the ID, so FiberQ cannot tell which
+        one it added; FiberQ saved its layer to a GeoPackage, and its fids did
+        not show that the move kept them, or the layer did not hold its fid at
+        the move (moved_into_geopackage); or its layer was read again with the
+        project while the places recorded in it were held to the layer object
+        FiberQ recorded them in (a memory layer, PostGIS, also one QGIS's Make
+        Permanent moved into a GeoPackage since: _same_layer). The message names
+        these causes. Nothing is removed or changed on a guess (_resolve). The
+        operation goes back on ``stack`` while a layer of its places holds
+        unsaved edits, which the user may still take back with QGIS's Undo or a
+        discard, so that the next press tries again; otherwise it is dropped,
+        since nothing left to take back can bring the feature back.
+        """
+        self.iface.messageBar().pushWarning(
+            "FiberQ Undo",
+            safe_format(QCoreApplication.translate('FiberQUndo', _GONE), _GONE, layer=layer.name()))
+        project = QgsProject.instance()
+        for layer_id, _name, _fid, _token in _places(op):
+            other = project.mapLayer(layer_id)
+            try:
+                if other is not None and other.isModified():
+                    stack.append(op)
+                    return
+            except (AttributeError, RuntimeError) as exc:
+                logger.warning("could not read whether %s holds unsaved edits: %s", layer_id, exc)
+
     def redo(self):
         """
         Redo the last undone FiberQ operation.
@@ -384,8 +650,16 @@ class FiberQUndoManager:
         Returns:
             True if the redo was successful, False otherwise.
         """
+        saving = self._saving()
+        if saving is None:
+            self._settle_all()
         if not self._redo_stack:
             self.iface.messageBar().pushInfo("FiberQ Undo", "Nothing to redo.")
+            return False
+        if saving is not None:
+            self.iface.messageBar().pushWarning(
+                "FiberQ Undo",
+                safe_format(QCoreApplication.translate('FiberQUndo', _REDO_SAVING), _REDO_SAVING, layer=saving))
             return False
 
         op = self._redo_stack.pop()
@@ -396,29 +670,43 @@ class FiberQUndoManager:
                 "FiberQ Undo",
                 f"Cannot redo — layer '{op.layer_name}' no longer exists."
             )
+            self._prune()
             return False
 
         success = False
+        refused = False
 
         with OperationErrors(QCoreApplication.translate('FiberQUndo', _UNDO_TITLE),
                              self.iface, absorb=True) as errors:
             if op.op_type == OpType.ADD:
-                # Redo add = re-add the feature
-                new_fid = self._add_feature(layer, op.geometry_wkt, op.attributes, errors)
+                # Redo add = re-add the feature. When the add it starts from, or
+                # an earlier re-add of it, still waits in its session holding the
+                # ID, as after QGIS's Undo took FiberQ Undo's delete of it back,
+                # FiberQ does not vouch for the re-add against it (_add_feature).
+                new_fid = self._add_feature(layer, op.geometry_wkt, op.attributes, errors,
+                                            old_fid=op.feature_id, vouch=not _waits_holding(op, layer))
                 if new_fid is not None:
-                    op.feature_id = new_fid
+                    self._replaced(op, layer, new_fid)
                     success = True
 
             elif op.op_type == OpType.DELETE:
                 # Redo delete = delete the feature again
-                success = self._delete_feature(layer, _resolve(layer, op), errors)
+                target = _resolve(op)
+                refused = target is None
+                if target is not None:
+                    layer = target[0]
+                    success = self._delete_feature(layer, target[1], errors)
 
             elif op.op_type == OpType.MODIFY:
                 # Redo modify = apply the new state again
-                success = self._restore_feature(
-                    layer, _resolve(layer, op),
-                    op.geometry_wkt, op.attributes, errors
-                )
+                target = _resolve(op)
+                refused = target is None
+                if target is not None:
+                    layer = target[0]
+                    success = self._restore_feature(
+                        layer, target[1],
+                        op.geometry_wkt, op.attributes, errors
+                    )
 
         if success:
             self.iface.messageBar().pushInfo(
@@ -426,6 +714,8 @@ class FiberQUndoManager:
             )
             self._undo_stack.append(op)
             layer.triggerRepaint()
+        elif refused:
+            self._refuse(op, layer, self._redo_stack)
         else:
             # Same reasoning as undo's, onto the stack this came off.
             try:
@@ -438,6 +728,7 @@ class FiberQUndoManager:
                     "FiberQ Undo",
                     safe_format(QCoreApplication.translate('FiberQUndo', _HELD_BACK), _HELD_BACK,
                                 layer=layer.name()))
+        self._prune()
 
         return success
 
@@ -475,7 +766,410 @@ class FiberQUndoManager:
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._unsaved.clear()
+        self.detach()
         logger.debug("Undo stacks cleared")
+
+    def detach(self):
+        """Disconnect every layer signal this manager connected. Safe to call twice.
+
+        A buffered group's save still waiting for its end has failed by now:
+        letting its layer go ends the wait (_unwatch).
+        """
+        for layer_id in list(self._watched):
+            self._unwatch(layer_id)
+
+    # -----------------------------------------------------------------
+    # Following FiberQ's own features (by fid, never by a copied ID)
+    # -----------------------------------------------------------------
+
+    def follow(self, source_layer_id, source_fid, target_layer, target_fid, uuid=None):
+        """FiberQ moved the feature ``source_fid`` of ``source_layer_id`` to ``target_fid`` of ``target_layer``.
+
+        Change element type calls it once the copy is added and the source
+        deleted. Every operation that names the source, and carries ``uuid``
+        when one is given, names the copy from then on; the source stays among
+        its earlier places, for a user who takes the move back (_resolve). A
+        place the operation had after the source is dropped: the user took the
+        moves that made it back, since the source was there to be moved again.
+        A place recorded in another layer under the source's layer id, as before
+        a memory layer was read again with the project, is not the source
+        (:func:`_same_layer`).
+        """
+        try:
+            source = (str(source_layer_id), int(source_fid))
+            source_layer = QgsProject.instance().mapLayer(str(source_layer_id))
+            target = (target_layer.id(), target_layer.name(), int(target_fid), _token(target_layer))
+            for op in self._ops():
+                if uuid and _uuid_of(op) not in (None, str(uuid)):
+                    continue
+                places = _places(op)
+                for i, (layer_id, _name, fid, token) in enumerate(places):
+                    here = fid is not None and (str(layer_id), int(fid)) == source
+                    if here and _same_layer(source_layer, token):
+                        _set_places(op, places[:i + 1] + [target])
+                        break
+            if int(target_fid) < 0:
+                self._watch(target_layer)
+            self._prune()
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow a moved element to {source_layer_id}: {e}")
+
+    def mark_of(self, layer):
+        """The mark ``layer`` carries for the places recorded in it (:func:`_token`), or None. It gives none.
+
+        Read by FiberQ's own move of a layer into a GeoPackage before the move
+        (:meth:`moved_into_geopackage`).
+        """
+        try:
+            return layer.property(_LAYER_MARK) or None
+        except (AttributeError, RuntimeError) as e:
+            logger.warning(f"FiberQ Undo could not read the mark of a layer: {e}")
+            return None
+
+    def names(self, layer_id):
+        """True when an operation on either stack names the layer ``layer_id``: a place, an earlier place or a re-add.
+
+        FiberQ's own move of a layer into a GeoPackage reads the layer's fids,
+        and tells :meth:`moved_into_geopackage`, only for such a layer
+        (``ExportManager._repoint``): no other layer holds a place to keep or
+        let go. True when the stacks cannot be read, so that the move reads the
+        fids then, as it did for every layer before.
+        """
+        try:
+            return any(place[0] == layer_id for op in self._ops() for place in _places(op) + list(op.readds))
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not read whether it names layer {layer_id}: {e}")
+            return True
+
+    def moved_into_geopackage(self, layer_id, mark, kept, held=None):
+        """FiberQ moved the layer ``layer_id``, which carried ``mark`` (:meth:`mark_of`), into a GeoPackage.
+
+        Save all layers to GeoPackage and auto-save call it once the move took
+        (``ExportManager._repoint``), with the layer reading the file under the
+        same id, for a layer an operation names (:meth:`names`). ``kept`` says
+        whether the fids show that the move kept them: a GeoPackage layer read
+        the layer, or the memory, OGR or SpatiaLite provider did and its fids
+        ran from 1 without a gap; each feature held its own fid, or none, in a
+        column named fid other than the layer's key, where there is one; and the
+        layer reads the same fids after the move. QGIS's writer numbers the
+        features from 1 in the order the layer hands them out, which those three
+        providers do by fid (measured on 3.22, 3.40, 4.2 and 4.4), except an OGR
+        file whose features carry ids of their own in another order, such as a
+        GeoJSON file written elsewhere, which hands them out in its own order
+        until QGIS saves an edit to it (measured on 4.4), and takes a column
+        named fid, as a GeoPackage table's key usually is, for the fids, so
+        after a gap, from a shapefile, whose fids start at 0, and from a column
+        named fid that holds other fids, the features get other fids, while a
+        GeoPackage layer's features keep theirs, a gap included, where its key
+        column is named fid; a table keyed by a column of another name has its
+        features numbered from 1 too (measured on 3.22, 3.40, 4.2 and 4.4).
+        ``held`` holds the fids the layer held at the move (None: any fid).
+        Where ``kept`` is true, every place recorded under that id with
+        ``mark``, or with none, at a fid in ``held`` lasts from then on (token
+        None), as a place recorded in a GeoPackage layer does: the layer read
+        again with the project names the features by the fids the GeoPackage
+        gave them. Every other such place, and each such re-add place of an
+        operation, names nothing from then on (fid None), and FiberQ Undo
+        refuses it, in the session and after the project is read again
+        (_resolve): so does a place whose feature was deleted before the move or
+        hidden by a filter, which the writer leaves out, since the GeoPackage
+        hands a fid above its highest out to the next feature saved there. A
+        place with another mark keeps it, such as one recorded before a memory
+        layer was read again with the project, whose fids the layer has handed
+        out again since. The layers no place names by a temporary fid any more
+        are let go (_prune).
+        """
+        try:
+            def moved(place):
+                if place[0] != layer_id or place[3] not in (None, mark):
+                    return place
+                if kept and (held is None or place[2] in held):
+                    return place[:3] + (None,)
+                return place[:2] + (None,) + place[3:]
+            for op in self._ops():
+                _set_places(op, [moved(place) for place in _places(op)])
+                op.readds = [moved(place) for place in op.readds]
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not keep the places of layer {layer_id} moved into a GeoPackage: {e}")
+        self._prune()
+
+    def _replaced(self, op, layer, fid):
+        """FiberQ put the feature ``op`` is about back as ``fid`` of ``layer`` (its re-add, for Undo or Redo).
+
+        ``op``, and every other operation that named the feature where it was,
+        with the same FiberQ ID, name the feature put back. The places they had
+        stay among their earlier places, oldest first, as Change element type's
+        sources do (:meth:`follow`): when the user takes the re-add, and the
+        delete before it, back with QGIS's Undo, the feature back at one of them
+        is the one they are about (_resolve). FiberQ Redo's re-add of an added
+        feature that waits in its session is also kept among ``op``'s re-adds,
+        which only stop a later FiberQ Redo from vouching beside it
+        (_waits_holding).
+        """
+        old = (op.layer_id, op.feature_id, op.layer_token)
+        uuid = _uuid_of(op)
+        new = (layer.id(), layer.name(), fid, _token(layer))
+        for other in [op] + [o for o in self._ops() if o is not op]:
+            named = (other.layer_id, other.feature_id, other.layer_token) == old and _uuid_of(other) == uuid
+            if other is op or named:
+                _set_places(other, _places(other) + [new])
+        if fid is not None and fid < 0:
+            if op.op_type == OpType.ADD:
+                op.readds.append(new)
+            self._watch(layer)
+
+    def _ops(self):
+        """Every operation on both stacks."""
+        return list(self._undo_stack) + list(self._redo_stack)
+
+    def _watch(self, layer):
+        """Connect ``layer``'s committedFeaturesAdded to :meth:`_committed`, once.
+
+        A project read again (opened anew, or Project > Revert) gives its layers
+        the ids the closed project's layers had, and the undo stacks outlive it:
+        an entry whose layer was deleted since, or is another layer object than
+        ``layer``, is let go and ``layer`` is connected in its place.
+        """
+        entry = self._watched.get(layer.id())
+        if entry is not None:
+            if entry[0] is layer and not sip.isdeleted(entry[0]):
+                return
+            self._unwatch(layer.id())
+        slot = functools.partial(self._committed)
+        layer.committedFeaturesAdded.connect(slot)
+        self._watched[layer.id()] = (layer, slot)
+
+    def _unwatch(self, layer_id):
+        """Disconnect what :meth:`_watch` connected to the layer ``layer_id``.
+
+        A save of it still waiting for its end goes first: its layer is let go
+        (_settle).
+        """
+        self._settle(layer_id)
+        layer, slot = self._watched.pop(layer_id)
+        if sip.isdeleted(layer):
+            return      # a layer deleted since took its connections with it
+        try:
+            layer.committedFeaturesAdded.disconnect(slot)
+        except (RuntimeError, TypeError) as e:
+            logger.warning(f"FiberQ Undo was not connected to the saves of layer {layer_id}: {e}")
+
+    def _prune(self):
+        """Disconnect each layer no operation names by a temporary fid any more."""
+        try:
+            wanted = {str(layer_id) for op in self._ops() for layer_id, _name, fid, _token in _places(op)
+                      if fid is not None and fid < 0}
+            for layer_id in [key for key in self._watched if key not in wanted]:
+                self._unwatch(layer_id)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not leave the saves of a layer: {e}")
+
+    def _committed(self, layer_id, features):
+        """committedFeaturesAdded of a layer an operation names by a temporary fid: the saved fids take their place.
+
+        QGIS emits it while the commit saves the session's adds, and still lists
+        them in the layer's edit buffer then, also in a buffered transaction
+        group (:class:`_CommitAdds`). A place of an operation in that layer
+        named by a temporary fid takes the fid of the one feature of this commit
+        that holds the operation's FiberQ ID, when exactly one does and the
+        temporary fid is among the commit's adds, the add there holding the ID.
+        Every other temporary fid of the layer names nothing from now on: the
+        feature was deleted before the save, given another ID, or saved beside
+        another feature of this commit that holds the same ID, and QGIS never
+        hands a temporary fid out again. Such a place keeps its layer and loses
+        its fid. An operation that recorded no FiberQ ID keeps its places.
+
+        In a buffered transaction group the save can still fail after this
+        signal: QGIS then drops the session's adds from its edit buffer, emits
+        no afterCommitChanges and takes the data source back to where it was
+        (measured on 3.40, 4.2 and 4.4), though a table also open in a second
+        layer can keep the adds (measured on 3.40 and 4.4). There the places
+        wait for afterCommitChanges, which QGIS emits inside the commit call
+        when the save goes through (:meth:`_confirmed`), and a wait still there
+        at the first turn of the event loop after the call returned is decided
+        the same way (:meth:`_ended`, which looks again a moment later while the
+        call still saves the layers' changes: code connected to the save runs an
+        event loop inside it). In a script that goes on before the event loop runs, a wait
+        still open at the layer's next commit that adds features to it, a
+        FiberQ Undo or Redo once the call returned, clear() or detach()
+        belonged to a save QGIS reported failed (:meth:`_settle`).
+        The connection goes when no operation names a temporary fid of the
+        layer any more (_prune). In an automatic transaction group an add has
+        its saved fid at once, and nothing is connected.
+        """
+        try:
+            self._settle(layer_id)
+            layer, _slot = self._watched.get(layer_id, (None, None))
+            buffer = layer.editBuffer() if layer is not None else None
+            index = layer.fields().indexOf(FIBERQ_UUID_FIELD) if buffer is not None else -1
+            if index >= 0:
+                saved = {}
+                for feature in features:
+                    value = feature.attribute(index) if index < feature.attributeCount() else None
+                    if isinstance(value, str) and value:
+                        saved.setdefault(value, []).append(feature.id())
+                adds = _CommitAdds(layer, buffer, index)
+                moves = {}
+                for op in self._ops():
+                    uuid = _uuid_of(op)
+                    if uuid is None:
+                        continue
+                    hits = saved.get(uuid, [])
+                    saved_fid = hits[0] if len(hits) == 1 else None
+                    for place in _places(op):
+                        moved = adds.saved_as(place, uuid, saved_fid)
+                        if moved != place:
+                            moves[(place, uuid)] = moved
+                if adds.listed is None:
+                    self._move(moves)
+                elif moves:
+                    # A buffered transaction group: the layer read none of its
+                    # adds back (_CommitAdds), and the save may still fail.
+                    slot = functools.partial(self._confirmed, layer_id)
+                    layer.afterCommitChanges.connect(slot)
+                    self._pending[layer_id] = (layer, slot, moves)
+                    QTimer.singleShot(0, functools.partial(self._ended, layer_id, slot))
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not read the fids a save of {layer_id} gave: {e}")
+        self._prune()
+
+    def _confirmed(self, layer_id):
+        """afterCommitChanges of a layer whose places wait for their save's end (_committed): a save went through.
+
+        Each place takes the fid the commit gave it while the feature saved
+        there holds the operation's FiberQ ID; otherwise it names nothing, as
+        after a save that failed. :meth:`_ended` decides a refused save's wait
+        the same way at its first look after the commit call returned, at the
+        first turn of the event loop or, when code connected to the save ran an
+        event loop inside the call, a moment later, so in the desktop no later
+        save's afterCommitChanges reaches a wait. A script that saves again
+        before the event loop runs can still feed it one: QGIS emits the signal
+        for every layer of the group whose save went through, including a later
+        save that added nothing to this layer and a save made after the project
+        was switched to automatic transaction groups, and a QGIS copy holding
+        the ID that such a save, or a second layer of the same table, put at
+        the fid then takes the place.
+        """
+        try:
+            entry = self._pending.pop(layer_id, None)
+            if entry is not None:
+                layer, slot, moves = entry
+                _disconnect(layer, layer_id, slot)
+                index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+                for (place, uuid), moved in moves.items():
+                    if moved[2] is None:
+                        continue
+                    there = layer.getFeature(moved[2])
+                    if not there.isValid() or index < 0 or there.attribute(index) != uuid:
+                        moves[(place, uuid)] = moved[:2] + (None,) + moved[3:]
+                self._move(moves)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not read the fids a save of {layer_id} gave: {e}")
+        self._prune()
+
+    def _ended(self, layer_id, slot):
+        """A turn of the event loop after the commit that left the layer ``layer_id``'s places waiting with ``slot``.
+
+        _committed queues it for the first turn of an event loop: in the desktop
+        the main loop's, once the commit call returned. QGIS emits
+        afterCommitChanges inside the call when the save goes through
+        (:meth:`_confirmed`), so a wait still there with ``slot`` then belongs
+        to a save QGIS refused, and it is decided as :meth:`_confirmed` decides:
+        a place takes the fid that save gave its add only while the feature
+        there holds the operation's FiberQ ID, as when a second layer of the
+        same table kept the add in the file, and names nothing otherwise. Code
+        connected to the save can run an event loop inside the call
+        (processEvents, a modal dialog), at the layer's adds or at any later
+        step of the save, which brings that turn before QGIS has refused or kept
+        the save: while the call still saves the layers' changes
+        (:func:`_still_saving`: the layer's data provider holds the group's
+        transaction, or an add of the wait is still among the layer's edit
+        buffer's adds), the wait is looked at again ``_STILL_SAVING_MS`` later,
+        as often as it takes, and FiberQ Undo and Redo leave it open
+        (:meth:`_saving`); the layer's next commit that adds features to it,
+        FiberQ Undo and Redo once the call returned, clear(), detach() and
+        unload end it too (_settle). A wait whose layer was deleted since,
+        removed from the project or with the project cleared, ends with nothing
+        to read: its places name nothing and the layer is let go, with nothing
+        logged. A wait that is gone, or that another commit's wait replaced, is
+        left alone.
+        """
+        entry = self._pending.get(layer_id)
+        if entry is None or entry[1] is not slot:
+            return
+        layer, _slot, moves = entry
+        if sip.isdeleted(layer):
+            self._settle(layer_id)
+            self._prune()
+            return
+        if _still_saving(layer, moves):
+            QTimer.singleShot(_STILL_SAVING_MS, functools.partial(self._ended, layer_id, slot))
+            return
+        self._confirmed(layer_id)
+
+    def _settle(self, layer_id):
+        """End the wait of the layer ``layer_id``'s places for their save (_committed), as for a save that failed.
+
+        A wait is still there when no event loop ran since that save's commit
+        call returned (a script; in the desktop :meth:`_ended` has decided it by
+        then), while code connected to the save runs an event loop inside the
+        call (:meth:`_ended` looks again then, and FiberQ Undo and Redo leave
+        the wait open: :meth:`_saving`) and until its next look once such a call
+        returned, when FiberQ Undo or Redo is pressed in an event loop that code
+        connected to a layer's afterCommitChanges or editingStopped runs once
+        the save let the group's transaction go, where the save may have gone
+        through, or when :meth:`_ended` finds its layer deleted. A save that
+        failed dropped its adds from the edit buffer, and each temporary fid the
+        save would have replaced names nothing from now on, also when a second
+        layer of the same table kept the add in the data source.
+        """
+        entry = self._pending.pop(layer_id, None)
+        if entry is None:
+            return
+        layer, slot, moves = entry
+        _disconnect(layer, layer_id, slot)
+        self._move({key: moved[:2] + (None,) + moved[3:] for key, moved in moves.items()})
+
+    def _settle_all(self):
+        """:meth:`_settle` for every layer whose places wait for their save; then the layers no place needs go."""
+        if not self._pending:
+            return
+        try:
+            for layer_id in list(self._pending):
+                self._settle(layer_id)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not end the wait for a save: {e}")
+        self._prune()
+
+    def _saving(self):
+        """The name of a layer whose places wait for a save that still saves the layers' changes, or None.
+
+        FiberQ Undo and Redo ask it first: code connected to a buffered save
+        can run an event loop inside the commit call (processEvents, a modal
+        dialog), and a press handled there while the save holds the group's
+        transaction, or an add of the wait, leaves the wait open (no _settle)
+        and undoes or redoes nothing, so the save decides the wait as it ends
+        (:func:`_still_saving`). Pressed in an event loop that code connected
+        to a layer's afterCommitChanges or editingStopped runs, later in the
+        call, it finds None, and the press ends any wait still open as for a
+        failed save.
+        """
+        try:
+            for layer, _slot, moves in list(self._pending.values()):
+                if not sip.isdeleted(layer) and _still_saving(layer, moves):
+                    return layer.name()
+        except (AttributeError, RuntimeError) as e:
+            logger.warning(f"FiberQ Undo could not read whether a save is still running: {e}")
+        return None
+
+    def _move(self, moves):
+        """Give the operations' places the places ``moves`` maps them to, by (place, the operation's ID)."""
+        if not moves:
+            return
+        for op in self._ops():
+            uuid = _uuid_of(op)
+            if uuid is not None:
+                _set_places(op, [moves.get((place, uuid), place) for place in _places(op)])
 
     # -----------------------------------------------------------------
     # Internal layer-editing helpers
@@ -561,9 +1255,14 @@ class FiberQUndoManager:
             return self._commit(layer, errors)
         return True
 
-    def _add_feature(self, layer, geom_wkt, attributes, errors):
+    def _add_feature(self, layer, geom_wkt, attributes, errors, old_fid=None, vouch=True):
         """
         Add a feature to a layer from WKT geometry and attributes dict.
+
+        ``old_fid`` is the fid the feature had when it was recorded: a holder of
+        its FiberQ ID there is not counted against it at the save. With
+        ``vouch`` False FiberQ does not vouch for the ID the feature comes back
+        with (FiberQ Redo of an add still waiting at ``old_fid``, see redo).
 
         Returns:
             The new feature ID, or None when nothing reached the file.
@@ -597,13 +1296,32 @@ class FiberQUndoManager:
                     layer=layer.name(), columns=", ".join(sorted(missing))))
 
         we_started = self._ensure_editable(layer, errors)
+        # The feature comes back with its recorded FiberQ ID: FiberQ vouches for
+        # it until the save that carries it (core/identity_sync.py), so a copy
+        # of it elsewhere does not take it. A failure takes the trust back.
+        moved_uuid = (attributes or {}).get("fiberq_uuid")
+        if vouch:
+            trust_once(moved_uuid, moving_from=(layer.id(), old_fid) if old_fid is not None else None)
+        else:
+            # The add at old_fid holds the ID too, and an earlier FiberQ add may
+            # have bound it there: FiberQ vouches for neither, so the save names
+            # neither the original and both keep the ID (identity_sync).
+            forget_trusted(moved_uuid)
         ok = layer.addFeature(f)
         if not ok:
+            if vouch:
+                forget_trusted(moved_uuid)
             if we_started:
                 layer.rollBack()
             errors.add(layer.name(), QCoreApplication.translate('FiberQUndo', _NOT_EDITABLE))
             return None
+        # The feature carries the ID from here on: in the user's session it waits
+        # for their save, and a QGIS copy of it made meanwhile is not vouched for.
+        if vouch:
+            bind_carrier(moved_uuid, layer.id(), f.id())
         if we_started and not self._commit(layer, errors, [f]):
+            if vouch:
+                forget_trusted(moved_uuid)
             # Measured: without this, _find_committed_fid runs anyway and reads
             # THROUGH the edit buffer, so it answered -2 -- a buffer-only id.
             # undo()'s `if new_fid is not None` was satisfied, it set
@@ -739,26 +1457,242 @@ def _still_buffered(layer, fid):
         return False
 
 
-def _resolve(layer, op):
-    """The fid of the feature ``op`` is about, now (WP5-FU-11).
+def _still_saving(layer, moves):
+    """True while the commit call that left ``moves`` waiting in ``layer`` still saves the layers' changes.
 
-    The recorded fid while the feature there still carries the recorded
-    ``fiberq_uuid``; otherwise the one feature that does. That covers an add
-    left in the user's session that the user has saved since -- its temporary
-    id names nothing now -- and a fid that came to name another feature. With
-    no uuid recorded, or none on the layer, the recorded fid, as before; and
-    None when the uuid names no feature or more than one, so that nothing is
-    deleted or rewritten on a guess.
+    In a buffered transaction group the layer's data provider holds the
+    group's transaction while the commit call saves the layers' adds and
+    changes, at each signal QGIS emits for them, also while the layer stays in
+    its edit session, but not at the checks before them, at
+    afterCommitChanges, editingStopped and layerModified once the save went
+    through, or at dataChanged once it was refused, which QGIS emits inside
+    the call too, nor before or after the call (measured on 3.40, 4.2 and
+    4.4); and an add of the wait still among the layer's edit buffer's adds
+    has been neither saved nor dropped yet. In an automatic transaction
+    group the provider holds a transaction for the whole edit session, and
+    QGIS 3.22 has no buffered groups: there only the adds count
+    (:func:`~fiberq.utils.commit_window.uses_buffered_groups`).
     """
-    attributes = op.attributes or {}
-    uuid = attributes.get("fiberq_uuid")
-    if not isinstance(uuid, str) or not uuid or layer.fields().indexOf("fiberq_uuid") == -1:
-        return op.feature_id
-    if op.feature_id is not None:
-        there = layer.getFeature(op.feature_id)
-        if there.isValid() and there["fiberq_uuid"] == uuid:
-            return op.feature_id
-    return _fid_of_uuid(layer, attributes)
+    provider = layer.dataProvider()
+    if provider is not None and provider.transaction() is not None and uses_buffered_groups(QgsProject.instance()):
+        return True
+    buffer = layer.editBuffer()
+    return buffer is not None and any(buffer.isFeatureAdded(place[2]) for place, _uuid in moves)
+
+
+def _uuid_of(op):
+    """The FiberQ ID ``op`` recorded for its feature, or None."""
+    value = (op.attributes or {}).get(FIBERQ_UUID_FIELD)
+    return value if isinstance(value, str) and value else None
+
+
+def _places(op):
+    """Where ``op``'s feature was put by FiberQ, oldest first, as (layer id, layer name, fid, token).
+
+    The last is the current place.
+    """
+    return list(op.earlier) + [(op.layer_id, op.layer_name, op.feature_id, op.layer_token)]
+
+
+def _set_places(op, places):
+    """Give ``op`` the ``places`` :func:`_places` lists: all but the last are its earlier ones."""
+    op.earlier = list(places[:-1])
+    op.layer_id, op.layer_name, op.feature_id, op.layer_token = places[-1]
+
+
+#: The Qt property of a layer that marks it for the places recorded in it
+#: (:func:`_token`). A property of the layer object only: the project does not
+#: save it, so a layer read again has none.
+_LAYER_MARK = "fiberqUndoLayer"
+
+
+def _token(layer):
+    """What a place recorded in ``layer`` keeps to know the layer again: None where the place lasts.
+
+    A GeoPackage layer, an SQLite file read through OGR or a SpatiaLite layer
+    read again with the project has the id it had, and its features their fids
+    (measured on 3.22, 3.40, 4.2 and 4.4), so its places outlive the layer
+    object. A table whose key has no AUTOINCREMENT (GDAL's SQLite and
+    GeoPackage drivers always add it, other tools may not) hands the largest
+    fid out again once that row's delete is saved, and a QGIS copy holding the
+    recorded ID that takes it is then taken for the feature, in the session and
+    after the read. Any other layer gets a mark of its own the first time a
+    place is recorded in it, and a place names nothing in a layer that does not
+    carry the mark it was recorded with (:func:`_same_layer`): a memory layer
+    read again comes back empty under the same id and hands its fids out again.
+    Every other data source gets a mark too: a shapefile, delimited text, a
+    virtual layer, WFS, and on purpose PostGIS and the other database
+    providers, so FiberQ Undo refuses a place recorded in a PostGIS layer once
+    the project was read again. A place recorded before QGIS's Make Permanent
+    or Change Data Source moved its layer into a GeoPackage keeps the layer's
+    mark, and FiberQ Undo refuses it after a read too; FiberQ's own move of a
+    layer into a GeoPackage makes the places recorded under its mark, or under
+    none, last where the fids show that the move kept them and the layer held
+    the place's fid, and name nothing elsewhere
+    (FiberQUndoManager.moved_into_geopackage).
+    """
+    provider = layer.dataProvider()
+    kind = provider.name() if provider is not None else None
+    if kind == "spatialite" or (kind == "ogr" and provider.storageType() in ("GPKG", "SQLite")):
+        return None
+    token = layer.property(_LAYER_MARK)
+    if not token:
+        token = uuid4().hex
+        layer.setProperty(_LAYER_MARK, token)
+    return token
+
+
+def _same_layer(layer, token):
+    """True when a place recorded with ``token`` (:func:`_token`) can name a feature of ``layer``."""
+    if token is None:
+        return True
+    return layer is not None and not sip.isdeleted(layer) and layer.property(_LAYER_MARK) == token
+
+
+def _waits_holding(op, layer):
+    """True when an add of ``op``'s feature still waits in ``layer``'s session, holding ``op``'s FiberQ ID.
+
+    For FiberQ Redo of an add: FiberQ Undo deleted the add in its session and
+    QGIS's Undo took that delete back, or an earlier FiberQ Redo's re-add of it
+    still waits there. The re-add is then not vouched for against it
+    (``_add_feature``): neither is named the original at the save, both keep
+    the ID, and FiberQ Undo after that save, which cannot tell them apart,
+    removes neither. Read at the place ``op`` names and at its re-adds
+    (``op.readds``), which only stop a vouch and never name a feature to
+    remove.
+    """
+    uuid = _uuid_of(op)
+    if uuid is None or layer.fields().indexOf(FIBERQ_UUID_FIELD) < 0:
+        return False
+    here = (op.layer_id, op.layer_name, op.feature_id, op.layer_token)
+    for layer_id, _name, fid, token in [here] + list(op.readds):
+        if layer_id != layer.id() or fid is None or fid >= 0 or not _same_layer(layer, token):
+            continue
+        if not _still_buffered(layer, fid):
+            continue
+        there = layer.getFeature(fid)
+        if there.isValid() and there[FIBERQ_UUID_FIELD] == uuid:
+            return True
+    return False
+
+
+def _disconnect(layer, layer_id, slot):
+    """Disconnect ``slot`` from ``layer``'s afterCommitChanges (FiberQUndoManager._committed connected it)."""
+    if sip.isdeleted(layer):
+        return      # a layer deleted since took its connections with it
+    try:
+        layer.afterCommitChanges.disconnect(slot)
+    except (RuntimeError, TypeError) as e:
+        logger.warning(f"FiberQ Undo was not connected to the end of the saves of layer {layer_id}: {e}")
+
+
+class _CommitAdds:
+    """The adds one commit of ``layer`` saves, as its committedFeaturesAdded finds them in the edit buffer.
+
+    QGIS still lists them there while the signal runs (``isFeatureAdded``,
+    measured on QGIS 3.22, 3.40, 4.2 and 4.4). In an ordinary edit buffer the
+    layer reads an add back by its temporary fid. In a buffered transaction
+    group (QGIS 3.26+) a GeoPackage layer does not (measured on 3.40, 4.2 and
+    4.4), while a memory layer of the group does (measured on 3.40 and 4.4): an
+    add the layer does not read back is taken from the edit buffer's adds,
+    which are read once for the commit, and only then.
+    """
+
+    def __init__(self, layer, buffer, index):
+        self.layer = layer
+        self.layer_id = layer.id()
+        self.buffer = buffer
+        self.index = index
+        self.listed = None
+
+    def saved_as(self, place, uuid, saved_fid):
+        """``place`` after the commit.
+
+        A temporary fid of the layer becomes ``saved_fid`` when it is among the
+        commit's adds and the add there holds ``uuid``; any other temporary fid
+        of the layer names nothing from now on (None), also one recorded in
+        another layer with this id (:func:`_same_layer`). Every other place
+        stays.
+        """
+        layer_id, name, fid, token = place
+        if layer_id != self.layer_id or fid is None or fid >= 0:
+            return place
+        feature = self.added(fid) if saved_fid is not None and _same_layer(self.layer, token) else None
+        if feature is None or self.index >= feature.attributeCount() or feature.attribute(self.index) != uuid:
+            return (layer_id, name, None, token)
+        return (layer_id, name, saved_fid, token)
+
+    def added(self, fid):
+        """The add at the temporary ``fid`` this commit saves, or None when the commit saves no add there."""
+        if not self.buffer.isFeatureAdded(fid):
+            return None
+        feature = self.layer.getFeature(fid)
+        if feature.isValid():
+            return feature
+        if self.listed is None:
+            self.listed = self.buffer.addedFeatures()
+        return self.listed.get(fid)
+
+
+def _resolve(op):
+    """The feature ``op`` is about, now, as ``(layer, fid)``; None when FiberQ cannot name it.
+
+    FiberQ Undo follows its own features by fid, never by a copied ID. ``op``
+    names the place it recorded the feature at; FiberQ's own operations that
+    move or put the feature back (Change element type, FiberQ Undo and Redo)
+    and the commit that saves an add waiting in an edit session give it the
+    feature's new place (:meth:`FiberQUndoManager.follow`, ``_replaced``,
+    ``_committed``). The feature is the one at the first of those places,
+    oldest first, that still holds the recorded ``fiberq_uuid``: a place a
+    Change element type moved it from, or a FiberQ re-add replaced, holds it
+    again when the user took that move back. In an automatic transaction group
+    a GeoPackage can hand a recorded fid out again after Rollback Edits, or
+    QGIS's Undo of an add, and a QGIS copy holding the ID that takes that fid
+    is then the feature; in a script that saves again before the event loop
+    runs, so is one that a later save listing no add of the layer (one adding
+    nothing to it, one through a second layer of the table, or one after the
+    project was switched to automatic transaction groups) put at the fid a
+    refused save gave the add (:meth:`FiberQUndoManager._confirmed`). A place
+    with no fid names nothing, and
+    so does a place held to the layer object it was recorded in once the
+    project holds another layer object under its id (:func:`_same_layer`).
+    ``op`` is about that place from then on. None when none does: the feature
+    was deleted, or its ID changed, outside FiberQ, or the save of its waiting
+    add also saved a copy of it holding that ID, or was a save of a buffered
+    transaction group that the data source refused
+    (:meth:`FiberQUndoManager._ended`, ``_settle``), or FiberQ saved its layer
+    to a GeoPackage and its fids did not show that the move kept them or the
+    layer did not hold its fid at the move
+    (:meth:`FiberQUndoManager.moved_into_geopackage`), or its layer was read
+    again with the project while the place was held to the layer object it was
+    recorded in (a memory layer, PostGIS, also one QGIS's Make Permanent moved
+    into a GeoPackage since), and nothing is deleted or rewritten on a guess,
+    also not a QGIS copy of the feature that holds the ID. With no ID recorded,
+    or none on the layer, the recorded fid, as before identities existed, while
+    the place still names its layer and a fid.
+    """
+    project = QgsProject.instance()
+    uuid = _uuid_of(op)
+    if uuid is None:
+        layer = project.mapLayer(op.layer_id)
+        if op.feature_id is None or not isinstance(layer, QgsVectorLayer) or not _same_layer(layer, op.layer_token):
+            return None
+        return layer, op.feature_id
+    places = _places(op)
+    for i, place in enumerate(places):
+        layer_id, _name, fid, token = place
+        layer = project.mapLayer(layer_id)
+        if not isinstance(layer, QgsVectorLayer) or fid is None or not _same_layer(layer, token):
+            continue
+        if layer.fields().indexOf(FIBERQ_UUID_FIELD) == -1:
+            if i == len(places) - 1:
+                return layer, fid
+            continue
+        there = layer.getFeature(fid)
+        if there.isValid() and there[FIBERQ_UUID_FIELD] == uuid:
+            _set_places(op, places[:i + 1])
+            return layer, fid
+    return None
 
 
 def _fid_of_uuid(layer, attributes):

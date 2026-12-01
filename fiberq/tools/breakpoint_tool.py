@@ -18,6 +18,7 @@ from .base import (
 from ..utils.errors import OperationErrors, add_and_save, check_commit
 from ..utils.geometry import held_by_its_box
 from ..utils.spatial import features_within
+from ..utils.uuid_utils import bind_carriers
 # Phase 5.2: Logging
 from ..utils.logger import get_logger
 logger = get_logger(__name__)
@@ -115,6 +116,9 @@ class BreakpointTool(QgsMapToolEmitPoint):
             route_layer.beginEditCommand(QCoreApplication.translate('FiberQTools', _SPLIT_TITLE))
             if all(route_layer.addFeature(half) for half in halves) and route_layer.deleteFeature(original_fid):
                 route_layer.endEditCommand()
+                # The halves wait for the user's save, each carrying its FiberQ
+                # ID (utils/uuid_utils.py).
+                bind_carriers(route_layer, halves)
                 return _IN_BUFFER
             # Undoes this split's own edits and nothing else of the user's.
             route_layer.destroyEditCommand()
