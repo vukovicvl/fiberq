@@ -9,10 +9,11 @@ tools/guide-screenshots.sh runs it once QGIS has ended:
 
 It reads the start's report.json and refuses a run that did not pass every check (exit 1): a picture of a step that
 went wrong would show the reader something the quickstart does not say. Each note "picture" names a picture and,
-for a part of the main window, the rectangle to cut, in logical pixels; the screenshot labelled with the same name
-is its source. Each picture is cut, reduced to 256 colours without dithering (a screenshot of a user interface
-holds fewer, so nothing visible changes) and written as an optimised PNG, docs/images/<name>.png. A picture that
-docs/images/ holds and the run did not take is left as it is, and named.
+when only a part of the screenshot is wanted, the rectangle to cut, in the screenshot's logical pixels; the
+screenshot labelled with the same name is its source. Each picture is cut to its rectangle, if it has one, reduced
+to at most 256 colours without dithering and written as an optimised PNG, docs/images/<name>.png. A screenshot of a
+user interface holds a few hundred colours, so the reduction changes a small share of its pixels (at most 4 % in the
+pictures of 1.7.0). A picture that docs/images/ holds and the run did not take is left as it is, and named.
 """
 import argparse
 import json

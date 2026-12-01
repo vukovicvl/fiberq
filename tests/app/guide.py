@@ -5,25 +5,29 @@ start it (ci/app-smoke.sh): first the install start of tests/app/smoke.py, which
 fiberq/ with QGIS's own Install from ZIP code; then tests/app/guide_start.py, which runs ``guide``, the start here,
 through the app runner (tests/app/runner.py).
 
-``guide`` does the eleven steps of docs/quickstart.md as a person does them, through FiberQ's own buttons,
-drop-downs, map tools and dialogs and QGIS's own Select Features tool, and checks what each step's "You will see"
-says: a check that fails means that the quickstart no longer tells the truth. On the way it takes the pictures that
-docs/quickstart.md and docs/user-guide.md show, and a few for the user guide alone: the two toolbars (the window
-wide enough for every button), the FiberQ Settings dialog, the BOM report and the optical schematic view. Last,
-for chapter 5 of the user guide, it opens a copy of the demo project of docs/samples/ (the folder ``APP_SAMPLES``
-names), validates it and checks the counts that docs/samples/README.md promises.
+``guide`` does steps 2 to 11 of docs/quickstart.md as a person does them, through FiberQ's own buttons, drop-downs,
+map tools and dialogs and QGIS's own Select Features tool, and checks much of what each step's "You will see" says,
+step 1's toolbars included: a check that fails means that the quickstart no longer tells the truth. It does three
+things otherwise: QGIS's own parts, such as the project's CRS, the click in the Layers panel and Project > Save, go
+through QGIS's API; step 10's two saves, Export and PNG, are left out; and what the pictures show but no check reads,
+such as the labels, the dashed lines and the schematic's link from ODF 1 to OTB 1, is left to the pictures (the
+"Manhole placed: …" message is noted, not checked). On the way it takes the pictures that docs/quickstart.md and
+docs/user-guide.md show, and a few for the user guide alone: the two toolbars (the window wide enough for every
+button), the FiberQ Settings dialog, the BOM report and the optical schematic view. Last, for chapter 5 of the user
+guide, it opens a copy of the demo project of docs/samples/ (the folder ``APP_SAMPLES`` names), validates it and
+checks the counts that docs/samples/README.md promises.
 
 ``picture(r, name, ...)`` takes the picture ``docs/images/<name>.png``: a screenshot labelled ``name``, then the note
-"picture" with its name and, for a part of the main window, the rectangle to cut, in logical pixels.
-tools/guide_images.py reads the start's report.json, cuts and reduces each picture and writes it into docs/images/.
-``PICTURES`` lists every name, in the order the start takes them: tests/test_user_guide_coverage.py checks that the
-guides show no picture that is not listed here, so that each one can be taken again for the next release.
+"picture" with its name and, when only a part of the screenshot is wanted, the rectangle to cut, in the screenshot's
+logical pixels. tools/guide_images.py reads the start's report.json, cuts each picture that has a rectangle, reduces
+every picture and writes it into docs/images/. ``PICTURES`` lists every name, in the order the start takes them:
+tests/test_user_guide_coverage.py checks that the guides show no picture that is not listed here, so that each one
+can be taken again for the next release.
 
 The main window is 1366 x 768 pixels, a laptop's screen, with the Browser panel hidden, so that the map and the
 Layers panel fill it. The project is in WGS 84 / UTM zone 34N (metres); the four manholes stand 60 m apart on a line
-from west to east. Its new layers get one colour instead of a random one (``ROUTE_COLOUR``), so that a retake changes
-a picture only when FiberQ or QGIS changed what it shows. Each wait is for a condition, with a time limit, as in
-tests/app/smoke.py.
+from west to east. No new layer gets a colour at random, and a new line layer gets ``ROUTE_COLOUR``, so that the
+colours are the same in every retake. Each wait is for a condition, with a time limit, as in tests/app/smoke.py.
 """
 import os
 import shutil
@@ -43,8 +47,8 @@ CRS = "EPSG:32634"
 ELLIPSOID = "EPSG:7030"
 
 #: The route's colour, "r,g,b,a". QGIS gives each new layer a colour at random, and FiberQ's route style keeps it, so
-#: the project's new layers get this one instead, as Project > Properties > Styles sets it: the default line symbol
-#: in this colour, and Assign random colors to symbols turned off.
+#: step 2 sets the project's styles as Project > Properties > Styles does: Assign random colors to symbols turned
+#: off, and the default line symbol in this colour, which the Route layer then gets.
 ROUTE_COLOUR = "225,89,137,255"
 
 #: The four manholes, MH 1 to MH 4 from west to east, 60 m apart; the extent the map is zoomed to, as (x min,
