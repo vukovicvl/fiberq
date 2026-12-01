@@ -11,9 +11,10 @@ It reads the start's report.json and refuses a run that did not pass every check
 went wrong would show the reader something the quickstart does not say. Each note "picture" names a picture and,
 when only a part of the screenshot is wanted, the rectangle to cut, in the screenshot's logical pixels; the
 screenshot labelled with the same name is its source. Each picture is cut to its rectangle, if it has one, reduced
-to at most 256 colours without dithering and written as an optimised PNG, docs/images/<name>.png. A screenshot of a
-user interface holds a few hundred colours, so the reduction changes a small share of its pixels (at most 4 % in the
-pictures of 1.7.0). A picture that docs/images/ holds and the run did not take is left as it is, and named.
+to at most 256 colours without dithering and written as an optimised PNG, docs/images/<name>.png. Before the
+reduction, each picture of 1.7.0 holds 196 to 967 colours (the screenshots of the whole main window that the map
+pictures are cut from hold over 7,000), so the reduction changes a small share of its pixels: at most 4 % in any of
+them. A picture that docs/images/ holds and the run did not take is left as it is, and named.
 """
 import argparse
 import json

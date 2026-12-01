@@ -11,11 +11,14 @@ step 1's toolbars included: a check that fails means that the quickstart no long
 things otherwise: QGIS's own parts, such as the project's CRS, the click in the Layers panel and Project > Save, go
 through QGIS's API; step 10's two saves, Export and PNG, are left out; and what the pictures show but no check reads,
 such as the labels, the dashed lines and the schematic's link from ODF 1 to OTB 1, is left to the pictures (the
-"Manhole placed: …" message is noted, not checked). On the way it takes the pictures that docs/quickstart.md and
-docs/user-guide.md show, and a few for the user guide alone: the two toolbars (the window wide enough for every
-button), the FiberQ Settings dialog, the BOM report and the optical schematic view. Last, for chapter 5 of the user
-guide, it opens a copy of the demo project of docs/samples/ (the folder ``APP_SAMPLES`` names), validates it and
-checks the counts that docs/samples/README.md promises.
+"Manhole placed: …" message is noted, not checked). On the way it takes the pictures of the two guides: for
+docs/quickstart.md, the two toolbars (the window wide enough for every button), the map after each of steps 4 to 8,
+the Layers panel, the validation panel, the BOM report and the optical schematic view; for docs/user-guide.md, five of
+those (the two toolbars, the map after step 8, the BOM report and the schematic view), one dialog of each of steps 4
+to 7 (Enter manhole details, Route type, the ODF's Element information and Cable parameters) and the FiberQ Settings
+dialog. Last, for chapter 5 of the user guide, it opens a copy of the demo project of docs/samples/ (the folder
+``APP_SAMPLES`` names), validates it, checks the counts that docs/samples/README.md promises and takes the picture of
+its panel.
 
 ``picture(r, name, ...)`` takes the picture ``docs/images/<name>.png``: a screenshot labelled ``name``, then the note
 "picture" with its name and, when only a part of the screenshot is wanted, the rectangle to cut, in the screenshot's
@@ -27,7 +30,9 @@ can be taken again for the next release.
 The main window is 1366 x 768 pixels, a laptop's screen, with the Browser panel hidden, so that the map and the
 Layers panel fill it. The project is in WGS 84 / UTM zone 34N (metres); the four manholes stand 60 m apart on a line
 from west to east. No new layer gets a colour at random, and a new line layer gets ``ROUTE_COLOUR``, so that the
-colours are the same in every retake. Each wait is for a condition, with a time limit, as in tests/app/smoke.py.
+colours are the same in every retake. Each r.wait_until() has a time limit, and so do the waits in the helpers of
+tests/app/smoke.py that it uses; the map's rendering is waited for with QgsMapCanvas.waitWhileRendering(), which has
+none, and each r.wait() is a fixed pause of 150 to 500 ms after a click, a key, a resize or a window opening.
 """
 import os
 import shutil
@@ -46,8 +51,9 @@ from app.runner import layer_named, message_box, title_starts
 CRS = "EPSG:32634"
 ELLIPSOID = "EPSG:7030"
 
-#: The route's colour, "r,g,b,a". QGIS gives each new layer a colour at random, and FiberQ's route style keeps it, so
-#: step 2 sets the project's styles as Project > Properties > Styles does: Assign random colors to symbols turned
+#: The route's colour, "r,g,b,a". By default QGIS gives a new layer's symbol a colour at random, and FiberQ's route
+#: style replaces it with a new default symbol, which QGIS also colours at random and the style keeps in that colour,
+#: so step 2 sets the project's styles as Project > Properties > Styles does: Assign random colors to symbols turned
 #: off, and the default line symbol in this colour, which the Route layer then gets.
 ROUTE_COLOUR = "225,89,137,255"
 
