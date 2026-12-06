@@ -703,11 +703,13 @@ the `.ts` file so the two stay consistent.
 ## Licence
 
 FiberQ is licensed under the **GNU General Public License v3.0 or later**
-(GPL-3.0-or-later); see [`LICENSE`](LICENSE).
+(GPL-3.0-or-later); see [`LICENSE`](LICENSE). A few documents are licensed
+differently; the README's [License](README.md#license) section lists them.
 
 By contributing — code, documentation, or translations — you agree that your
-contribution is licensed under the same terms. New source files should carry the
-standard header used elsewhere in the tree:
+contribution is licensed under the same terms as the file it changes: the licence
+the README lists for that document, otherwise GPL-3.0-or-later. New source files
+should carry the standard header used elsewhere in the tree:
 
 ```python
 """

@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 129 test files and 2,554 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 130 test files and 2,558 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -19,8 +19,8 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
-| Fast | `pure` | the python image, with no QGIS | the 41 test files that import with no QGIS, GDAL or Qt: 583 of their tests run, and the 417 that do not stop on QGIS or GDAL are its pure items (416 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,554 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
+| Fast | `pure` | the python image, with no QGIS | the 42 test files that import with no QGIS, GDAL or Qt: 587 of their tests run, and the 421 that do not stop on QGIS or GDAL are its pure items (420 of them pass in the python image, which has no `lrelease`) | under a minute |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,558 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 18 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -633,26 +633,27 @@ The app stages run `tests/app/` with `ci/app-smoke.sh` ([The app smoke](#the-app
 
 ## The fast-stage count
 
-Measured with the core-logic tests added:
+Measured with the core-logic tests added, then recounted in the python image (uid 1000) with WP6's guide test,
+`tests/test_user_guide_coverage.py`, whose 4 pure items pass in all three columns:
 
 | | Python image, uid 1000 (host mode) | Python image, root (GitLab, in place) | A machine with QGIS, GDAL and lrelease (in place) |
 |---|--:|--:|--:|
-| test files picked | 41 | 41 | 41 |
+| test files picked | 42 | 42 | 42 |
 | test files left out | 88 | 88 | 88 |
-| tests collected | 610 | 610 | 610 |
+| tests collected | 614 | 614 | 614 |
 | tests deselected (a pytest-qgis fixture) | 27 | 27 | 27 |
-| tests run | 583 | 583 | 583 |
+| tests run | 587 | 587 | 587 |
 | skipped by the stage (a hidden module stopped them) | 166 | 166 | 166 |
-| **pure items** (in 31 test files) | **417** | **417** | **417** |
-| of which passed | 416 | 415 | 417 |
+| **pure items** (in 32 test files) | **421** | **421** | **421** |
+| of which passed | 420 | 419 | 421 |
 | of which skipped for another reason | 1 (no lrelease) | 2 (no lrelease; root ignores the write bit) | 0 |
 
-`ci/pure-count` holds the 417 pure items, file by file. Of them, **66** come from WP5's test files: 10 from
+`ci/pure-count` holds the 421 pure items, file by file. Of them, **66** come from WP5's test files: 10 from
 the seed tests, `tests/test_floor_seed.py` (7) and `tests/test_qt6_seed.py` (3), which v1.6.0 already has,
 and 56 from the test files added since: the checks, which need no QGIS, of the initGui snapshot's comparison
 and file format (16), of the lifecycle ratchet's messages (3), of the app stages' JUnit writer (34) and of
-the element catalogue (3). The other **351** come from earlier work. In the python image 416 of the 417
-pass, and one skips because the image has no `lrelease` (as root, one more skips). The 166 tests the stage
+the element catalogue (3). **4** come from WP6's guide test. The other **351** come from earlier work. In the
+python image 420 of the 421 pass, and one skips because the image has no `lrelease` (as root, one more skips). The 166 tests the stage
 skips run on the five QGIS legs: 88 of them need GDAL's Python bindings (`osgeo`), and 78 import QGIS while
 they run, 47 of them in a child process.
 

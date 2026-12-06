@@ -55,6 +55,10 @@ again; the others are yours.
       last tag that have none; merge commits are expected in that list).
 - [ ] Manual QGIS test done: install the built zip in a clean profile and open both an older project and
       a new one (step 4).
+- [ ] The pictures of `docs/quickstart.md` and `docs/user-guide.md` show this release: once the release
+      tree is committed, `sh tools/guide-screenshots.sh <a new folder>` does the quickstart in QGIS 4.2,
+      checks what each of its steps says you will see, and writes the pictures into `docs/images/`. Look
+      at the pictures that changed (`git diff --stat docs/images`) before you commit them.
 
 ## Steps
 
