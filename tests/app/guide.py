@@ -32,7 +32,8 @@ Layers panel fill it. The project is in WGS 84 / UTM zone 34N (metres); the four
 from west to east. No new layer gets a colour at random, and a new line layer gets ``ROUTE_COLOUR``, so that the
 colours are the same in every retake. Each r.wait_until() has a time limit, and so do the waits in the helpers of
 tests/app/smoke.py that it uses; the map's rendering is waited for with QgsMapCanvas.waitWhileRendering(), which has
-none, and each r.wait() is a fixed pause of 150 to 500 ms after a click, a key, a resize or a window opening.
+none, and each r.wait() in this file is a fixed pause of 150 to 500 ms after a click, a key, a resize or a window
+opening (r.click_map() itself pauses 60 ms between moving the mouse and the click).
 """
 import os
 import shutil

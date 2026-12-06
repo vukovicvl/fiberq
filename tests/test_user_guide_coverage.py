@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The user guide names every toolbar, menu and action FiberQ builds, its links resolve, and each of its
-pictures can be taken again (WP6 6.1).
+"""The user guide names every toolbar and menu FiberQ builds and every action and submenu on them, its links
+resolve, and each of its pictures can be taken again (WP6 6.1).
 
 FiberQ's user interface is recorded in ``tests/initgui_golden.json``, the initGui golden file (see
 docs/testing.md, "The initGui golden file"). These tests read that file and the guides as text: when a
@@ -32,7 +32,8 @@ def _normalise(text):
 
 
 def _ui_labels():
-    """Every toolbar and menu title, and the label of every action and submenu, as the golden file records."""
+    """Every toolbar and menu title, and the label of every action and submenu on them, as the golden file records
+    them; the hidden action and the keys it lists outside the toolbars and menus are left out."""
     data = json.loads(GOLDEN.read_text(encoding="utf-8"))
     labels = set()
     for container in data["containers"]:
