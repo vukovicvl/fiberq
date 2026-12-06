@@ -93,5 +93,10 @@ another tool.
 *FiberQ is free software under the GPL-3.0-or-later licence. Source, issues and releases:
 <https://github.com/vukovicvl/fiberq>.*
 
+*This quickstart and its pictures © 2026 by Vladimir Vukovic are licensed under CC BY 4.0
+(<https://creativecommons.org/licenses/by/4.0/>) or, at your option, under GPL-3.0-or-later
+(<https://www.gnu.org/licenses/gpl-3.0.html>). Parts of the QGIS interface seen in the pictures
+keep their own licences, and the FiberQ and QGIS names and logos are not covered.*
+
 *This quickstart was developed with support from the [NLnet](https://nlnet.nl) NGI Zero Commons
 Fund.*

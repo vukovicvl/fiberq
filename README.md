@@ -81,4 +81,16 @@ human-reviewed software, released under GPL-3.0-or-later.
 
 ## License
 
-GPL-3.0-or-later
+Unless a file says otherwise, the FiberQ plugin and the rest of this repository are
+licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). These documents are licensed
+differently:
+
+- The user guide, the quickstart and their pictures (`docs/user-guide.md`,
+  `docs/quickstart.md`, `docs/images/`): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+  or, at your option, GPL-3.0-or-later.
+- The interchange format specification and its field mapping
+  (`docs/interchange-format.md`, `docs/interchange-mapping.md`):
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Parts of the QGIS interface shown in pictures keep their own licences. The FiberQ and
+QGIS names and logos are not covered by these licences.
