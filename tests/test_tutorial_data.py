@@ -144,8 +144,10 @@ def test_the_comparison_finds_one_changed_value(model, copies):
     assert len(differences) == 1 and f"fid {fid}: duzina_m" in differences[0], differences
 
 
-def test_the_comparison_finds_machine_paths(model, copies, tmp_path):
-    """An SVG named with its folder and a layer read from an absolute path are both named."""
+def test_the_comparison_finds_what_the_writing_machine_left(model, copies, tmp_path):
+    """An SVG named with its folder, a layer read from an absolute path and a label in the writing machine's
+    default font are each named."""
+    font = tutorial.fiberq_label_font()
     changed = tmp_path / tutorial.QGZ_NAME
     with zipfile.ZipFile(copies / tutorial.QGZ_NAME) as archive:
         items = [(info, archive.read(info.filename)) for info in archive.infolist()]
@@ -156,12 +158,16 @@ def test_the_comparison_finds_machine_paths(model, copies, tmp_path):
                 edited = text.replace('value="map_odf.svg"', 'value="C:\\icons\\map_odf.svg"')
                 edited = edited.replace("<datasource>./tutorial.gpkg|layername=ODF<",
                                         "<datasource>/Users/someone/tutorial.gpkg|layername=ODF<")
+                edited = edited.replace(f'fontFamily="{font}"', 'fontFamily="DejaVu LGC Sans"', 1)
                 assert edited.count("C:\\icons") == 1 and edited.count("/Users/someone") == 1
+                assert edited.count('fontFamily="DejaVu LGC Sans"') == 1
                 data = edited.encode("utf-8")
             archive.writestr(info, data)
     differences = tutorial.qgz_differences(str(changed), model)
     assert any(line.startswith("an SVG is named with its folder: 'C:") for line in differences), differences
     assert any(line.startswith("a layer reads '/Users/someone/") for line in differences), differences
+    fonts = [line for line in differences if line.endswith(f"labels in 'DejaVu LGC Sans', not {font!r}")]
+    assert len(fonts) == 1, differences
 
 
 def test_the_project_styles_its_layers_as_the_generator_does(opened):

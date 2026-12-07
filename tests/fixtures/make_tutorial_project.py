@@ -588,6 +588,37 @@ def _raise_label_priority(layer):
     layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
 
 
+def fiberq_label_font():
+    """The font family FiberQ's own styles (fiberq/styles/*.qml) label in: one family, "Sans Serif"."""
+    folder = os.path.join(REPO_ROOT, "fiberq", "styles")
+    families = {node.get("fontFamily") for name in sorted(os.listdir(folder)) if name.endswith(".qml")
+                for node in ElementTree.parse(os.path.join(folder, name)).iter("text-style")}
+    if len(families) != 1:
+        raise RuntimeError(f"FiberQ's styles label in {sorted(families, key=str)}, not in one font family")
+    return families.pop()
+
+
+def _label_in_fiberq_font(layer):
+    """Label ``layer`` in the font family of FiberQ's own styles, keeping the size and the weight.
+
+    FiberQ's cable and manhole stylers label in the default font of the machine they run on. In the pinned image
+    that is DejaVu LGC Sans, which a reader's QGIS does not have: it would warn, once for each such layer, that the
+    font is missing.
+    """
+    from qgis.core import QgsVectorLayerSimpleLabeling
+
+    labeling = layer.labeling()
+    if not layer.labelsEnabled() or labeling is None or labeling.type() != "simple":
+        raise RuntimeError(f"{layer.name()}: FiberQ's styler gave it no simple labels")
+    settings = labeling.settings()
+    text_format = settings.format()
+    font = text_format.font()
+    font.setFamily(fiberq_label_font())
+    text_format.setFont(font)
+    settings.setFormat(text_format)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+
+
 def _style(canonical, layer):
     """Give ``layer`` FiberQ's style and field aliases. QGIS saves both into the project."""
     from qgis.core import QgsMapLayer
@@ -606,8 +637,10 @@ def _style(canonical, layer):
             _raise_label_priority(layer)
     elif canonical in ("Underground cables", "Aerial cables"):
         StyleManager(None).stylize_cable_layer(layer)
+        _label_in_fiberq_font(layer)
     elif canonical == "Manholes":
         StyleManager(None).stylize_manhole_layer(layer)
+        _label_in_fiberq_font(layer)
     else:
         stylize_objects_layer(layer)
 
@@ -903,6 +936,13 @@ def qgz_differences(qgz_path, model):
     style = root.find("ProjectStyleSettings")
     if style is None or style.get("RandomizeDefaultSymbolColor") != "0":
         out.append("new symbols get random colours")
+    # Every label in the font family of FiberQ's own styles: one the machine that wrote the project has and the
+    # reader's QGIS has not makes QGIS warn, once for each layer, that the font is missing.
+    font = fiberq_label_font()
+    for node in root.findall("projectlayers/maplayer"):
+        families = sorted({style.get("fontFamily") for style in node.iter("text-style")} - {font}, key=str)
+        if families:
+            out.append(f"{node.findtext('layername')} labels in {', '.join(map(repr, families))}, not {font!r}")
     # Nothing of the machine that wrote it. Every layer reads the GeoPackage beside the project, every SVG is named
     # without a folder (QGIS looks it up in its SVG paths, where FiberQ puts its icons), and no value anywhere, the
     # symbols QGIS keeps as embedded XML documents included, is an absolute path or a file URL.
