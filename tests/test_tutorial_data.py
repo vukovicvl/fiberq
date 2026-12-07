@@ -9,11 +9,14 @@ measures fails here until the files are written again. They also check what the 
 on: every layer type holds features, only FiberQ's own codes are stored, every identity is
 unique, and validation finds exactly the one planted fault, which recalculating lengths fixes.
 
-By content, not by bytes: GDAL stamps the GeoPackage and QGIS the project with the time they were
-written. The GeoPackage is read with sqlite3 and the project's XML with zipfile, from copies in a
-temporary folder. Only the validation fixture opens the project in QGIS, from a copy of its own,
-since QGIS writes to a GeoPackage it opens. Reading a committed project needs no setId(), so this
-runs on every QGIS leg, 3.22 included. It imports qgis at the top, so the fast stage leaves it out.
+By content, not by bytes: this QGIS measures with its own PROJ and GeographicLib, and a project's
+bytes change every time it is written (QGIS records when it saved it, names its style database
+at random and gives the symbols random ids and the layers random elevation-profile colours,
+among other things). The GeoPackage is read with sqlite3 and the project's XML with zipfile,
+from copies in a temporary folder. Only the validation fixture opens the project in QGIS, from a
+copy of its own, since QGIS writes to a GeoPackage it opens. Reading a committed project needs
+no setId(), so this runs on every QGIS leg, 3.22 included. It imports qgis at the top, so the
+fast stage leaves it out.
 """
 import copy
 import pathlib

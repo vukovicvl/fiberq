@@ -72,10 +72,10 @@ generator builds.
 
 ## Licence
 
-The files in this folder are dedicated to the public domain under CC0 1.0
-(<https://creativecommons.org/publicdomain/zero/1.0/>) or, at your option, licensed under
-GPL-3.0-or-later (<https://www.gnu.org/licenses/gpl-3.0.html>). The generator and the tests
-are GPL-3.0-or-later.
+The files in this folder © 2026 by Vladimir Vukovic are dedicated to the public domain under
+CC0 1.0 (<https://creativecommons.org/publicdomain/zero/1.0/>) or, at your option, licensed
+under GPL-3.0-or-later (<https://www.gnu.org/licenses/gpl-3.0.html>). The generator and the
+tests are GPL-3.0-or-later.
 
 This dataset was developed with support from the [NLnet](https://nlnet.nl) NGI Zero Commons
 Fund.

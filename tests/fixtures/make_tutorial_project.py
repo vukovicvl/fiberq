@@ -15,10 +15,13 @@ Unlike the other generators in this directory, this one's output is committed:
 docs/tutorial-data/tutorial.gpkg and tutorial.qgz. They are written once, by the pinned QGIS
 3.44 image of ci/legs: a project saved by QGIS 4 loses FiberQ's project entries in QGIS 3, and
 the fixed layer ids need QgsMapLayer.setId (3.36+). tests/test_tutorial_data.py rebuilds the
-model below on every QGIS leg and compares it with the committed files -- by content, not by
-bytes, since GDAL stamps the GeoPackage and QGIS the project with the time they were written.
-A change here, in the schema or in FiberQ's measures therefore fails that test until the
-files are written again.
+model below on every QGIS leg and compares it with the committed files, by content: each leg
+measures with its own PROJ and GeographicLib, and the project's bytes change on every run
+anyway, since QGIS records when it saved it, names the style database it packs into the .qgz
+at random and gives the symbols random ids and the layers random elevation-profile colours,
+among other things. The GeoPackage does come out byte for byte the same from the pinned image,
+as its time stamps are fixed here. A change here, in the schema or in FiberQ's measures
+therefore fails that test until the files are written again.
 
 Usage, from the repository root (OUT is a new, empty directory outside docs/):
 
@@ -88,6 +91,7 @@ BREAK_TIME = "2026-12-07 09:00"                  # Fiber break vreme (addons/fib
 AREA_TIME = "2026-12-07 09:00:00"                # Service Area created_at (tools/region_tool.py)
 RELATION_TIME = "2026-12-07T09:00:00.000000Z"    # a relation's created (dialogs/relations_dialog.py)
 CREATED = (2026, 12, 7, 9, 0, 0)                 # the project's creation date (UTC), and the zip's entry times
+LAST_CHANGE = "%04d-%02d-%02dT%02d:%02d:%02d.000Z" % CREATED   # every table's gpkg_contents.last_change
 
 #: The planted fault: what cable "JC 1 - OTB 1" stores is this many metres longer than its geometry.
 STALE_EXTRA_M = 40.0
@@ -97,9 +101,9 @@ AUTHOR = "Vladimir Vukovic"
 TUTORIAL_URL = "https://github.com/vukovicvl/fiberq/blob/main/docs/tutorial.md"
 ABSTRACT = (
     "An invented fibre-to-the-home neighbourhood for the FiberQ tutorial, " + TUTORIAL_URL + ". "
-    "Its coordinates are made up; no map data was used. The files of this dataset are dedicated to the "
-    "public domain under CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/) or, at your option, "
-    "licensed under GPL-3.0-or-later (https://www.gnu.org/licenses/gpl-3.0.html).")
+    f"Its coordinates are made up; no map data was used. The files of this dataset © {CREATED[0]} by {AUTHOR} "
+    "are dedicated to the public domain under CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/) or, "
+    "at your option, licensed under GPL-3.0-or-later (https://www.gnu.org/licenses/gpl-3.0.html).")
 
 #: The zip's single top folder.
 ZIP_TOP = "FiberQ-Tutorial-Data/"
@@ -542,6 +546,13 @@ def write_gpkg(path, model):
         layer = None
     source = None
     _write_metadata(path)
+    # GDAL and SQLite stamp each table with the moment they wrote it; a fixed stamp makes the file repeat.
+    connection = sqlite3.connect(path)
+    try:
+        with connection:
+            connection.execute("UPDATE gpkg_contents SET last_change = ?", (LAST_CHANGE,))
+    finally:
+        connection.close()
     return path
 
 
@@ -558,12 +569,30 @@ _QML = {
     "Underground cables": None, "Aerial cables": None, "Manholes": None, "Objects": None,
 }
 
+#: The label priority of the element and closure layers: above the manholes' 5, which is QGIS's default and what
+#: FiberQ's QMLs give every layer. JC 1, TB 1 and Outdoor OTB 1 sit in manholes, and at equal priority QGIS draws
+#: one label of each pair, which one depending on the QGIS version and the size of the map. With this, the
+#: element's is drawn.
+ELEMENT_LABEL_PRIORITY = 8
+
+
+def _raise_label_priority(layer):
+    from qgis.core import QgsVectorLayerSimpleLabeling
+
+    labeling = layer.labeling()
+    if not layer.labelsEnabled() or labeling is None or labeling.type() != "simple":
+        raise RuntimeError(f"{layer.name()}: its QML gave it no simple labels")
+    settings = labeling.settings()
+    settings.priority = ELEMENT_LABEL_PRIORITY
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+
 
 def _style(canonical, layer):
     """Give ``layer`` FiberQ's style and field aliases. QGIS saves both into the project."""
     from qgis.core import QgsMapLayer
 
     from fiberq.core.style_manager import StyleManager, stylize_objects_layer
+    from fiberq.models import schema
     from fiberq.utils import field_aliases as aliases
 
     qml = _QML[canonical]
@@ -572,6 +601,8 @@ def _style(canonical, layer):
         message, ok = layer.loadNamedStyle(os.path.join(REPO_ROOT, "fiberq", "styles", qml), categories=categories)
         if not ok:
             raise RuntimeError(f"{qml} did not load: {message}")
+        if canonical == "Joint Closures" or schema.is_element_layer(canonical):
+            _raise_label_priority(layer)
     elif canonical in ("Underground cables", "Aerial cables"):
         StyleManager(None).stylize_cable_layer(layer)
     elif canonical == "Manholes":
