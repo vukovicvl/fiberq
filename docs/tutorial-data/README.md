@@ -3,7 +3,7 @@
 The dataset of the FiberQ tutorial
 (<https://github.com/vukovicvl/fiberq/blob/main/docs/tutorial.md>): a small, invented
 fibre-to-the-home neighbourhood with a central office, a backbone cable to a joint closure,
-distribution cables, drop cables to the customers' terminal outlets, an aerial line on five
+distribution cables, drop cables to the customers' termination outlets, an aerial line on five
 poles, ducts, slack loops, a fibre break, three service areas, one optical relation and one
 pass-through element. All 24 FiberQ layer types hold features. It opens in QGIS 3.22 or later,
 QGIS 4 included, with the FiberQ plugin 1.7.0.
@@ -17,8 +17,11 @@ QGIS 4 included, with the FiberQ plugin 1.7.0.
 | `README.md` | This file. |
 
 Copy the folder somewhere you can write before you open the project: the tutorial changes the
-data. QGIS versions older than 3.44 warn that the project was saved with a newer version. That
-is expected: the layers and FiberQ's project settings load there too.
+data. The project was saved by QGIS 3.44.15, and other versions of QGIS say so when they open
+it: an older one warns that the file was created by a newer version of QGIS and could not be
+completely loaded, and a newer one, QGIS 4 included, says that it will update the file when
+you save it. Both are QGIS's own notices: in every QGIS from 3.22 on, the layers and FiberQ's
+project settings load in full.
 
 ## What is in it
 

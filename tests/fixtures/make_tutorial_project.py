@@ -4,7 +4,7 @@
 
 The tutorial walks a reader through a small, invented fibre-to-the-home network: a central
 office, a backbone cable to a joint closure, distribution cables, drops to the customers'
-terminal outlets, an aerial line on five poles, ducts, slack loops, a fibre break, three
+termination outlets, an aerial line on five poles, ducts, slack loops, a fibre break, three
 service areas, one optical relation and one pass-through element. Every one of the 24 FiberQ
 layer types holds features. The network is clean except for one planted fault, which the
 tutorial finds and fixes: cable "JC 1 - OTB 1" stores the lengths of an older path, 40 m
