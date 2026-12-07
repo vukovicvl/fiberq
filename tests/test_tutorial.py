@@ -273,7 +273,8 @@ class Answers:
         return path, (filters or "").split(";;")[0]
 
     def _open(self, parent, caption, directory="", filters="", *args, **kwargs):
-        self.dialogs.append({"caption": caption, "answer": self.open_path})
+        self.dialogs.append({"caption": caption, "answer": self.open_path,
+                             "home": os.path.abspath(directory or ".") == os.path.abspath(os.path.expanduser("~"))})
         return self.open_path, (filters or "").split(";;")[0]
 
     def _read_bom(self, dialog):
@@ -463,8 +464,15 @@ def _look(record, held, answers):
         relations.deleteLater()
     from fiberq.dialogs.latent_dialog import CablePitstopsDialog
 
+    def read_editing(dialog):
+        """The window the row's Edit button opens, read rather than shown, and closed with Cancel."""
+        opened.append({"title": dialog.windowTitle(), "buttons": _buttons(dialog),
+                       "elements": [[dialog.tbl.item(r, c).text() if dialog.tbl.item(r, c) else "" for c in range(3)]
+                                    for r in range(dialog.tbl.rowCount())]})
+        return QDialog.DialogCode.Rejected
+
     latent = LatentElementsDialog(plugin)
-    stops = []
+    stops, opened = [], []
     try:
         rows = [[latent.tbl.item(r, c).text() if latent.tbl.item(r, c) else "" for c in range(1, 5)]
                 + [bool(latent.tbl.cellWidget(r, 5) and latent.tbl.cellWidget(r, 5).isEnabled())]  # noqa: W503
@@ -472,21 +480,19 @@ def _look(record, held, answers):
         latent_title = latent.windowTitle()
         latent_headers = [latent.tbl.horizontalHeaderItem(c).text() for c in range(latent.tbl.columnCount())]
         latent_buttons = _buttons(latent)
-        for row, cable in enumerate(latent.cables):
-            if rows[row][2] == "0":
-                continue
-            # What Edit opens on that row (latent_dialog.py, open_edit), read rather than shown.
-            layer = QgsProject.instance().mapLayer(cable["layer_id"])
-            pitstops = CablePitstopsDialog(plugin, layer, layer.getFeature(int(cable["fid"])), cable, latent.data)
-            try:
-                stops.append({"row": row, "title": pitstops.windowTitle(), "buttons": _buttons(pitstops),
-                              "layer": layer.name(),
-                              "od": _plain(layer.getFeature(int(cable["fid"]))["od"]),
-                              "do": _plain(layer.getFeature(int(cable["fid"]))["do"]),
-                              "elements": [[pitstops.tbl.item(r, c).text() if pitstops.tbl.item(r, c) else ""
-                                            for c in range(3)] for r in range(pitstops.tbl.rowCount())]})
-            finally:
-                pitstops.deleteLater()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(CablePitstopsDialog, "exec", read_editing)
+            for row, cable in enumerate(latent.cables):
+                if rows[row][2] == "0":
+                    continue
+                # The row's Edit button, clicked as the reader clicks it: clicked(bool) passes its checked flag
+                # into open_edit (latent_dialog.py), as on the desktop.
+                latent.tbl.cellWidget(row, 5).click()
+                layer = QgsProject.instance().mapLayer(cable["layer_id"])
+                feature = layer.getFeature(int(cable["fid"]))
+                stops.append(dict(opened[-1] if opened else {}, row=row, windows=len(opened), layer=layer.name(),
+                                  od=_plain(feature["od"]), do=_plain(feature["do"])))
+                del opened[:]
     finally:
         latent.deleteLater()
     record["look"] = {
@@ -806,11 +812,15 @@ def _import(record, held, answers, paths):
     answers.open_path = paths["bundle"]
     known = set(project.mapLayers())
     mark, shown = _marks(held, answers)
+    asked = len(answers.dialogs)
     plugin.import_interchange_bundle()
     added = [layer for layer_id, layer in project.mapLayers().items() if layer_id not in known]
     plugin._on_layers_added(added)                       # connected to layersAdded
+    layers = [layer for layer in project.mapLayers().values() if isinstance(layer, QgsVectorLayer)]
     counts = {layer.name(): layer.featureCount() for layer in project.mapLayers().values()}
+    tree = [node.name() for node in project.layerTreeRoot().findLayers()]
     record["import"] = {
+        "dialogs": [{k: v for k, v in d.items() if k != "answer"} for d in answers.dialogs[asked:]],
         "pushed": _pushed_since(held, mark),
         "said": answers.said[shown:],
         "crs": project.crs().authid(),
@@ -819,6 +829,11 @@ def _import(record, held, answers, paths):
         "layers": len(counts),
         "features": sum(counts.values()),
         "providers": sorted({layer.providerType() for layer in project.mapLayers().values()}),
+        # What the map shows: FiberQ's categories and labels, and which layer the layer tree draws above which.
+        "categorized": sorted(layer.name() for layer in layers
+                              if layer.renderer() is not None and layer.renderer().type() == "categorizedSymbol"),
+        "labelled": sorted(layer.name() for layer in layers if layer.labelsEnabled()),
+        "service_areas_above_buildings": tree.index("Service Area") < tree.index("Objects"),
     }
 
 
@@ -985,8 +1000,11 @@ def test_looking_around_shows_the_relation_and_the_pass_through_element(tutorial
     assert seen["latent_buttons"] == ["Edit", "Close"]
     assert [row for row in seen["latent"] if row[2] != "0"] == [["2", "Linden Street", "1", "0", True]]
     assert [row[:2] for row in seen["latent"] if row[1]] == [["2", "Linden Street"], ["5", "Linden Street"]]
-    assert [(e["title"], e["od"], e["do"], e["elements"], e["buttons"]) for e in seen["latent_edit"]] == [
-        ("Latent elements - editing", "JC 1", "Outdoor OTB 1", [["1", "TB 1", "YES"]], ["Save", "Cancel"])]
+    # The row's Edit button opens one window: the elements along the cable, its two ends marked NO and the
+    # terminal box it passes uncut marked YES.
+    assert [(e["windows"], e["title"], e["od"], e["do"], e["elements"], e["buttons"]) for e in seen["latent_edit"]] == [
+        (1, "Latent elements - editing", "JC 1", "Outdoor OTB 1",
+         [["1", "JC 1", "NO"], ["2", "TB 1", "YES"], ["3", "Outdoor OTB 1", "NO"]], ["Save", "Cancel"])]
     assert (seen["pushed"], seen["said"]) == ([], [])
 
 
@@ -1113,9 +1131,15 @@ def test_the_bundle_opens_in_a_new_project_and_validates_clean(tutorial):
     assert seen["new"] == {"layers": 0, "crs": NEW_PROJECT_CRS, "ellipsoid": NEW_PROJECT_ELLIPSOID, "unsaved": [],
                            "stored": {"tables": 24, "features": 77}}
     imported = seen["import"]
+    # "go to the tutorial folder (the window opens in your home folder)": the new project has no file yet
+    assert [(d["caption"], d["home"]) for d in imported["dialogs"]] == [("Import FiberQ interchange bundle", True)]
     assert imported["pushed"] == [["pushSuccess", IMPORTED]]
     assert (imported["crs"], imported["layers"], imported["features"], imported["providers"]) == (
         "EPSG:32634", 24, 77, ["memory"])
+    # "the cables come back in FiberQ's colours and with their labels, the other layers in QGIS's default colours
+    # and without labels, and the service areas cover the buildings"
+    assert imported["categorized"] == imported["labelled"] == ["Aerial cables", "Underground cables"]
+    assert imported["service_areas_above_buildings"]
     after = seen["imported"]
     assert after["pushed"] == [["pushSuccess", CLEAN]]
     assert after["rows"] == []
