@@ -146,8 +146,8 @@ def test_the_comparison_finds_one_changed_value(model, copies):
 
 
 def test_the_comparison_finds_what_the_writing_machine_left(model, copies, tmp_path):
-    """An SVG named with its folder, a layer read from an absolute path and a label in the writing machine's
-    default font are each named."""
+    """An SVG named with its folder, a layer read from an absolute path, a label in the writing machine's
+    default font and a label without the fallback fonts are each named."""
     font = tutorial.fiberq_label_font()
     changed = tmp_path / tutorial.QGZ_NAME
     with zipfile.ZipFile(copies / tutorial.QGZ_NAME) as archive:
@@ -160,8 +160,9 @@ def test_the_comparison_finds_what_the_writing_machine_left(model, copies, tmp_p
                 edited = edited.replace("<datasource>./tutorial.gpkg|layername=ODF<",
                                         "<datasource>/Users/someone/tutorial.gpkg|layername=ODF<")
                 edited = edited.replace(f'fontFamily="{font}"', 'fontFamily="DejaVu LGC Sans"', 1)
+                edited, emptied = re.subn(r"<families>.*?</families>", "<families/>", edited, count=1, flags=re.S)
                 assert edited.count("C:\\icons") == 1 and edited.count("/Users/someone") == 1
-                assert edited.count('fontFamily="DejaVu LGC Sans"') == 1
+                assert edited.count('fontFamily="DejaVu LGC Sans"') == 1 and emptied == 1
                 data = edited.encode("utf-8")
             archive.writestr(info, data)
     differences = tutorial.qgz_differences(str(changed), model)
@@ -169,6 +170,8 @@ def test_the_comparison_finds_what_the_writing_machine_left(model, copies, tmp_p
     assert any(line.startswith("a layer reads '/Users/someone/") for line in differences), differences
     fonts = [line for line in differences if line.endswith(f"labels in 'DejaVu LGC Sans', not {font!r}")]
     assert len(fonts) == 1, differences
+    unfallen = f"labels fall back to (), not {tutorial.FALLBACK_FONTS}"
+    assert len([line for line in differences if line.endswith(unfallen)]) == 1, differences
 
 
 def test_the_project_styles_its_layers_as_the_generator_does(opened):
@@ -291,7 +294,7 @@ def test_the_readme_says_what_the_dataset_holds(model, copies):
     # The QGIS that saved the project, which the README names (as the tutorial's step 2 does): the only QGIS
     # version it gives to the patch release.
     saved = tutorial.read_qgs(str(copies / tutorial.QGZ_NAME))[0].get("version").split("-")[0]
-    named = re.findall(r"(?<![\d.])[34]\.\d+\.\d+(?![\d.])", flat)
+    named = re.findall(r"(?<![\d.])[34]\.\d+\.\d+(?!\.?\d)", flat)
     assert named and set(named) == {saved}, f"the README names QGIS {sorted(set(named))}; {saved} saved the project"
 
 

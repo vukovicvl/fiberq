@@ -619,6 +619,30 @@ def _label_in_fiberq_font(layer):
     layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
 
 
+#: The fonts every label falls back to, in this order, where the reader's QGIS has no font of FiberQ's family.
+#: "Sans Serif" is a name Qt gives a font itself on Linux; on Windows and macOS no font has it, and QGIS would
+#: warn, once for each labelled layer, that the font is missing. When a label's font is missing, QGIS takes the
+#: first of its fallback families it has (QgsTextFormat.families, QGIS 3.20 and later); Windows and macOS have
+#: Arial, macOS has Helvetica too.
+FALLBACK_FONTS = ("Arial", "Helvetica")
+
+
+def _with_fallback_fonts(layer):
+    """Give each label of ``layer``, if it has labels, the fallback fonts FALLBACK_FONTS."""
+    from qgis.core import QgsVectorLayerSimpleLabeling
+
+    labeling = layer.labeling()
+    if not layer.labelsEnabled() or labeling is None:
+        return
+    if labeling.type() != "simple":
+        raise RuntimeError(f"{layer.name()}: its labels are {labeling.type()!r}, not simple")
+    settings = labeling.settings()
+    text_format = settings.format()
+    text_format.setFamilies(list(FALLBACK_FONTS))
+    settings.setFormat(text_format)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+
+
 def _style(canonical, layer):
     """Give ``layer`` FiberQ's style and field aliases. QGIS saves both into the project."""
     from qgis.core import QgsMapLayer
@@ -643,6 +667,7 @@ def _style(canonical, layer):
         _label_in_fiberq_font(layer)
     else:
         stylize_objects_layer(layer)
+    _with_fallback_fonts(layer)
 
     if canonical in ("Underground cables", "Aerial cables"):
         aliases.apply_cable_field_aliases(layer, migrate_values=False)
@@ -936,13 +961,17 @@ def qgz_differences(qgz_path, model):
     style = root.find("ProjectStyleSettings")
     if style is None or style.get("RandomizeDefaultSymbolColor") != "0":
         out.append("new symbols get random colours")
-    # Every label in the font family of FiberQ's own styles: one the machine that wrote the project has and the
-    # reader's QGIS has not makes QGIS warn, once for each layer, that the font is missing.
+    # Every label in the font family of FiberQ's own styles, falling back to FALLBACK_FONTS: a font the machine that
+    # wrote the project has and the reader's QGIS has not makes QGIS warn, once for each layer, that it is missing.
     font = fiberq_label_font()
     for node in root.findall("projectlayers/maplayer"):
         families = sorted({style.get("fontFamily") for style in node.iter("text-style")} - {font}, key=str)
         if families:
             out.append(f"{node.findtext('layername')} labels in {', '.join(map(repr, families))}, not {font!r}")
+        for style in node.iter("text-style"):
+            fallbacks = tuple(family.get("name") for family in style.findall("families/family"))
+            if fallbacks != FALLBACK_FONTS:
+                out.append(f"{node.findtext('layername')} labels fall back to {fallbacks}, not {FALLBACK_FONTS}")
     # Nothing of the machine that wrote it. Every layer reads the GeoPackage beside the project, every SVG is named
     # without a folder (QGIS looks it up in its SVG paths, where FiberQ puts its icons), and no value anywhere, the
     # symbols QGIS keeps as embedded XML documents included, is an absolute path or a file URL.
