@@ -64,7 +64,10 @@ again; the others are yours.
       `docs/tutorial-data/` no longer matches its generator (after a change to the schema, the styles or
       FiberQ's measures), write the files again as `tests/fixtures/make_tutorial_project.py` says; when a
       number or message that `docs/tutorial.md` quotes changes, update the tutorial and the test together.
-      The version in the tutorial's title is yours to update.
+      The plugin version the tutorial names (in its title and its first paragraph) and the one in
+      `docs/tutorial-data/README.md` are yours to update. When the files are written again in a newer
+      image, the tests fail until step 2 and the data README name the QGIS version that saved the
+      project. A change to the data README needs a new data zip (step 8).
 
 ## Steps
 

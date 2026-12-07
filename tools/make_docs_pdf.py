@@ -113,7 +113,7 @@ p { margin: 0 0 7pt; text-align: justify; }
 ul, ol { margin: 0 0 8pt; padding-left: 16pt; }
 li { margin-bottom: 3pt; }
 
-a { color: #10553c; text-decoration: none; border-bottom: 0.4pt solid #b7d6c8; }
+a { color: #10553c; text-decoration: none; border-bottom: 0.4pt solid #b7d6c8; hyphens: manual; }
 
 code {
     font-family: "DejaVu Sans Mono", monospace;
@@ -121,6 +121,7 @@ code {
     background: #f2f4f3;
     padding: 0.5pt 2pt;
     border-radius: 2pt;
+    hyphens: manual;
 }
 pre {
     font-family: "DejaVu Sans Mono", monospace;

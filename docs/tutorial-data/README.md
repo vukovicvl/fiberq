@@ -66,12 +66,13 @@ measures them.
 
 ## How it was made
 
-The files are written by
+`tutorial.gpkg` and `tutorial.qgz` are written by
 [`tests/fixtures/make_tutorial_project.py`](https://github.com/vukovicvl/fiberq/blob/main/tests/fixtures/make_tutorial_project.py),
 run in the pinned QGIS 3.44 image of FiberQ's test pipeline.
 [`tests/test_tutorial_data.py`](https://github.com/vukovicvl/fiberq/blob/main/tests/test_tutorial_data.py)
-checks on every tested QGIS version, 3.22 to 4.2, that these files still match what the
-generator builds.
+checks on every tested QGIS version, 3.22 to 4.2, that they still match what the generator
+builds, and that this README gives their feature counts, the planted fault's stored and
+measured lengths and the QGIS version that saved the project.
 
 ## Licence
 
