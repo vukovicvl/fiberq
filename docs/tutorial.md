@@ -8,9 +8,10 @@ the [quickstart](quickstart.md)). The [user guide](user-guide.md) explains every
 
 **Relations**, **List of latent elements**, **Validate project**, **BOM report (XLSX/CSV)** and
 **Optical schematic view** are buttons on the **FiberQ Toolbar**; **Selection**, **Cable laying**
-and **Optical slacks** are buttons there that open menus. The toolbar shows icons only: hold the
-mouse over a button to see its name, which for **BOM report (XLSX/CSV)** reads just BOM report. On
-a narrow screen the last buttons sit behind the toolbar's » arrow (user guide, 1.3).
+and **Optical slacks** are buttons there that open menus. After the language button and the label
+FiberQ, the toolbar shows icons only: hold the mouse over a button to see its name, which for
+**BOM report (XLSX/CSV)** reads BOM report, without (XLSX/CSV). On a narrow screen the last buttons
+sit behind the toolbar's » arrow (user guide, 1.3).
 
 **1. Get the data.** Download `FiberQ-Tutorial-Data.zip` from the FiberQ documentation page,
 <https://www.fiberq.net/documentation/#tutorial>, and unzip it into a folder where you can write.
@@ -55,13 +56,15 @@ rewritten from the drawn geometry.", "Underground cables: 1" and "Largest change
 validated in step 4: "Validation found no issues (14 rules, 24 layers)."
 
 **6. Pick the ends of a new drop.** A new customer at Station Road 24 is waiting for service: its
-termination outlet, TO 2, has no cable yet (the label "82 m" near it belongs to the drop to TO 1).
-The drop comes from OTB 1, at the east end of Station Road. Open **Selection → Clear selection**,
-then **Selection → Smart selection (Multiple Layers)**. Click the middle of OTB 1's blue circle,
-then TO 2's green triangle halfway between its tip and its base: each click turns what it selects
-yellow. If TO 2's building, its service area or the short route below it turns yellow instead,
-click the same spot again to clear it, zoom out two steps with the mouse wheel and click TO 2
-again. Press Esc.
+termination outlet, TO 2, has no cable yet (a label "82 m" near it, if your map shows one, belongs
+to the drop to TO 1). The drop comes from OTB 1, at the east end of Station Road. Open
+**Selection → Clear selection**, then **Selection → Smart selection (Multiple Layers)**. Click the
+middle of OTB 1's blue circle, then TO 2's green triangle halfway between its tip and its base:
+each click turns what it selects yellow and leaves a small blue cross over the spot. In a small
+window the cross can hide that yellow: OTB 1's shows when you click TO 2. If you cannot see TO 2
+turn yellow, or its building, its service area or the short route below it turns yellow instead,
+click the same spot again to clear what it selected, then, without moving the mouse, zoom out two
+steps with the mouse wheel, click again and zoom back in two steps. Press Esc.
 *You will see* OTB 1 and TO 2 selected.
 
 **7. Lay the drop.** Open **Cable laying → Underground → Drop**. In **Cable parameters**, **Cable
@@ -110,9 +113,11 @@ folder (the window opens in your home folder) and open `FiberQ_bundle.gpkg`.
 *You will see* "Imported FiberQ_bundle.gpkg — 24 layer(s), 77 feature(s)" and the design's
 features again, in EPSG:32634. The bundle carries the data, not the project's styles: the cables
 come back in FiberQ's colours and with their labels, the other layers in QGIS's default colours
-and without labels, and the service areas cover the buildings. Click **Validate project**:
-"Validation found no issues (14 rules, 24 layers)." The layers an import creates are temporary:
-save them to keep them (user guide, 2.2).
+and without labels. The import draws the service areas above most other layers, so they cover the
+customers' buildings, the poles, the aerial cables and most other elements inside them: untick
+**Service Area** in the Layers panel to see the poles and the aerial cables. Click **Validate
+project**: "Validation found no issues (14 rules, 24 layers)." The layers an import creates are
+temporary: save them to keep them (user guide, 2.2).
 
 What next: the [user guide](user-guide.md) covers every tool used here and the ones this
 tutorial leaves out, such as placing poles and manholes, routes, ducts, buildings and service

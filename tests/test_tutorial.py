@@ -6,10 +6,11 @@ holds, validate it, fix the one fault validation finds, lay a drop cable to a ne
 it its slack loops, validate again and export the report, read the bill of materials and the optical
 schematic, export the design as an interchange bundle and import that into a new project. Each step
 says what the reader will see. This file does the same steps in the same order and checks, step by
-step, the messages of FiberQ's that the tutorial quotes, the counts, lengths and names it gives, and
-the name of each FiberQ window, button and menu entry it uses, on each QGIS leg; QGIS's own menus and
-notices are not checked. The menu entries and toolbar buttons are checked against the initGui golden
-file, tests/initgui_golden.json, which records FiberQ's toolbars and menus.
+step, the messages of FiberQ's that the tutorial quotes, the counts, lengths and names it gives (the
+streets and the new customer's address among them), and the name of each FiberQ window, button and
+menu entry it uses, on each QGIS leg; QGIS's own menus and notices are not checked. The menu entries
+and toolbar buttons are checked against the initGui golden file, tests/initgui_golden.json, which
+records FiberQ's toolbars and menus.
 
 How the steps run. The project is a copy of docs/tutorial-data/ in a temporary folder, read into
 QGIS's project as Project > Open reads it, after which the plugin's own hooks run as they run on an
@@ -18,14 +19,20 @@ Each command is the plugin method its button or menu entry calls, on a FiberQPlu
 managers wired as main_plugin.py wires them. What the reader does in a window is done the same way
 here: Smart selection is FiberQ's own map tool, started as its menu entry starts it and clicked on a
 shown map canvas; the row's Edit button in List of latent elements is clicked; the cable dialog is
-FiberQ's own CablePickerDialog with Number of tubes set to 1 and Fibers per tube to 2, then accepted;
-the confirmation of Recalculate lengths is answered Yes, and a question in any other step fails it;
-each file dialog keeps the name it suggests, in the project's folder; Project > New is
-QgsProject.clear() with QGIS's default CRS and ellipsoid. A message box is answered OK and its text
-kept, and a window that would wait for a click (the bill of materials, the editing window of latent
-elements) is read instead of shown. The Optical schematic view opens in a child
-process (tests/support/child.py), on the project as the earlier steps left it on disk, as
-tests/test_schematic_export.py opens it: an exception in one of its Qt slots would end this process.
+FiberQ's own CablePickerDialog, shown by QDialog.exec(), with Number of tubes set to 1 and Fibers per
+tube to 2, then its OK button clicked; the validation panel's Re-run and Export report… are clicked,
+and one hidden or greyed out fails the step; the confirmation of Recalculate lengths is answered Yes,
+and in any other step a question fails it: QMessageBox.question, a QMessageBox opened with exec(), or
+one of QInputDialog's get* functions; each save dialog keeps the name it suggests, in the project's
+folder, and the import's open dialog is answered with the exported bundle;
+Project > New is QgsProject.clear() with QGIS's default CRS and ellipsoid. A message box is answered OK
+and its text kept, and a window that would wait for a click (Optical relations management, List of
+latent elements and its editing window, the bill of materials) is read instead of shown. The Optical
+schematic view opens in a child process (tests/support/child.py), as in tests/test_schematic_export.py:
+under Python's own sys.excepthook, an exception escaping one of its Qt slots would end this process.
+The child reads the project as the earlier steps left it on disk and calls the button's method on a
+plugin of its own, wired the same way. A question there is kept and fails the step, as it would in
+this process; the child answers it No or Cancel, where this process answers a message box Yes.
 
 The steps run once, in a module fixture, each only while those before it passed; a test whose step
 or an earlier one failed fails with that step's traceback (the pattern of
@@ -52,11 +59,13 @@ import traceback
 import xml.etree.ElementTree as ElementTree
 
 import pytest
-from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsVectorLayer
+from qgis.core import (QgsCoordinateReferenceSystem, QgsExpressionContext, QgsExpressionContextUtils, QgsGeometry,
+                       QgsMapRendererCustomPainterJob, QgsMapSettings, QgsPointXY, QgsProject, QgsRectangle,
+                       QgsVectorLayer)
 from qgis.gui import QgsMapCanvas, QgsMapMouseEvent
-from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt
-from qgis.PyQt.QtGui import QKeyEvent
-from qgis.PyQt.QtWidgets import QDialog, QFileDialog, QLabel, QMessageBox, QPushButton
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, QSettings, QSize, Qt, QTimer
+from qgis.PyQt.QtGui import QImage, QKeyEvent, QPainter
+from qgis.PyQt.QtWidgets import QDialog, QFileDialog, QInputDialog, QLabel, QMessageBox, QPushButton
 
 from support.child import run_driver
 
@@ -250,9 +259,10 @@ class Answers:
     - A message box (information, warning, critical) is answered OK; its text goes to ``said``.
     - A QMessageBox opened with ``exec()`` (Recalculate lengths asks that way), or QMessageBox.question, is
       answered Yes; its title, text and informative text, and whether it has a Yes button, go to ``asked``.
-      Only the steps in ASKING may ask.
-    - The cable dialog is FiberQ's own, filled in as the tutorial says and accepted; what it showed goes
-      to ``picked``.
+      QInputDialog's getText, getMultiLineText, getItem, getInt and getDouble are answered Cancel, and go to
+      ``asked`` too. Only the steps in ASKING may ask. (Another window opened with ``exec()`` would wait.)
+    - The cable dialog is FiberQ's own, shown by QDialog.exec(), filled in as the tutorial says and its OK
+      button clicked; what it showed, and whether OK accepted it, goes to ``picked``.
     - A save dialog keeps the file name it suggests, in ``folder``; an open dialog answers ``open_path``.
       Each call goes to ``dialogs``.
     - The bill of materials is read, not shown: its window title, rows, totals and summary go to ``bom``.
@@ -266,6 +276,8 @@ class Answers:
             mp.setattr(QMessageBox, name, staticmethod(self._ok))
         mp.setattr(QMessageBox, "exec", lambda box: self._yes(box))
         mp.setattr(QMessageBox, "question", staticmethod(self._question))
+        for name in ("getText", "getMultiLineText", "getItem", "getInt", "getDouble"):
+            mp.setattr(QInputDialog, name, staticmethod(self._input))
         mp.setattr(QFileDialog, "getSaveFileName", staticmethod(self._save))
         mp.setattr(QFileDialog, "getOpenFileName", staticmethod(self._open))
         from fiberq.dialogs import bom_dialog, cable_dialog
@@ -285,6 +297,11 @@ class Answers:
         # Not shown: offscreen, a question would wait for a click that never comes.
         self.asked.append({"title": title, "text": text, "informative": "", "yes": True})
         return QMessageBox.StandardButton.Yes
+
+    def _input(self, parent, title, label, *args, **kwargs):
+        # An input dialog would wait as a question does: kept, and answered Cancel.
+        self.asked.append({"title": title, "text": label, "informative": "", "yes": False})
+        return "", False
 
     def _save(self, parent, caption, directory="", filters="", *args, **kwargs):
         path = os.path.join(self.folder, os.path.basename(directory))
@@ -314,20 +331,43 @@ class Answers:
         picked = self.picked
 
         class ReaderPicker(base):
-            """FiberQ's cable dialog, filled in as the tutorial says (tubes, fibres per tube), then accepted."""
+            """FiberQ's cable dialog, shown by QDialog.exec() and filled in as the tutorial says (tubes, fibres per
+            tube), then its OK button clicked; a window OK leaves open is rejected, as Cancel would."""
 
             def exec(self):
-                shown = {"title": self.windowTitle(), "labels": _labels(self),
-                         "route_type": self.cb_vrsta.currentText(), "class": self.cb_podtip.currentText(),
-                         "type": self.cb_tip.currentText(), "color_code": self.cb_color.currentText(),
-                         "condition": self.cb_stanje.currentText(), "laying": self.cb_polaganje.currentText(),
-                         "year": self.sb_godina.value()}
-                self.sb_cevcice.setValue(TUBES)
-                self.sb_fibers_per_tube.setValue(FIBERS_PER_TUBE)
-                shown.update(total_fibers=self.lbl_total_fibers.text(), fibers=self.sb_vlakna.value(),
-                             values=self.values())
+                shown = {}
+
+                def reader():
+                    try:
+                        QCoreApplication.processEvents()            # what the window posted when it was shown
+                        shown.update({"title": self.windowTitle(), "labels": _labels(self),
+                                      "route_type": self.cb_vrsta.currentText(), "class": self.cb_podtip.currentText(),
+                                      "type": self.cb_tip.currentText(), "color_code": self.cb_color.currentText(),
+                                      "condition": self.cb_stanje.currentText(),
+                                      "laying": self.cb_polaganje.currentText(), "year": self.sb_godina.value(),
+                                      "buttons": [t.replace("&", "") for t in _buttons(self)]})
+                        self.sb_cevcice.setValue(TUBES)
+                        self.sb_fibers_per_tube.setValue(FIBERS_PER_TUBE)
+                        shown.update(total_fibers=self.lbl_total_fibers.text(), fibers=self.sb_vlakna.value(),
+                                     values=self.values())
+                        for button in self.findChildren(QPushButton):
+                            if button.text().replace("&", "") == "OK" and button.isVisible():
+                                button.click()                      # "and click OK", as the reader clicks it
+                                break
+                    except Exception:
+                        # Escaping this slot, an error would end the process under Python's own sys.excepthook,
+                        # and under another one skip the close below: a window left open keeps exec() waiting.
+                        shown["error"] = traceback.format_exc()
+                    if self.isVisible():
+                        self.reject()
+                    if self.isVisible():                            # a reject() that refuses too: close it anyway
+                        QDialog.done(self, QDialog.DialogCode.Rejected)
+
+                QTimer.singleShot(0, reader)                        # once the window is shown, as the reader sees it
+                code = super().exec()
+                shown.update(accepted=code == QDialog.DialogCode.Accepted)
                 picked.append(shown)
-                return QDialog.DialogCode.Accepted
+                return code
 
         return ReaderPicker
 
@@ -340,7 +380,8 @@ class Chain:
     """The tutorial's steps, run once and in order, and the plain values they keep (as in
     test_scenario_migrate_to_bundle.py). A step runs only while none has failed; a step that changed a
     FiberQ setting has failed too, and the setting is put back, and so has a step outside ASKING that
-    asked a question, which the tutorial does not tell the reader how to answer."""
+    asked a question (a message box's or an input dialog's, as Answers keeps them), which the tutorial does
+    not tell the reader how to answer."""
 
     def __init__(self):
         self.record = {}
@@ -442,6 +483,17 @@ def _open(record, held, answers, paths):
         "features": sum(counts.values()),
         "invalid": sorted(layer.name() for layer in layers if not layer.isValid()),
         "objects": sorted(_plain(feature["naziv"]) for feature in _layer("Objects").getFeatures()),
+        # The streets of step 2 and the ends of the drop of steps 6 and 7, in local metres: each route's vertices,
+        # each building's bounds, where each OTB and TO stands, and the building TO 2 stands on.
+        "routes": sorted([_plain(feature["naziv"]), [_local(QgsPointXY(v)) for v in feature.geometry().vertices()]]
+                         for feature in _layer("Route").getFeatures()),
+        "buildings": {_plain(feature["naziv"]): _offsets(feature.geometry().boundingBox())
+                      for feature in _layer("Objects").getFeatures()},
+        "elements": {_plain(feature["naziv"]): _local(feature.geometry().asPoint())
+                     for name in ("OTB", "TO") for feature in _layer(name).getFeatures()},
+        "to_2_building": sorted(_plain(feature["naziv"]) for feature in _layer("Objects").getFeatures()
+                                if feature.geometry().distance(QgsGeometry.fromPointXY(
+                                    QgsPointXY(ORIGIN[0] + TO_2[0], ORIGIN[1] + TO_2[1]))) < 0.001),
         "labelled": sorted(layer.name() for layer in layers
                            if isinstance(layer, QgsVectorLayer) and layer.labelsEnabled()),
         "cable_labels": {_plain(feature["naziv"]): _label(cables, feature) for feature in cables.getFeatures()},
@@ -494,71 +546,97 @@ def _renderer_classes(layer):
     return {"kind": kind, "classes": rules}
 
 
+def _windows_read(open_windows, window_class, read):
+    """Call ``open_windows`` (a plugin method, or a button's click) with ``window_class.exec`` reading each window it
+    opens instead of showing it, then closing it: ``read(window)`` for each window, in a list. An error while
+    reading fails here, where the plugin method would show it in its own error box."""
+    read_back, errors = [], []
+
+    def exec_(window):
+        try:
+            read_back.append(read(window))
+        except Exception:
+            errors.append(traceback.format_exc())
+        return QDialog.DialogCode.Rejected
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(window_class, "exec", exec_)
+        open_windows()
+    assert errors == [], "reading %s failed:\n%s" % (window_class.__name__, errors[0])
+    return read_back
+
+
 def _look(record, held, answers):
-    from fiberq.dialogs.latent_dialog import LatentElementsDialog
+    """Relations, then List of latent elements and the Edit button of its row with M 1: each window opened by the
+    plugin method its toolbar button calls, read instead of shown, and closed."""
+    from fiberq.dialogs.latent_dialog import CablePitstopsDialog, LatentElementsDialog
     from fiberq.dialogs.relations_dialog import RelationsDialog
 
     plugin = held["plugin"]
     mark, shown = _marks(held, answers)
-    relations = RelationsDialog(plugin)
-    try:
-        tree = [[relations.tree.topLevelItem(i).text(c) for c in range(2)]
-                for i in range(relations.tree.topLevelItemCount())]
-        cables = [[relations.tbl.item(r, c).text() if relations.tbl.item(r, c) else "" for c in range(3)]
-                  for r in range(relations.tbl.rowCount())]
-        relations_title = relations.windowTitle()
-        relations_headers = [relations.tbl.horizontalHeaderItem(c).text() for c in range(relations.tbl.columnCount())]
-    finally:
-        relations.deleteLater()
-    from fiberq.dialogs.latent_dialog import CablePitstopsDialog
 
-    def read_editing(dialog):
-        """The window the row's Edit button opens, read rather than shown, and closed with Cancel."""
-        opened.append({"title": dialog.windowTitle(), "buttons": _buttons(dialog),
-                       "elements": [[dialog.tbl.item(r, c).text() if dialog.tbl.item(r, c) else "" for c in range(3)]
-                                    for r in range(dialog.tbl.rowCount())]})
-        return QDialog.DialogCode.Rejected
+    def read_relations(window):
+        return {"title": window.windowTitle(),
+                "headers": [window.tbl.horizontalHeaderItem(c).text() for c in range(window.tbl.columnCount())],
+                "tree": [[window.tree.topLevelItem(i).text(c) for c in range(2)]
+                         for i in range(window.tree.topLevelItemCount())],
+                "cables": [[window.tbl.item(r, c).text() if window.tbl.item(r, c) else "" for c in range(3)]
+                           for r in range(window.tbl.rowCount())]}
 
-    latent = LatentElementsDialog(plugin)
-    stops, opened = [], []
-    try:
-        rows = [[latent.tbl.item(r, c).text() if latent.tbl.item(r, c) else "" for c in range(1, 5)]
-                + [bool(latent.tbl.cellWidget(r, 5) and latent.tbl.cellWidget(r, 5).isEnabled())]  # noqa: W503
-                for r in range(latent.tbl.rowCount())]
-        latent_title = latent.windowTitle()
-        latent_headers = [latent.tbl.horizontalHeaderItem(c).text() for c in range(latent.tbl.columnCount())]
-        latent_buttons = _buttons(latent)
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(CablePitstopsDialog, "exec", read_editing)
-            for row, cable in enumerate(latent.cables):
-                if rows[row][2] == "0":
-                    continue
-                # The row's Edit button, clicked as the reader clicks it: clicked(bool) passes its checked flag
-                # into open_edit (latent_dialog.py), as on the desktop.
-                latent.tbl.cellWidget(row, 5).click()
-                layer = QgsProject.instance().mapLayer(cable["layer_id"])
-                feature = layer.getFeature(int(cable["fid"]))
-                stops.append(dict(opened[-1] if opened else {}, row=row, windows=len(opened), layer=layer.name(),
-                                  od=_plain(feature["od"]), do=_plain(feature["do"])))
-                del opened[:]
-    finally:
-        latent.deleteLater()
+    def read_editing(window):
+        """The window the row's Edit button opens, closed with Cancel."""
+        return {"title": window.windowTitle(), "buttons": _buttons(window),
+                "elements": [[window.tbl.item(r, c).text() if window.tbl.item(r, c) else "" for c in range(3)]
+                             for r in range(window.tbl.rowCount())]}
+
+    def read_latent(window):
+        rows = [[window.tbl.item(r, c).text() if window.tbl.item(r, c) else "" for c in range(1, 5)]
+                + [bool(window.tbl.cellWidget(r, 5) and window.tbl.cellWidget(r, 5).isEnabled())]  # noqa: W503
+                for r in range(window.tbl.rowCount())]
+        stops = []
+        for row, cable in enumerate(window.cables):
+            if rows[row][2] == "0":
+                continue
+            # The row's Edit button, clicked as the reader clicks it: clicked(bool) passes its checked flag into
+            # open_edit (latent_dialog.py), as on the desktop.
+            opened = _windows_read(window.tbl.cellWidget(row, 5).click, CablePitstopsDialog, read_editing)
+            layer = QgsProject.instance().mapLayer(cable["layer_id"])
+            feature = layer.getFeature(int(cable["fid"]))
+            stops.append(dict(opened[-1] if opened else {}, row=row, windows=len(opened), layer=layer.name(),
+                              od=_plain(feature["od"]), do=_plain(feature["do"])))
+        return {"title": window.windowTitle(),
+                "headers": [window.tbl.horizontalHeaderItem(c).text() for c in range(window.tbl.columnCount())],
+                "buttons": _buttons(window), "rows": rows, "stops": stops}
+
+    relations = _windows_read(plugin.open_relations_dialog, RelationsDialog, read_relations)
+    assert len(relations) == 1, ("Relations opened %d windows" % len(relations), answers.said[shown:])
+    latent = _windows_read(plugin.open_latent_elements_dialog, LatentElementsDialog, read_latent)
+    assert len(latent) == 1, ("List of latent elements opened %d windows" % len(latent), answers.said[shown:])
+    [relations], [latent] = relations, latent
     record["look"] = {
         "pushed": _pushed_since(held, mark),
         "said": answers.said[shown:],
-        "relations_title": relations_title,
-        "relations_headers": relations_headers,
-        "relations": tree,
-        "relation_cables": [row for row in cables if row[2]],
-        "cables_listed": len(cables),
-        "latent_title": latent_title,
-        "latent_headers": latent_headers,
-        "latent_buttons": latent_buttons,
-        "latent": rows,
-        "latent_edit": stops,
+        "relations_title": relations["title"],
+        "relations_headers": relations["headers"],
+        "relations": relations["tree"],
+        "relation_cables": [row for row in relations["cables"] if row[2]],
+        "cables_listed": len(relations["cables"]),
+        "latent_title": latent["title"],
+        "latent_headers": latent["headers"],
+        "latent_buttons": latent["buttons"],
+        "latent": latent["rows"],
+        "latent_edit": latent["stops"],
         "underground_style": _renderer_classes(_layer("Underground cables")),
         "aerial_style": _renderer_classes(_layer("Aerial cables")),
     }
+
+
+def _press(button):
+    """A button clicked as the reader clicks it, once processEvents() has delivered the events queued before (a
+    deleteLater() can stay pending): one hidden or greyed out fails the step."""
+    QCoreApplication.processEvents()
+    assert button.isVisible() and button.isEnabled(), "%s can't be clicked" % button.text()
+    button.click()
 
 
 def _panel_rows(panel):
@@ -569,7 +647,10 @@ def _panel_rows(panel):
 def _validate(record, held, answers, key):
     plugin = held["plugin"]
     mark, shown = _marks(held, answers)
-    plugin.run_validation()
+    if key == "revalidate":
+        _press(plugin._validation_panel.btn_rerun)                       # "Click **Re-run** in the panel"
+    else:
+        plugin.run_validation()                                          # the Validate project button
     panel = plugin._validation_panel
     result = panel.result()
     record[key] = {
@@ -736,11 +817,11 @@ def _slacks(record, held, answers):
 
 
 def _report(record, held, answers, paths):
-    """Export report… in the validation panel, keeping the suggested name."""
+    """Export report… clicked in the validation panel, keeping the suggested name."""
     plugin = held["plugin"]
     mark, shown = _marks(held, answers)
     asked = len(answers.dialogs)
-    plugin.export_validation_report()
+    _press(plugin._validation_panel.btn_export)                          # "Click **Export report…**"
     dialogs = answers.dialogs[asked:]
     written = dialogs[-1]["answer"] if dialogs else None
     text = pathlib.Path(written).read_text(encoding="utf-8") if written and os.path.exists(written) else ""
@@ -765,45 +846,97 @@ def _bom(record, held, answers):
                      "windows": answers.bom[read:]}
 
 
-#: The child that opens the Optical schematic view on the project the earlier steps left on disk. It reads
-#: the project, opens the window as the toolbar button does, and prints what it drew.
+#: The child that opens the Optical schematic view on the project the earlier steps left on disk. It reads the
+#: project, builds a plugin of its own as the parent builds one (wired_plugin, on a TutorialIface and a shown map
+#: canvas of its own), calls the method the toolbar button calls, and prints what the window drew. A question is
+#: kept as Answers keeps it, and answered No or Cancel: _schematic hands it to the Chain, which fails the step.
 SCHEMATIC_DRIVER = r'''
-import json, os, sys, time
-sys.path.insert(0, {repo!r})
+import json, os, sys, time, traceback
+sys.path[:0] = [{repo!r}, {tests!r}]
 os.environ["FIBERQ_LOG_FILE"] = "false"
 from qgis.core import QgsApplication, QgsProject
 QgsApplication.setPrefixPath("/usr", True)
 APP = QgsApplication([], True)
 APP.initQgis()
-from qgis.PyQt.QtCore import Qt
+from qgis.gui import QgsMapCanvas
+from qgis.PyQt.QtCore import QPointF, Qt
 from qgis.PyQt.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsTextItem,
-                                 QMessageBox)
+                                 QInputDialog, QMessageBox)
 
-ERRORS, SAID = [], []
-sys.excepthook = lambda kind, value, tb: ERRORS.append("%s: %s" % (kind.__name__, value))
+ERRORS, SAID, ASKED = [], [], []
+
+
+def excepthook(kind, value, tb):
+    ERRORS.append("%s: %s" % (kind.__name__, value))
+    traceback.print_exception(kind, value, tb)       # an error outside a slot ends the child: its output names it
+
+
+sys.excepthook = excepthook
 for name in ("information", "warning", "critical"):
     setattr(QMessageBox, name, staticmethod(lambda *a, **k: SAID.append(str(a[2] if len(a) > 2 else ""))))
+setattr(QMessageBox, "question", staticmethod(lambda parent, title, text, *a, **k: ASKED.append(
+    {{"title": title, "text": text, "informative": "", "yes": True}}) or QMessageBox.StandardButton.No))
+setattr(QMessageBox, "exec", lambda box: ASKED.append(
+    {{"title": box.windowTitle(), "text": box.text(), "informative": box.informativeText(),
+     "yes": box.button(QMessageBox.StandardButton.Yes) is not None}}) or QMessageBox.StandardButton.No)
+for name in ("getText", "getMultiLineText", "getItem", "getInt", "getDouble"):
+    setattr(QInputDialog, name, staticmethod(lambda parent, title, label, *a, **k: ASKED.append(
+        {{"title": title, "text": label, "informative": "", "yes": False}}) or ("", False)))
 
-from fiberq.core.data_manager import DataManager
 from fiberq.dialogs.schematic_dialog import OpticalSchematicDialog
+from test_tutorial import TutorialIface, wired_plugin
+
+# Each layout the window draws: its edges, in the order it draws their lines.
+LAYOUTS = []
+_build_layout = OpticalSchematicDialog._build_layout
+OpticalSchematicDialog._build_layout = lambda self, *a: LAYOUTS.append(_build_layout(self, *a)) or LAYOUTS[-1]
 
 project = QgsProject.instance()
 ok = project.read({qgz!r})
-data = DataManager()
-core = type("Core", (), {{}})()
-core.iface = type("Iface", (), {{"mainWindow": lambda self: None}})()
-core.list_all_cables = data.list_all_cables
-core.list_all_pipes = data.list_all_pipes
-
-dlg = OpticalSchematicDialog(core)
-dlg.show()
+canvas = QgsMapCanvas()
+canvas.show()
+plugin = wired_plugin(TutorialIface(canvas))
+plugin.open_optical_schematic()                      # what the toolbar button calls
+dlg = getattr(plugin, "_schematic_dlg", None)
+if dlg is None:
+    print("RESULT " + json.dumps({{"read": ok, "opened": False, "said": SAID, "asked": ASKED, "errors": ERRORS}}),
+          flush=True)
+    os._exit(0)
 end = time.time() + 0.5
 while time.time() < end:
     QApplication.processEvents()
     time.sleep(0.01)
 items = dlg.scene.items()
+# The lines and texts in the order the window drew them: each line, then its label (whose white box is drawn
+# below it, at its z - 1).
+DRAWN = [i for i in dlg.scene.items(Qt.SortOrder.AscendingOrder)
+         if isinstance(i, (QGraphicsPathItem, QGraphicsTextItem))]
+
+
+def label_after(k, path):
+    """The text drawn right after DRAWN[k], if it lies by path[len(path) // 2], the vertex the window anchors the
+    line's label to (its corner at most 22 px across and 12 px up or down from it); "" when a line comes next (a
+    line drawn without its label) or the text lies elsewhere. In the window's default layout, that vertex lies
+    between halfway along the line and its end. A label the window moved along its own line, or drew after or
+    above all the lines, fails here, though the schematic would still be right."""
+    text = DRAWN[k + 1] if k + 1 < len(DRAWN) else None
+    if not isinstance(text, QGraphicsTextItem):
+        return ""
+    box = text.mapRectToScene(text.boundingRect()).adjusted(-25, -25, 25, 25)
+    return text.toPlainText() if box.contains(QPointF(*path[len(path) // 2])) else ""
+
+
+def edge_labels():
+    """Each cable's ends and its label, as label_after finds it."""
+    lines = [k for k, i in enumerate(DRAWN) if isinstance(i, QGraphicsPathItem)]
+    return sorted([e.get("from"), e.get("to"), label_after(k, path)]
+                  for (e, path), k in zip(LAYOUTS[-1][1], lines) if not e.get("is_pipe"))
+
+
 out = {{
     "read": ok,
+    "opened": True,
+    "shown": dlg.isVisible(),
     "title": dlg.windowTitle(),
     "nodes": sorted(dlg._collect_nodes()),
     "edges": sorted([[e.get("from"), e.get("to"), round(float(e.get("length") or 0.0), 3),
@@ -812,8 +945,10 @@ out = {{
     "ellipses": sum(1 for i in items if isinstance(i, QGraphicsEllipseItem)),
     "paths": sum(1 for i in items if isinstance(i, QGraphicsPathItem)),
     "dashed": sum(1 for i in items if isinstance(i, QGraphicsPathItem) and i.pen().style() == Qt.PenStyle.DashLine),
+    "edge_labels": edge_labels(),
     "positions": len(dlg._last_positions),
     "said": SAID,
+    "asked": ASKED,
     "errors": ERRORS,
 }}
 dlg.teardown()
@@ -828,8 +963,10 @@ def _schematic(record, held, answers, paths):
     os.makedirs(folder, exist_ok=True)
     script = os.path.join(folder, "schematic_driver.py")
     with open(script, "w", encoding="utf-8") as handle:
-        handle.write(SCHEMATIC_DRIVER.format(repo=str(REPO), qgz=paths["qgz"]))
+        handle.write(SCHEMATIC_DRIVER.format(repo=str(REPO), tests=str(REPO / "tests"), qgz=paths["qgz"]))
     code, result, output = run_driver(folder, script)
+    if result is not None:
+        answers.asked.extend(result["asked"])         # the child's questions, for the Chain to check
     assert code == 0 and result is not None, "the schematic child ended with %s:\n%s" % (code, output)
     record["schematic"] = result
 
@@ -884,6 +1021,55 @@ def _new(record, held, answers, paths):
                      "stored": {"tables": len(stored), "features": sum(stored.values())}}
 
 
+def _drawn(point, layers, view):
+    """What QGIS draws of ``layers`` (the first on top) in 41 x 41 pixels around ``point``, at the scale of ``view``,
+    a map canvas's settings: its map units a pixel and its dpi. A style reads the global and project variables and
+    the window's own map variables: @map_scale is the canvas's, but @map_extent and the other extent variables are
+    the window's, and @map_layers and is_layer_visible() see only ``layers``. So a style that depends on the map's
+    extent or on the layers drawn (a centroid fill, a label on a polygon's visible part) may be drawn otherwise
+    than on the canvas. The window is drawn in the calling thread, the main one: on QGIS 4.4 a style that names a
+    layer, as is_layer_visible() and layer_property() do, can look it up in the main thread, which would hang a
+    render thread that the main thread waits for."""
+    half = 20.5 * view.mapUnitsPerPixel()
+    settings = QgsMapSettings()
+    settings.setLayers(layers)
+    settings.setDestinationCrs(QgsProject.instance().crs())
+    settings.setOutputDpi(view.outputDpi())
+    settings.setExtent(QgsRectangle(point.x() - half, point.y() - half, point.x() + half, point.y() + half))
+    settings.setOutputSize(QSize(41, 41))
+    context = QgsExpressionContext()
+    context.appendScope(QgsExpressionContextUtils.globalScope())
+    context.appendScope(QgsExpressionContextUtils.projectScope(QgsProject.instance()))
+    context.appendScope(QgsExpressionContextUtils.mapSettingsScope(settings))      # its scale, once set above
+    settings.setExpressionContext(context)
+    # The image QgsMapRendererSequentialJob makes, drawn into in this thread.
+    image = QImage(settings.deviceOutputSize(), settings.outputImageFormat())
+    image.setDevicePixelRatio(settings.devicePixelRatio())
+    image.setDotsPerMeterX(int(1000 * settings.outputDpi() / 25.4))
+    image.setDotsPerMeterY(int(1000 * settings.outputDpi() / 25.4))
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    try:
+        QgsMapRendererCustomPainterJob(settings, painter).renderSynchronously()
+    finally:
+        painter.end()
+    return image
+
+
+def _hides(drawn, above, below, point, view):
+    """Whether ``above`` hides ``below`` at ``point`` on the map, which draws ``drawn`` (top first): ``below`` shows
+    there on its own, and drawn with ``above`` in the map's order it changes nothing."""
+    pair = [layer for layer in drawn if layer.id() in (above.id(), below.id())]
+    shows = _drawn(point, [below], view) != _drawn(point, [], view)
+    return len(pair) == 2 and shows and _drawn(point, pair, view) == _drawn(point, [above], view)
+
+
+def _ticked(root, layer):
+    """Whether the Layers panel ticks ``layer`` and every group above it, so that QGIS draws it."""
+    node = root.findLayer(layer.id())
+    return node is not None and node.isVisible()
+
+
 def _import(record, held, answers, paths):
     """Plugins > FiberQ > Import interchange bundle…, the bundle just written."""
     project = QgsProject.instance()
@@ -897,7 +1083,14 @@ def _import(record, held, answers, paths):
     plugin._on_layers_added(added)                       # connected to layersAdded
     layers = [layer for layer in project.mapLayers().values() if isinstance(layer, QgsVectorLayer)]
     counts = {layer.name(): layer.featureCount() for layer in project.mapLayers().values()}
-    tree = [node.name() for node in project.layerTreeRoot().findLayers()]
+    # What the map draws, top first: the ticked layers, in QGIS's drawing order (a custom layer order, if one is set).
+    root = project.layerTreeRoot()
+    drawn = [layer for layer in root.layerOrder() if _ticked(root, layer)]
+    order = [layer.name() for layer in drawn]
+    areas = QgsGeometry.unaryUnion([feature.geometry() for feature in _layer("Service Area").getFeatures()])
+    point = _layer("TO").geometryType()
+    area_layer, poles = _layer("Service Area"), _layer("Poles")
+    fill = area_layer.renderer().symbol()
     record["import"] = {
         "dialogs": [{k: v for k, v in d.items() if k != "answer"} for d in answers.dialogs[asked:]],
         "pushed": _pushed_since(held, mark),
@@ -908,11 +1101,23 @@ def _import(record, held, answers, paths):
         "layers": len(counts),
         "features": sum(counts.values()),
         "providers": sorted({layer.providerType() for layer in project.mapLayers().values()}),
-        # What the map shows: FiberQ's categories and labels, and which layer the layer tree draws above which.
+        # What the map shows: FiberQ's categories and labels, and which layer QGIS draws above which.
         "categorized": sorted(layer.name() for layer in layers
                               if layer.renderer() is not None and layer.renderer().type() == "categorizedSymbol"),
         "labelled": sorted(layer.name() for layer in layers if layer.labelsEnabled()),
-        "service_areas_above_buildings": tree.index("Service Area") < tree.index("Objects"),
+        # What the service areas cover: the layers QGIS draws below them, their fill (the layer's opacity, the
+        # symbol's, its colour's alpha and whether its brush is solid), for each other layer how many of its features
+        # lie inside them, of how many, and the poles they hide at the canvas's scale, each judged in a small window
+        # around it (see _drawn): each pole shows on its own and, drawn with them in the map's order, changes nothing.
+        "below_service_areas": order[order.index("Service Area") + 1:] if "Service Area" in order else [],
+        "service_area_fill": [_layer("Service Area").opacity(), fill.opacity(), fill.color().alpha(),
+                              fill.symbolLayer(0).brushStyle() == Qt.BrushStyle.SolidPattern],
+        "inside_service_areas": {layer.name(): [sum(1 for f in layer.getFeatures() if areas.contains(f.geometry())),
+                                                layer.featureCount()]
+                                 for layer in layers if layer.name() != "Service Area"},
+        "point_layers": sorted(layer.name() for layer in layers if layer.geometryType() == point),
+        "poles_hidden": sum(_hides(drawn, area_layer, poles, f.geometry().asPoint(),
+                                   held["iface"].mapCanvas().mapSettings()) for f in poles.getFeatures()),
     }
 
 
@@ -1028,7 +1233,9 @@ SMART_HINT = "Click on the elements to select/deselect them. Selections on other
 #: names it gives in its own words. Each must be in its own step, so a step that says something else fails even
 #: while another step still says the right thing.
 QUOTED = {
-    2: ("open `tutorial.qgz`", "seven buildings", "The map labels the network, not the streets",
+    2: ("open `tutorial.qgz`", "a central office on the left", "Station Road running east near the bottom of the map",
+        "two streets branching off it to the north, Linden Street on the left and Mill Lane on the right",
+        "seven buildings", "The map labels the network, not the streets",
         "24 layers, which hold 74 features", "EPSG:32634", "saved by QGIS %s" % SAVED_BY),
     3: ("**Optical relations management**", "one optical relation, Linden Street, of category Local",
         "two cables show Linden Street in the column Relation", "ID 2, Name Linden Street and M 1",
@@ -1038,10 +1245,13 @@ QUOTED = {
     4: ("**FiberQ validation**", "with one finding: Warning, rule D3, layer Underground cables, feature 4",
         D3_MESSAGE, FOUND, "The cable from JC 1 to OTB 1"),
     5: (ASK_TEXT, ASK_COUNT, ASK_LAYERS, ASK_LARGEST, "Click **Yes**", RECALCULATED, CLEAN),
-    6: ('the label "82 m" near it belongs to the drop to TO 1', "the middle of OTB 1's blue circle",
+    6: ("A new customer at Station Road 24", "its termination outlet, TO 2, has no cable yet",
+        'a label "82 m" near it, if your map shows one, belongs to the drop to TO 1',
+        "OTB 1, at the east end of Station Road", "the middle of OTB 1's blue circle",
         "TO 2's green triangle halfway between its tip and its base", "OTB 1 and TO 2 selected"),
     7: ("**Cable parameters**", "**Cable class**", "**Number of tubes** to 1 and **Fibers per tube** to 2",
-        "Total fibers** shows 2", LAID, "30 m west along Station Road and 12 m north", '"42 m"', '"Optical 2f"'),
+        "Total fibers** shows 2, and click OK", LAID, "30 m west along Station Road and 12 m north to Station Road 24",
+        '"42 m"', '"Optical 2f"'),
     8: ("along Station Road it lies on two other cables", SLACKS, '"82 m"', "42 m of cable and 40 m of slack",
         "a 20 m loop at each end"),
     9: ("**Re-run**", CLEAN, PANEL_CLEAN, "**Export report…**", "`%s`" % REPORT_NAME, SAVED, VERDICT),
@@ -1052,8 +1262,10 @@ QUOTED = {
          "The four side-car rows carry the optical relation, its two cables and the pass-through element"),
     13: ("already saved in `tutorial.gpkg`", "the window opens in your home folder", "`%s`" % BUNDLE_NAME, IMPORTED,
          "EPSG:32634", "the cables come back in FiberQ's colours and with their labels",
-         "the other layers in QGIS's default colours and without labels", "the service areas cover the buildings",
-         CLEAN),
+         "the other layers in QGIS's default colours and without labels",
+         "The import draws the service areas above most other layers",
+         "they cover the customers' buildings, the poles, the aerial cables and most other elements inside them",
+         "untick **Service Area** in the Layers panel to see the poles and the aerial cables", CLEAN),
 }
 
 #: The toolbar buttons and menu entries the tutorial names: where the initGui golden file has each, and the steps
@@ -1073,8 +1285,9 @@ CONTROLS = (
     ("Plugins > FiberQ", "Import interchange bundle…", (13,)),
 )
 
-#: The user guide's sections the tutorial cites, "(user guide, 6.1)", and a word of each one's heading.
-CITED = {"1.3": "What appears", "2.2": "temporary layers", "4.3": "Poles", "6.1": "BOM report"}
+#: The user guide's sections the tutorial cites, "(user guide, 6.1)": the step that cites each one (0 is the
+#: introduction) and a word of its heading.
+CITED = {"1.3": (0, "What appears"), "2.2": (13, "temporary layers"), "4.3": (11, "Poles"), "6.1": (10, "BOM report")}
 
 
 def test_the_project_opens_as_the_tutorial_says(tutorial):
@@ -1085,13 +1298,40 @@ def test_the_project_opens_as_the_tutorial_says(tutorial):
     assert seen["title"] == "FiberQ tutorial neighbourhood"
     assert seen["saved_by"].startswith(SAVED_BY + "-"), seen["saved_by"]
     # What QGIS reports while loading the layers: a missing font, say (on the desktop, a warning for each layer).
-    # QGIS 4 reports such messages to this signal when it reads a project without a window; QGIS 3 does not.
+    # QGIS reports a missing label font here on every leg, except a label in the application font, which it does
+    # not check: offscreen that is DejaVu LGC Sans on the QGIS 3 legs and Sans Serif on the QGIS 4 legs.
     assert seen["loading"] == [], seen["loading"]
     # "a central office ... and seven buildings with their customers"
     assert "Central office" in seen["objects"] and len(seen["objects"]) == 8, seen["objects"]
+    # "a central office on the left": west of every other building, in the left quarter of the map
+    view, buildings = seen["view"], dict(seen["buildings"])
+    west = buildings.pop("Central office")[2]
+    assert west < min(box[0] for box in buildings.values()) and west < view[0] + (view[2] - view[0]) / 4
+    # "Station Road running east near the bottom of the map, two streets branching off it to the north, Linden
+    # Street on the left and Mill Lane on the right": the routes that are not a building's entry or drop, or a
+    # riser, are the three streets; Linden Street leaves Station Road northwards, and so does Mill Lane, by its riser.
+    # Each route from its west end, or from its south end where it runs north, whichever way it was drawn.
+    routes = {name: min(vertices, vertices[::-1]) for name, vertices in seen["routes"]}
+    assert sorted(name for name in routes if not name.endswith((" entry", " riser", " drop"))) == [
+        "Linden Street", "Mill Lane", "Station Road"], sorted(routes)
+    road = routes["Station Road"]
+    assert {y for _x, y in road} == {0.0} and [x for x, _y in road] == sorted(x for x, _y in road), road
+    assert 0.0 - view[1] < (view[3] - view[1]) / 3, view                 # in the bottom third of the map
+    for street, start in (("Linden Street", routes["Linden Street"][0]), ("Mill Lane", routes["Mill Lane riser"][0])):
+        vertices = ([] if street == "Linden Street" else routes["Mill Lane riser"][:-1]) + routes[street]
+        joined = street == "Linden Street" or routes["Mill Lane riser"][-1] == routes[street][0]
+        assert start in road and joined, (street, routes["Mill Lane riser"], vertices)
+        assert {x for x, _y in vertices} == {start[0]} and [y for _x, y in vertices] == sorted(
+            {y for _x, y in vertices}), (street, vertices)                # straight north, each vertex once
+    assert routes["Linden Street"][0][0] < routes["Mill Lane"][0][0]
+    # step 6: "OTB 1, at the east end of Station Road"; "A new customer at Station Road 24 ...: its termination
+    # outlet, TO 2"; step 7: "... and 12 m north to Station Road 24"
+    assert seen["elements"]["OTB 1"] == road[-1] == list(OTB_1), (seen["elements"], road)
+    assert seen["elements"]["TO 2"] == list(TO_2), seen["elements"]
+    assert seen["to_2_building"] == ["Station Road 24"], seen["to_2_building"]
     # "The map labels the network, not the streets"
     assert "Route" not in seen["labelled"] and {"Underground cables", "TO", "OTB"} <= set(seen["labelled"])
-    # step 6: "the label "82 m" near it belongs to the drop to TO 1"
+    # step 6: 'a label "82 m" near it, if your map shows one, belongs to the drop to TO 1'
     assert seen["cable_labels"]["OTB 1 - TO 1"] == "82 m\nOptical 2f"
     # "You will see a small neighbourhood": the map opens on the project's default view, which holds every feature.
     # The canvas keeps that view's width, from 80 m west of the origin to 520 m east of it.
@@ -1159,18 +1399,29 @@ def test_smart_selection_picks_the_two_ends(tutorial):
     # "the middle of OTB 1's blue circle", "TO 2's green triangle halfway between its tip and its base": FiberQ's
     # icons, each centred on its element's point, where the clicks above land.
     assert seen["icons"] == {"OTB": [["map_otb.svg", "1,1", "0,0"]], "TO": [["map_place_to.svg", "1,1", "0,0"]]}
-    assert _first_shape(ICONS / "map_otb.svg")[:2] == ("circle", "#2563eb")              # blue
+    shape, fill, points, centre = _first_shape(ICONS / "map_otb.svg")
+    assert (shape, fill, points) == ("circle", "#2563eb", [centre])                      # blue, centred
     shape, fill, points, centre = _first_shape(ICONS / "map_place_to.svg")
     assert (shape, fill, len(points)) == ("polygon", "#16a34a", 3)                        # a green triangle
     heights = [y for _x, y in points]
-    assert (min(heights) + max(heights)) / 2 == centre[1], (points, centre)               # its point: halfway
+    widths = [x for x, _y in points]
+    # its point: halfway between its tip and its base, halfway across it, and on the line through its tip
+    assert ((min(widths) + max(widths)) / 2, (min(heights) + max(heights)) / 2) == centre, (points, centre)
+    tip = min(points, key=lambda point: point[1])                                         # it points up
+    assert tip[0] == centre[0], (points, centre)
 
 
 def test_the_drop_is_laid_along_the_route(tutorial):
-    seen = tutorial.reached("lay")["lay"]
+    record = tutorial.reached("lay")
+    seen = record["lay"]
+    assert len(seen["picked"]) == 1, ("Cable parameters opened %d times" % len(seen["picked"]), seen["said"],
+                                      seen["pushed"])
+    [shown] = seen["picked"]
+    assert "error" not in shown, shown.get("error")                                      # the reader's own error
+    assert "OK" in shown["buttons"], shown["buttons"]                                    # "and click OK"
+    assert shown["accepted"], "clicking OK does not accept Cable parameters: %s" % shown["buttons"]
     assert seen["said"] == [LAID]
     assert seen["pushed"] == []
-    [shown] = seen["picked"]
     assert (shown["title"], shown["route_type"], shown["class"], shown["type"]) == (
         "Cable parameters", "Underground", "Drop", "Optical")
     assert (shown["total_fibers"], shown["fibers"]) == ("2", 2)
@@ -1181,6 +1432,9 @@ def test_the_drop_is_laid_along_the_route(tutorial):
     assert [len(names) for names in seen["lying_on"]] == [2, 0], seen["lying_on"]
     [drop] = seen["new"]
     assert (drop["od"], drop["do"], drop["vertices"]) == ("OTB 1", "TO 2", DROP_VERTICES)
+    # step 7: "30 m west along Station Road": its first stretch joins two neighbouring vertices of Station Road
+    road = dict(record["open"]["routes"])["Station Road"]
+    assert abs(road.index(DROP_VERTICES[0]) - road.index(DROP_VERTICES[1])) == 1, road
     assert (drop["tip"], drop["podtip"], drop["cable_laying"], drop["stanje_kabla"]) == (
         "Optical", "razvodni", "Podzemno", "Projektovano")
     assert (drop["broj_cevcica"], drop["fibers_per_tube"], drop["broj_vlakana"], drop["total_fibers"]) == (1, 2, 2, 2)
@@ -1234,7 +1488,8 @@ def test_the_bill_of_materials(tutorial):
 
 def test_the_schematic_draws_the_drop(tutorial):
     seen = tutorial.reached("schematic")["schematic"]
-    assert (seen["read"], seen["errors"], seen["said"]) == (True, [], [])
+    assert (seen["read"], seen["opened"], seen["errors"], seen["said"]) == (True, True, [], []), seen
+    assert seen["shown"] is True
     assert (len(seen["nodes"]), seen["ellipses"], seen["paths"], seen["dashed"]) == (24, 24, 20, 6)
     cables = [edge for edge in seen["edges"] if not edge[4]]
     assert len(cables) == 14 and len(seen["edges"]) == 20
@@ -1243,6 +1498,9 @@ def test_the_schematic_draws_the_drop(tutorial):
     lengths = sorted(text for text in seen["texts"] if text.endswith(" m") and not text.startswith("Ø"))
     assert lengths == sorted("%s m" % round(edge[2], 1) for edge in cables), (
         "not every cable is labelled with its own length")
+    # ... and each length by its own cable's line, at the vertex its label is anchored to: "Your drop links OTB 1
+    # and TO 2, labelled 42.0 m"
+    assert seen["edge_labels"] == sorted([e[0], e[1], "%s m" % round(e[2], 1)] for e in cables), seen["edge_labels"]
     assert seen["nodes"].count("Pole POLE") == 1 and not [n for n in seen["nodes"] if n.startswith("P ")]
 
 
@@ -1268,19 +1526,34 @@ def test_the_bundle_opens_in_a_new_project_and_validates_clean(tutorial):
     assert (imported["crs"], imported["layers"], imported["features"], imported["providers"]) == (
         "EPSG:32634", 24, 77, ["memory"])
     # "the cables come back in FiberQ's colours and with their labels, the other layers in QGIS's default colours
-    # and without labels, and the service areas cover the buildings"
+    # and without labels"
     assert imported["categorized"] == imported["labelled"] == ["Aerial cables", "Underground cables"]
-    assert imported["service_areas_above_buildings"]
+    # "The import draws the service areas above most other layers, so they cover the customers' buildings, the
+    # poles, the aerial cables and most other elements inside them": an opaque fill, above more than half of the
+    # other layers, these three among them; every building but the central office, every pole and every aerial
+    # cable inside them, every pole hidden at the canvas's scale; and of the other elements inside them, more on
+    # the layers below them than above.
+    below, inside = imported["below_service_areas"], imported["inside_service_areas"]
+    assert imported["service_area_fill"] == [1.0, 1.0, 255, True], imported["service_area_fill"]
+    assert len(below) > (imported["layers"] - 1) / 2 and {"Objects", "Poles", "Aerial cables"} <= set(below), below
+    assert (inside["Objects"], inside["Poles"], inside["Aerial cables"]) == ([7, 8], [5, 5], [3, 3]), inside
+    assert imported["poles_hidden"] == 5, imported["poles_hidden"]
+    elements = [name for name in imported["point_layers"] if name != "Poles"]
+    hidden = sum(inside[name][0] for name in elements if name in below)
+    assert hidden > sum(inside[name][0] for name in elements if name not in below), (below, inside)
     after = seen["imported"]
     assert after["pushed"] == [["pushSuccess", CLEAN]]
     assert after["rows"] == []
 
 
 def _first_shape(path):
-    """An SVG icon's first shape: its kind, its fill, its points (a polygon's) and the icon's middle."""
+    """An SVG icon's first shape: its kind, its fill, its points (a polygon's corners, a circle's centre) and the
+    icon's middle."""
     root = ElementTree.parse(str(path)).getroot()
     shape = next(iter(root))
     points = [tuple(float(v) for v in pair.split(",")) for pair in (shape.get("points") or "").split()]
+    if shape.get("cx") is not None:                                     # a circle: its centre
+        points = [(float(shape.get("cx")), float(shape.get("cy")))]
     left, top, width, height = (float(v) for v in root.get("viewBox").split())
     return shape.tag.rsplit("}", 1)[-1], shape.get("fill"), points, (left + width / 2, top + height / 2)
 
@@ -1300,16 +1573,21 @@ def _steps(text):
 
 def test_the_tutorial_quotes_what_the_steps_show():
     """Each step of docs/tutorial.md says the texts above that belong to it, as the steps show them (whitespace
-    aside), and the user guide's sections it cites are the ones it means."""
+    aside), and cites the user guide's sections CITED gives it, each the section it means."""
     steps = _steps(TUTORIAL.read_text(encoding="utf-8"))
     missing = ["step %d: %s" % (number, quote) for number, quotes in QUOTED.items() for quote in quotes
                if _flat(quote) not in steps.get(number, "")]
     assert missing == [], "docs/tutorial.md no longer says: %s" % missing
-    cited = set(re.findall(r"\(user guide, (\d+\.\d+)\)", " ".join(steps.values())))
-    assert cited == set(CITED), "docs/tutorial.md cites the user guide's %s" % sorted(cited)
+    cites = {number: re.findall(r"\(user guide, (\d+\.\d+)\)", body) for number, body in steps.items()}
+    expected = {number: [] for number in steps}
+    for section, (number, _word) in CITED.items():
+        expected[number].append(section)
+    assert cites == expected, "docs/tutorial.md cites the user guide's sections in these steps: %s" % {
+        number: found for number, found in cites.items() if found}
     headings = dict(re.findall(r"^### (\d+\.\d+) (.+)$", (REPO / "docs" / "user-guide.md").read_text(encoding="utf-8"),
                                re.M))
-    wrong = {number: headings.get(number) for number, word in CITED.items() if word not in (headings.get(number) or "")}
+    wrong = {section: headings.get(section) for section, (_number, word) in CITED.items()
+             if word not in (headings.get(section) or "")}
     assert wrong == {}, "the user guide's sections are now: %s" % wrong
 
 
@@ -1329,15 +1607,22 @@ def test_the_tutorial_names_fiberq_s_controls_where_the_plugin_has_them():
     unsaid = ["step %d: %s" % (number, _way(path, label)) for path, label, numbers in CONTROLS
               for number in numbers if _way(path, label) not in steps.get(number, "")]
     assert unsaid == [], "docs/tutorial.md no longer says: " + "; ".join(unsaid)
+    # "After the language button and the label FiberQ, the toolbar shows icons only": the toolbar's first two entries
+    # are those two and have no icon, and every other entry has one.
+    entries = [entry for entry in containers["FiberQ Toolbar"]["entries"] if entry["kind"] != "separator"]
+    assert [(entry["kind"], entry.get("tooltip") or entry.get("text")) for entry in entries
+            if not entry.get("icon")] == [("submenu", "Interface language"), ("widget", "FiberQ")], entries[:3]
+    assert [entry.get("icon") for entry in entries[:2]] == [None, None], entries[:2]
+    assert "After the language button and the label FiberQ, the toolbar shows icons only" in steps[0]
     # The introduction names each toolbar button the steps use, and the name a button shows when the mouse is
-    # held over it where that is not its text ("BOM report").
+    # held over it where that is not its text ("BOM report", after a restart in bold and with its shortcut).
     buttons = {path.split(" > ")[1] if " > " in path else label for path, label, _ in CONTROLS
                if path.startswith("FiberQ Toolbar")}
     toolbar = {entry.get("text") or entry.get("tooltip"): entry for entry in containers["FiberQ Toolbar"]["entries"]}
     unnamed = [button for button in sorted(buttons) if "**%s**" % button not in steps[0]]
     unnamed += ["%s (shows %s)" % (button, toolbar[button]["tooltip"]) for button in sorted(buttons)
                 if toolbar[button].get("text") and toolbar[button]["tooltip"] != toolbar[button]["text"]
-                and "reads just %s." % toolbar[button]["tooltip"] not in steps[0]]  # noqa: W503
+                and "reads %s, without" % toolbar[button]["tooltip"] not in steps[0]]  # noqa: W503
     assert unnamed == [], "the tutorial's introduction no longer names " + "; ".join(unnamed)
 
 
