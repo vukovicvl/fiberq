@@ -7,7 +7,8 @@ the pinned QGIS 3.44 image, and committed. These tests rebuild the generator's m
 and compare it with the committed files, so a change to the generator, the schema or FiberQ's
 measures fails here until the files are written again. They also check what the tutorial relies
 on: every layer type holds features, only FiberQ's own codes are stored, every identity is
-unique, and validation finds exactly the one planted fault, which recalculating lengths fixes.
+unique, validation finds exactly the one planted fault, which recalculating lengths fixes, and
+the zip holds what the tutorial's first step says it does.
 
 By content, not by bytes: this QGIS measures with its own PROJ and GeographicLib, and a project's
 bytes change every time it is written (QGIS records when it saved it, names its style database
@@ -291,3 +292,7 @@ def test_the_zip_comes_out_the_same_every_time(tmp_path):
         assert {info.date_time for info in archive.infolist()} == {tutorial.CREATED}
         for name in tutorial.DATA_FILES:
             assert archive.read(tutorial.ZIP_TOP + name) == (DATA / name).read_bytes()
+    # Step 1 of docs/tutorial.md says what the reader finds in the zip: its folder and the files in it.
+    text = " ".join((REPO / "docs" / "tutorial.md").read_text(encoding="utf-8").split())
+    for name in (tutorial.ZIP_TOP.rstrip("/"),) + tuple(tutorial.DATA_FILES):
+        assert f"`{name}`" in text, f"docs/tutorial.md no longer names `{name}`, which the zip holds"
