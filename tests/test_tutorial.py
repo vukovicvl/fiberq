@@ -5,9 +5,10 @@ docs/tutorial.md takes a reader through docs/tutorial-data/: open the project an
 holds, validate it, fix the one fault validation finds, lay a drop cable to a new customer and give
 it its slack loops, validate again and export the report, read the bill of materials and the optical
 schematic, export the design as an interchange bundle and import that into a new project. Each step
-says what the reader will see. This file does the same steps in the same order and checks every
-number and every message the tutorial quotes, and the name of each window, button and menu entry it
-uses, on each QGIS leg. The menu entries and toolbar buttons are checked against the initGui golden
+says what the reader will see. This file does the same steps in the same order and checks, step by
+step, the messages of FiberQ's that the tutorial quotes, the counts, lengths and names it gives, and
+the name of each FiberQ window, button and menu entry it uses, on each QGIS leg; QGIS's own menus and
+notices are not checked. The menu entries and toolbar buttons are checked against the initGui golden
 file, tests/initgui_golden.json, which records FiberQ's toolbars and menus.
 
 How the steps run. The project is a copy of docs/tutorial-data/ in a temporary folder, read into
@@ -15,12 +16,14 @@ QGIS's project as Project > Open reads it, after which the plugin's own hooks ru
 open: the one for added layers, the check for a project saved by QGIS 4, and the schema migrations.
 Each command is the plugin method its button or menu entry calls, on a FiberQPlugin holding its
 managers wired as main_plugin.py wires them. What the reader does in a window is done the same way
-here: Smart selection is FiberQ's own map tool, clicked on a shown map canvas; the cable dialog is
+here: Smart selection is FiberQ's own map tool, started as its menu entry starts it and clicked on a
+shown map canvas; the row's Edit button in List of latent elements is clicked; the cable dialog is
 FiberQ's own CablePickerDialog with Number of tubes set to 1 and Fibers per tube to 2, then accepted;
-the confirmation of Recalculate lengths is answered Yes; each file dialog keeps the name it
-suggests, in the project's folder; Project > New is QgsProject.clear() with QGIS's default CRS and
-ellipsoid. A message box is answered OK and its text kept, and a window that would wait for a click
-(the bill of materials) is read instead of shown. The Optical schematic view opens in a child
+the confirmation of Recalculate lengths is answered Yes, and a question in any other step fails it;
+each file dialog keeps the name it suggests, in the project's folder; Project > New is
+QgsProject.clear() with QGIS's default CRS and ellipsoid. A message box is answered OK and its text
+kept, and a window that would wait for a click (the bill of materials, the editing window of latent
+elements) is read instead of shown. The Optical schematic view opens in a child
 process (tests/support/child.py), on the project as the earlier steps left it on disk, as
 tests/test_schematic_export.py opens it: an exception in one of its Qt slots would end this process.
 
@@ -37,18 +40,22 @@ saw to that file as JSON, before any test asserts. docs/tutorial.md is written f
 It imports qgis at the top, so the fast stage leaves it out.
 """
 import contextlib
+import gc
 import json
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import time
 import traceback
+import xml.etree.ElementTree as ElementTree
 
 import pytest
-from qgis.core import QgsCoordinateReferenceSystem, QgsPointXY, QgsProject, QgsRectangle, QgsVectorLayer
+from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsVectorLayer
 from qgis.gui import QgsMapCanvas, QgsMapMouseEvent
 from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt
+from qgis.PyQt.QtGui import QKeyEvent
 from qgis.PyQt.QtWidgets import QDialog, QFileDialog, QLabel, QMessageBox, QPushButton
 
 from support.child import run_driver
@@ -71,8 +78,8 @@ ORIGIN = (500000.0, 4950000.0)
 OTB_1 = (480.0, 0.0)
 TO_2 = (450.0, 12.0)
 
-#: The map the reader looks at while clicking: the whole neighbourhood and a margin, in a 1000 x 700 canvas.
-VIEW = (-100.0, -100.0, 550.0, 255.0)
+#: The reader's map canvas, 1000 x 700 pixels. Reading the project gives it the project's default view
+#: (QgsMapCanvas.readProject), as it gives QGIS's own canvas on an open: the clicks land on that view.
 CANVAS_SIZE = (1000, 700)
 
 #: Where the reader's QGIS starts a new project (Project > New): QGIS's default CRS and its ellipsoid.
@@ -84,6 +91,12 @@ TUBES, FIBERS_PER_TUBE = 1, 2
 
 #: The record mode's switch: the path of the JSON file to write.
 RECORD_ENV = "FIBERQ_TUTORIAL_RECORD"
+
+#: The steps that ask a question the tutorial answers (Recalculate lengths asks before it writes).
+ASKING = ("recalculate",)
+
+#: FiberQ's map icons, where the reader's QGIS finds them.
+ICONS = REPO / "fiberq" / "resources" / "map_icons"
 
 _ABSENT = object()
 
@@ -235,8 +248,9 @@ class Answers:
     """What the reader answers, and what each window showed. Installed on a ``pytest.MonkeyPatch``.
 
     - A message box (information, warning, critical) is answered OK; its text goes to ``said``.
-    - A QMessageBox opened with ``exec()`` (Recalculate lengths asks that way) is answered Yes; its title,
-      text and informative text go to ``asked``.
+    - A QMessageBox opened with ``exec()`` (Recalculate lengths asks that way), or QMessageBox.question, is
+      answered Yes; its title, text and informative text, and whether it has a Yes button, go to ``asked``.
+      Only the steps in ASKING may ask.
     - The cable dialog is FiberQ's own, filled in as the tutorial says and accepted; what it showed goes
       to ``picked``.
     - A save dialog keeps the file name it suggests, in ``folder``; an open dialog answers ``open_path``.
@@ -251,6 +265,7 @@ class Answers:
         for name in ("information", "warning", "critical"):
             mp.setattr(QMessageBox, name, staticmethod(self._ok))
         mp.setattr(QMessageBox, "exec", lambda box: self._yes(box))
+        mp.setattr(QMessageBox, "question", staticmethod(self._question))
         mp.setattr(QFileDialog, "getSaveFileName", staticmethod(self._save))
         mp.setattr(QFileDialog, "getOpenFileName", staticmethod(self._open))
         from fiberq.dialogs import bom_dialog, cable_dialog
@@ -262,7 +277,13 @@ class Answers:
         return QMessageBox.StandardButton.Ok
 
     def _yes(self, box):
-        self.asked.append({"title": box.windowTitle(), "text": box.text(), "informative": box.informativeText()})
+        self.asked.append({"title": box.windowTitle(), "text": box.text(), "informative": box.informativeText(),
+                           "yes": box.button(QMessageBox.StandardButton.Yes) is not None})
+        return QMessageBox.StandardButton.Yes
+
+    def _question(self, parent, title, text, *args, **kwargs):
+        # Not shown: offscreen, a question would wait for a click that never comes.
+        self.asked.append({"title": title, "text": text, "informative": "", "yes": True})
         return QMessageBox.StandardButton.Yes
 
     def _save(self, parent, caption, directory="", filters="", *args, **kwargs):
@@ -318,7 +339,8 @@ class Answers:
 class Chain:
     """The tutorial's steps, run once and in order, and the plain values they keep (as in
     test_scenario_migrate_to_bundle.py). A step runs only while none has failed; a step that changed a
-    FiberQ setting has failed too, and the setting is put back."""
+    FiberQ setting has failed too, and the setting is put back, and so has a step outside ASKING that
+    asked a question, which the tutorial does not tell the reader how to answer."""
 
     def __init__(self):
         self.record = {}
@@ -328,12 +350,21 @@ class Chain:
         if self.failure is not None:
             return
         before = fiberq_settings()
+        answers = next((arg for arg in args if isinstance(arg, Answers)), None)
+        asked = len(answers.asked) if answers is not None else 0
         try:
             step(self.record, *args)
+            if answers is not None:
+                self.record.setdefault("questions", {})[stage] = answers.asked[asked:]
             # The tests read what record mode writes: tuples become lists, and a value JSON cannot hold fails here.
             self.record = json.loads(json.dumps(self.record))
         except Exception:
             self.failure = (stage, traceback.format_exc())
+            # Record mode still writes the record: a value JSON cannot hold is written as its repr.
+            self.record = json.loads(json.dumps(self.record, default=repr, skipkeys=True))
+        if self.failure is None and stage not in ASKING and self.record.get("questions", {}).get(stage):
+            self.failure = (stage, "the step asked a question the tutorial does not answer: %s"
+                            % self.record["questions"][stage])
         changed = undo_settings(before)
         if changed and self.failure is None:
             self.failure = (stage, "FiberQ settings changed (now undone): %s" % changed)
@@ -374,7 +405,17 @@ def _open(record, held, answers, paths):
     project = QgsProject.instance()
     plugin = held["plugin"]
     mark, shown = _marks(held, answers)
-    assert project.read(paths["qgz"]), "QGIS could not read the tutorial project"
+    loading = []
+
+    def loaded(layer_name, messages):
+        # What QGIS reports while it loads a layer, a missing font among them: on the desktop, a warning each.
+        loading.append([layer_name, sorted(message.message() for message in messages)])
+
+    project.loadingLayerMessageReceived.connect(loaded)
+    try:
+        assert project.read(paths["qgz"]), "QGIS could not read the tutorial project"
+    finally:
+        project.loadingLayerMessageReceived.disconnect(loaded)
     layers = list(project.mapLayers().values())
     plugin._on_layers_added(layers)                      # connected to layersAdded (main_plugin.py, initGui)
     plugin._warn_if_project_is_from_a_newer_qgis()       # connected to readProject
@@ -385,10 +426,13 @@ def _open(record, held, answers, paths):
     view, everything = held["iface"].mapCanvas().extent(), QgsRectangle()
     for layer in layers:
         everything.combineExtentWith(layer.extent())
+    cables = _layer("Underground cables")
     record["open"] = {
         "pushed": _pushed_since(held, mark),
         "said": answers.said[shown:],
+        "loading": loading,
         "title": project.title(),
+        "saved_by": project.lastSaveVersion().text(),
         "crs": project.crs().authid(),
         "ellipsoid": project.ellipsoid(),
         "schema_version": read_project_schema_version(project),
@@ -397,6 +441,10 @@ def _open(record, held, answers, paths):
         "layers": len(counts),
         "features": sum(counts.values()),
         "invalid": sorted(layer.name() for layer in layers if not layer.isValid()),
+        "objects": sorted(_plain(feature["naziv"]) for feature in _layer("Objects").getFeatures()),
+        "labelled": sorted(layer.name() for layer in layers
+                           if isinstance(layer, QgsVectorLayer) and layer.labelsEnabled()),
+        "cable_labels": {_plain(feature["naziv"]): _label(cables, feature) for feature in cables.getFeatures()},
         "view": _offsets(view),
         "everything": _offsets(everything),
         "view_shows_everything": view.contains(everything),
@@ -585,19 +633,40 @@ def _selected():
     return sorted(out)
 
 
+def _svg_icons(layer):
+    """The SVG icons a single-symbol point layer draws its features with: each file's name, its anchor point
+    (horizontal, vertical: "1,1" is the middle) and its offset."""
+    symbol = layer.renderer().symbol()
+    icons = []
+    for index in range(symbol.symbolLayerCount()):
+        icon = symbol.symbolLayer(index)
+        if icon.layerType() == "SvgMarker":
+            props = icon.properties()
+            icons.append([os.path.basename(icon.path()),
+                          "%s,%s" % (props.get("horizontal_anchor_point"), props.get("vertical_anchor_point")),
+                          props.get("offset")])
+    return icons
+
+
 def _select(record, held, answers):
-    """Selection > Clear selection, then Smart selection: click OTB 1, click TO 2."""
+    """Selection > Clear selection, then Selection > Smart selection (Multiple Layers): click OTB 1 and TO 2, each on
+    the point its icon is centred on, the middle of OTB 1's circle and TO 2's triangle halfway between its tip and
+    its base; then press Esc."""
     from fiberq.tools.select_tool import SmartMultiSelectTool
 
     plugin, canvas = held["plugin"], held["iface"].mapCanvas()
     plugin.clear_all_selections()
-    tool = SmartMultiSelectTool(held["iface"], plugin)
-    try:
-        for point in (OTB_1, TO_2):
-            tool.canvasReleaseEvent(_click(canvas, *point))
-    finally:
-        tool.deleteLater()
-    record["select"] = {"selected": _selected(), "units_per_pixel": canvas.mapUnitsPerPixel()}
+    mark, shown = _marks(held, answers)
+    plugin.activate_smart_select_tool()                  # what the menu entry calls
+    tool = canvas.mapTool()
+    assert isinstance(tool, SmartMultiSelectTool), tool
+    for point in (OTB_1, TO_2):
+        tool.canvasReleaseEvent(_click(canvas, *point))
+    tool.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, int(Qt.Key.Key_Escape), Qt.KeyboardModifier.NoModifier))
+    record["select"] = {"selected": _selected(), "units_per_pixel": canvas.mapUnitsPerPixel(),
+                        "tool_left": canvas.mapTool() is not None,
+                        "pushed": _pushed_since(held, mark), "said": answers.said[shown:],
+                        "icons": {name: _svg_icons(_layer(name)) for name in ("OTB", "TO")}}
 
 
 def _cable_values(feature, names):
@@ -621,11 +690,21 @@ def _lay(record, held, answers):
     plugin.lay_cable_type("podzemni", "razvodni")
     new = [feature for feature in cables.getFeatures() if feature.id() not in known]
     held["new_cable"] = [feature.id() for feature in new]
+
+    def lying_on(points):
+        """The other cables that share some of the stretch through ``points`` (local metres)."""
+        stretch = QgsGeometry.fromPolylineXY([QgsPointXY(ORIGIN[0] + x, ORIGIN[1] + y) for x, y in points])
+        return sorted(_plain(feature["naziv"]) for feature in cables.getFeatures()
+                      if feature.id() not in held["new_cable"]
+                      and feature.geometry().intersection(stretch).length() > 0.001)  # noqa: W503
+
     record["lay"] = {
         "said": answers.said[shown:],
         "pushed": _pushed_since(held, mark),
         "picked": answers.picked[picked:],
         "count": cables.featureCount(),
+        # along Station Road, then north to TO 2
+        "lying_on": [lying_on(DROP_VERTICES[:2]), lying_on(DROP_VERTICES[1:])],
         "new": [dict(_cable_values(feature, CABLE_FIELDS), fid=feature.id(),
                      vertices=[_local(QgsPointXY(v)) for v in feature.geometry().vertices()],
                      ground=ground_length(feature.geometry(), cables), label=_label(cables, feature),
@@ -860,8 +939,6 @@ def tutorial(qgis_app, qgis_canvas, tmp_path_factory):
             canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:32634"))
             canvas.resize(*CANVAS_SIZE)
             canvas.show()
-            canvas.setExtent(QgsRectangle(ORIGIN[0] + VIEW[0], ORIGIN[1] + VIEW[1],
-                                          ORIGIN[0] + VIEW[2], ORIGIN[1] + VIEW[3]))
             iface = held["iface"] = TutorialIface(canvas)
             mp.setattr(qgis.utils, "iface", iface)
             answers = Answers(mp, str(folder))
@@ -891,12 +968,17 @@ def tutorial(qgis_app, qgis_canvas, tmp_path_factory):
         canvas.hide()
         canvas.deleteLater()
         held.clear()
+        gc.collect()                                     # the cable dialog FiberQ built sits in a reference cycle
         QCoreApplication.processEvents()
+        # Outside an event loop, processEvents() leaves what deleteLater() scheduled: deliver it here.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     target = os.environ.get(RECORD_ENV)
     if target:
+        # The whole text first: a failure while writing leaves no half a file.
+        written = json.dumps({"record": walk.record, "failure": walk.failure}, indent=2, sort_keys=True,
+                             ensure_ascii=False)
         with open(target, "w", encoding="utf-8") as handle:
-            json.dump({"record": walk.record, "failure": walk.failure}, handle, indent=2, sort_keys=True,
-                      ensure_ascii=False)
+            handle.write(written)
     yield walk
 
 
@@ -938,37 +1020,61 @@ IMPORTED = "Imported FiberQ_bundle.gpkg — 24 layer(s), 77 feature(s)"
 DROP_VERTICES = [[480.0, 0.0], [450.0, 0.0], [450.0, 12.0]]
 DROP_M = 42.016807
 
-#: Every text above that docs/tutorial.md quotes, and the numbers it gives in its own words.
-QUOTED = (
-    FOUND, D3_MESSAGE, ASK_TEXT, ASK_COUNT, ASK_LAYERS, ASK_LARGEST, RECALCULATED, CLEAN, LAID, SLACKS, PANEL_CLEAN,
-    REPORT_NAME, SAVED, VERDICT, *BOM_SUMMARY, BUNDLE_NAME, WROTE, IMPORTED,
-    "24 layers, which hold 74 features", "EPSG:32634", '"42 m"', '"Optical 2f"', '"82 m"',
-    "42 m of cable and 40 m of slack", "11 elements, 1221.731 m of cable and 90.000 m of slack",
-    "24 named nodes and 20 lines: 14 cables", "6 ducts, dashed", "labelled 42.0 m", "Pole POLE",
-    "ID 2, Name Linden Street and M 1", "TB 1, marked YES", "Linden Street, of category Local",
-    "Warning, rule D3, layer Underground cables, feature 4", "Total fibers** shows 2",
-    "**Number of tubes** to 1 and **Fibers per tube** to 2",
-    # the windows, panels, tabs, buttons and file types, as the steps above found them
-    "**Optical relations management**", "column Relation", "its **Edit**", "**Latent elements - editing**",
-    "**Cancel**, then **Close**", "**FiberQ validation**", "**Cable parameters**", "**Cable class**",
-    "**Re-run**", "**Export report…**", "**By Layers**", "**Summary**", "**GeoPackage bundle**",
+#: The QGIS that saved the project, and the hint the message bar shows when Smart selection starts.
+SAVED_BY = "3.44.15"
+SMART_HINT = "Click on the elements to select/deselect them. Selections on other layers are not touched."
+
+#: What each step of docs/tutorial.md says, by step: the texts above that it quotes, and the counts, lengths and
+#: names it gives in its own words. Each must be in its own step, so a step that says something else fails even
+#: while another step still says the right thing.
+QUOTED = {
+    2: ("open `tutorial.qgz`", "seven buildings", "The map labels the network, not the streets",
+        "24 layers, which hold 74 features", "EPSG:32634", "saved by QGIS %s" % SAVED_BY),
+    3: ("**Optical relations management**", "one optical relation, Linden Street, of category Local",
+        "two cables show Linden Street in the column Relation", "ID 2, Name Linden Street and M 1",
+        "the cable from JC 1 to Outdoor OTB 1", "its **Edit**", "**Latent elements - editing**",
+        "its two ends, JC 1 and Outdoor OTB 1, marked NO", "between them TB 1, marked YES",
+        "**Cancel**, then **Close**"),
+    4: ("**FiberQ validation**", "with one finding: Warning, rule D3, layer Underground cables, feature 4",
+        D3_MESSAGE, FOUND, "The cable from JC 1 to OTB 1"),
+    5: (ASK_TEXT, ASK_COUNT, ASK_LAYERS, ASK_LARGEST, "Click **Yes**", RECALCULATED, CLEAN),
+    6: ('the label "82 m" near it belongs to the drop to TO 1', "the middle of OTB 1's blue circle",
+        "TO 2's green triangle halfway between its tip and its base", "OTB 1 and TO 2 selected"),
+    7: ("**Cable parameters**", "**Cable class**", "**Number of tubes** to 1 and **Fibers per tube** to 2",
+        "Total fibers** shows 2", LAID, "30 m west along Station Road and 12 m north", '"42 m"', '"Optical 2f"'),
+    8: ("along Station Road it lies on two other cables", SLACKS, '"82 m"', "42 m of cable and 40 m of slack",
+        "a 20 m loop at each end"),
+    9: ("**Re-run**", CLEAN, PANEL_CLEAN, "**Export report…**", "`%s`" % REPORT_NAME, SAVED, VERDICT),
+    10: ("**By Layers**", "11 elements, 1221.731 m of cable and 90.000 m of slack", "**Summary**", *BOM_SUMMARY),
+    11: ("24 named nodes and 20 lines: 14 cables", "6 ducts, dashed", "labelled 42.0 m", "The five poles",
+         "Pole POLE"),
+    12: ("`%s`" % BUNDLE_NAME, "**GeoPackage bundle**", WROTE,
+         "The four side-car rows carry the optical relation, its two cables and the pass-through element"),
+    13: ("already saved in `tutorial.gpkg`", "the window opens in your home folder", "`%s`" % BUNDLE_NAME, IMPORTED,
+         "EPSG:32634", "the cables come back in FiberQ's colours and with their labels",
+         "the other layers in QGIS's default colours and without labels", "the service areas cover the buildings",
+         CLEAN),
+}
+
+#: The toolbar buttons and menu entries the tutorial names: where the initGui golden file has each, and the steps
+#: that name it.
+CONTROLS = (
+    ("FiberQ Toolbar", "Relations", (3,)),
+    ("FiberQ Toolbar", "List of latent elements", (3,)),
+    ("FiberQ Toolbar", "Validate project", (4, 13)),
+    ("Plugins > FiberQ", "Recalculate lengths…", (5,)),
+    ("FiberQ Toolbar > Selection", "Clear selection", (6, 8)),
+    ("FiberQ Toolbar > Selection", "Smart selection (Multiple Layers)", (6,)),
+    ("FiberQ Toolbar > Cable laying > Underground", "Drop", (7,)),
+    ("FiberQ Toolbar > Optical slacks", "Generate terminal slacks at the ends of selected cables", (8,)),
+    ("FiberQ Toolbar", "BOM report (XLSX/CSV)", (10,)),
+    ("FiberQ Toolbar", "Optical schematic view", (11,)),
+    ("Plugins > FiberQ", "Export interchange bundle…", (12,)),
+    ("Plugins > FiberQ", "Import interchange bundle…", (13,)),
 )
 
-#: The toolbar buttons and menu entries the tutorial names: where the initGui golden file has each.
-CONTROLS = (
-    ("FiberQ Toolbar", "Relations"),
-    ("FiberQ Toolbar", "List of latent elements"),
-    ("FiberQ Toolbar", "Validate project"),
-    ("Plugins > FiberQ", "Recalculate lengths…"),
-    ("FiberQ Toolbar > Selection", "Clear selection"),
-    ("FiberQ Toolbar > Selection", "Smart selection (Multiple Layers)"),
-    ("FiberQ Toolbar > Cable laying > Underground", "Drop"),
-    ("FiberQ Toolbar > Optical slacks", "Generate terminal slacks at the ends of selected cables"),
-    ("FiberQ Toolbar", "BOM report (XLSX/CSV)"),
-    ("FiberQ Toolbar", "Optical schematic view"),
-    ("Plugins > FiberQ", "Export interchange bundle…"),
-    ("Plugins > FiberQ", "Import interchange bundle…"),
-)
+#: The user guide's sections the tutorial cites, "(user guide, 6.1)", and a word of each one's heading.
+CITED = {"1.3": "What appears", "2.2": "temporary layers", "4.3": "Poles", "6.1": "BOM report"}
 
 
 def test_the_project_opens_as_the_tutorial_says(tutorial):
@@ -977,6 +1083,16 @@ def test_the_project_opens_as_the_tutorial_says(tutorial):
     assert (seen["layers"], seen["features"], seen["invalid"]) == (24, 74, [])
     assert (seen["crs"], seen["ellipsoid"], seen["schema_version"]) == ("EPSG:32634", "EPSG:7030", "1.0")
     assert seen["title"] == "FiberQ tutorial neighbourhood"
+    assert seen["saved_by"].startswith(SAVED_BY + "-"), seen["saved_by"]
+    # What QGIS reports while loading the layers: a missing font, say (on the desktop, a warning for each layer).
+    # QGIS 4 reports such messages to this signal when it reads a project without a window; QGIS 3 does not.
+    assert seen["loading"] == [], seen["loading"]
+    # "a central office ... and seven buildings with their customers"
+    assert "Central office" in seen["objects"] and len(seen["objects"]) == 8, seen["objects"]
+    # "The map labels the network, not the streets"
+    assert "Route" not in seen["labelled"] and {"Underground cables", "TO", "OTB"} <= set(seen["labelled"])
+    # step 6: "the label "82 m" near it belongs to the drop to TO 1"
+    assert seen["cable_labels"]["OTB 1 - TO 1"] == "82 m\nOptical 2f"
     # "You will see a small neighbourhood": the map opens on the project's default view, which holds every feature.
     # The canvas keeps that view's width, from 80 m west of the origin to 520 m east of it.
     assert seen["view_shows_everything"], (seen["view"], seen["everything"])
@@ -1020,8 +1136,10 @@ def test_validation_finds_the_planted_fault(tutorial):
 
 def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
     seen = tutorial.reached("recalculate")["recalculate"]
+    # "Click **Yes**": the question has a Yes button
     assert seen["asked"] == [{"title": ASK_TITLE, "text": ASK_TEXT,
-                              "informative": "\n".join([ASK_COUNT, "", "  " + ASK_LAYERS, "", ASK_LARGEST])}]
+                              "informative": "\n".join([ASK_COUNT, "", "  " + ASK_LAYERS, "", ASK_LARGEST]),
+                              "yes": True}]
     assert seen["pushed"] == [["pushSuccess", RECALCULATED], ["pushSuccess", CLEAN]]
     assert seen["said"] == []
     cable = seen["cable"]
@@ -1036,6 +1154,16 @@ def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
 def test_smart_selection_picks_the_two_ends(tutorial):
     seen = tutorial.reached("select")["select"]
     assert seen["selected"] == [["OTB", 1, "OTB 1"], ["TO", 2, "TO 2"]]
+    assert seen["tool_left"] is False, "Esc does not end Smart selection"
+    assert (seen["pushed"], seen["said"]) == ([["pushInfo", SMART_HINT]], [])
+    # "the middle of OTB 1's blue circle", "TO 2's green triangle halfway between its tip and its base": FiberQ's
+    # icons, each centred on its element's point, where the clicks above land.
+    assert seen["icons"] == {"OTB": [["map_otb.svg", "1,1", "0,0"]], "TO": [["map_place_to.svg", "1,1", "0,0"]]}
+    assert _first_shape(ICONS / "map_otb.svg")[:2] == ("circle", "#2563eb")              # blue
+    shape, fill, points, centre = _first_shape(ICONS / "map_place_to.svg")
+    assert (shape, fill, len(points)) == ("polygon", "#16a34a", 3)                        # a green triangle
+    heights = [y for _x, y in points]
+    assert (min(heights) + max(heights)) / 2 == centre[1], (points, centre)               # its point: halfway
 
 
 def test_the_drop_is_laid_along_the_route(tutorial):
@@ -1049,6 +1177,8 @@ def test_the_drop_is_laid_along_the_route(tutorial):
     named = ["Cable class:", "Number of tubes:", "Fibers per tube:", "Total fibers:"]
     assert [label for label in shown["labels"] if label in named] == named
     assert seen["count"] == 11
+    # step 8: "along Station Road it lies on two other cables", and none lies on its stretch north to TO 2
+    assert [len(names) for names in seen["lying_on"]] == [2, 0], seen["lying_on"]
     [drop] = seen["new"]
     assert (drop["od"], drop["do"], drop["vertices"]) == ("OTB 1", "TO 2", DROP_VERTICES)
     assert (drop["tip"], drop["podtip"], drop["cable_laying"], drop["stanje_kabla"]) == (
@@ -1109,9 +1239,10 @@ def test_the_schematic_draws_the_drop(tutorial):
     cables = [edge for edge in seen["edges"] if not edge[4]]
     assert len(cables) == 14 and len(seen["edges"]) == 20
     assert ["OTB 1", "TO 2", round(DROP_M, 3), "razvodni", False] in seen["edges"]
-    assert "42.0 m" in seen["texts"]
-    lengths = [text for text in seen["texts"] if text.endswith(" m") and not text.startswith("Ø")]
-    assert len(lengths) == 14, "not every cable is labelled with its length"
+    # "14 cables, each labelled with its length": each its own (TB 1 - Outdoor TO 3 also measures 42.0 m)
+    lengths = sorted(text for text in seen["texts"] if text.endswith(" m") and not text.startswith("Ø"))
+    assert lengths == sorted("%s m" % round(edge[2], 1) for edge in cables), (
+        "not every cable is labelled with its own length")
     assert seen["nodes"].count("Pole POLE") == 1 and not [n for n in seen["nodes"] if n.startswith("P ")]
 
 
@@ -1145,15 +1276,41 @@ def test_the_bundle_opens_in_a_new_project_and_validates_clean(tutorial):
     assert after["rows"] == []
 
 
+def _first_shape(path):
+    """An SVG icon's first shape: its kind, its fill, its points (a polygon's) and the icon's middle."""
+    root = ElementTree.parse(str(path)).getroot()
+    shape = next(iter(root))
+    points = [tuple(float(v) for v in pair.split(",")) for pair in (shape.get("points") or "").split()]
+    left, top, width, height = (float(v) for v in root.get("viewBox").split())
+    return shape.tag.rsplit("}", 1)[-1], shape.get("fill"), points, (left + width / 2, top + height / 2)
+
+
 def _flat(text):
     return " ".join(text.split())
 
 
+def _steps(text):
+    """docs/tutorial.md's numbered steps, by number, each flattened: from its "**n. " to the next step's. The text
+    before step 1 is step 0."""
+    parts = re.split(r"\*\*(\d+)\. ", _flat(text))
+    steps = {int(number): body for number, body in zip(parts[1::2], parts[2::2])}
+    steps[0] = parts[0]
+    return steps
+
+
 def test_the_tutorial_quotes_what_the_steps_show():
-    """docs/tutorial.md says each text above, as the steps show it (whitespace aside)."""
-    text = _flat(TUTORIAL.read_text(encoding="utf-8"))
-    missing = [quote for quote in QUOTED if _flat(quote) not in text]
+    """Each step of docs/tutorial.md says the texts above that belong to it, as the steps show them (whitespace
+    aside), and the user guide's sections it cites are the ones it means."""
+    steps = _steps(TUTORIAL.read_text(encoding="utf-8"))
+    missing = ["step %d: %s" % (number, quote) for number, quotes in QUOTED.items() for quote in quotes
+               if _flat(quote) not in steps.get(number, "")]
     assert missing == [], "docs/tutorial.md no longer says: %s" % missing
+    cited = set(re.findall(r"\(user guide, (\d+\.\d+)\)", " ".join(steps.values())))
+    assert cited == set(CITED), "docs/tutorial.md cites the user guide's %s" % sorted(cited)
+    headings = dict(re.findall(r"^### (\d+\.\d+) (.+)$", (REPO / "docs" / "user-guide.md").read_text(encoding="utf-8"),
+                               re.M))
+    wrong = {number: headings.get(number) for number, word in CITED.items() if word not in (headings.get(number) or "")}
+    assert wrong == {}, "the user guide's sections are now: %s" % wrong
 
 
 def _way(path, label):
@@ -1165,12 +1322,23 @@ def _way(path, label):
 def test_the_tutorial_names_fiberq_s_controls_where_the_plugin_has_them():
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     containers = {container["path"]: container for container in golden["containers"]}
-    missing = [f"{path} > {label}" for path, label in CONTROLS
+    missing = [f"{path} > {label}" for path, label, _ in CONTROLS
                if label not in {entry.get("text") for entry in containers.get(path, {}).get("entries", [])}]
     assert missing == [], "the initGui golden file has no " + "; ".join(missing)
-    text = _flat(TUTORIAL.read_text(encoding="utf-8"))
-    unsaid = [_way(path, label) for path, label in CONTROLS if _way(path, label) not in text]
+    steps = _steps(TUTORIAL.read_text(encoding="utf-8"))
+    unsaid = ["step %d: %s" % (number, _way(path, label)) for path, label, numbers in CONTROLS
+              for number in numbers if _way(path, label) not in steps.get(number, "")]
     assert unsaid == [], "docs/tutorial.md no longer says: " + "; ".join(unsaid)
+    # The introduction names each toolbar button the steps use, and the name a button shows when the mouse is
+    # held over it where that is not its text ("BOM report").
+    buttons = {path.split(" > ")[1] if " > " in path else label for path, label, _ in CONTROLS
+               if path.startswith("FiberQ Toolbar")}
+    toolbar = {entry.get("text") or entry.get("tooltip"): entry for entry in containers["FiberQ Toolbar"]["entries"]}
+    unnamed = [button for button in sorted(buttons) if "**%s**" % button not in steps[0]]
+    unnamed += ["%s (shows %s)" % (button, toolbar[button]["tooltip"]) for button in sorted(buttons)
+                if toolbar[button].get("text") and toolbar[button]["tooltip"] != toolbar[button]["text"]
+                and "reads just %s." % toolbar[button]["tooltip"] not in steps[0]]  # noqa: W503
+    assert unnamed == [], "the tutorial's introduction no longer names " + "; ".join(unnamed)
 
 
 def test_the_tutorial_has_thirteen_steps():

@@ -7,8 +7,9 @@ the pinned QGIS 3.44 image, and committed. These tests rebuild the generator's m
 and compare it with the committed files, so a change to the generator, the schema or FiberQ's
 measures fails here until the files are written again. They also check what the tutorial relies
 on: every layer type holds features, only FiberQ's own codes are stored, every identity is
-unique, validation finds exactly the one planted fault, which recalculating lengths fixes, and
-the zip holds what the tutorial's first step says it does.
+unique, validation finds exactly the one planted fault, which recalculating lengths fixes, the
+README names the QGIS that saved the project, and the zip holds what the tutorial's first step
+says it does.
 
 By content, not by bytes: this QGIS measures with its own PROJ and GeographicLib, and a project's
 bytes change every time it is written (QGIS records when it saved it, names its style database
@@ -277,7 +278,7 @@ def test_recalculating_lengths_changes_only_that_cable(opened, model):
         assert new == pytest.approx(stale["ground_m"], abs=1e-3)
 
 
-def test_the_readme_says_what_the_dataset_holds(model):
+def test_the_readme_says_what_the_dataset_holds(model, copies):
     text = (DATA / "README.md").read_text(encoding="utf-8")
     counts = {name: int(number) for name, number in re.findall(r"^\| ([^|*]+?) \| (\d+) \|$", text, re.M)}
     assert counts == {model["names"][c]: model["counts"][c] for c in tutorial.BUILD_ORDER}
@@ -287,6 +288,11 @@ def test_the_readme_says_what_the_dataset_holds(model):
     for phrase in ('"' + stale["naziv"] + '"', f"{stale['layer']}, feature {stale['fid']}",
                    f"stores {stale['duzina_m']:.3f} m", f"measures {stale['ground_m']:.3f} m"):
         assert phrase in flat, f"the README no longer says {phrase!r}"
+    # The QGIS that saved the project, which the README names (as the tutorial's step 2 does): the only QGIS
+    # version it gives to the patch release.
+    saved = tutorial.read_qgs(str(copies / tutorial.QGZ_NAME))[0].get("version").split("-")[0]
+    named = re.findall(r"(?<![\d.])[34]\.\d+\.\d+(?![\d.])", flat)
+    assert named and set(named) == {saved}, f"the README names QGIS {sorted(set(named))}; {saved} saved the project"
 
 
 def test_the_zip_comes_out_the_same_every_time(tmp_path):
@@ -300,5 +306,7 @@ def test_the_zip_comes_out_the_same_every_time(tmp_path):
             assert archive.read(tutorial.ZIP_TOP + name) == (DATA / name).read_bytes()
     # Step 1 of docs/tutorial.md says what the reader finds in the zip: its folder and the files in it.
     text = " ".join((REPO / "docs" / "tutorial.md").read_text(encoding="utf-8").split())
+    step_1 = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
     for name in (tutorial.ZIP_TOP.rstrip("/"),) + tuple(tutorial.DATA_FILES):
-        assert f"`{name}`" in text, f"docs/tutorial.md no longer names `{name}`, which the zip holds"
+        assert f"`{name}`" in step_1, f"step 1 of docs/tutorial.md no longer names `{name}`, which the zip holds"
+    assert len(tutorial.DATA_FILES) == 3 and "the same three files" in step_1, "step 1 no longer counts the files"
