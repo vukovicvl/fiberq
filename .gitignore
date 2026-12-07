@@ -230,6 +230,12 @@ __marimo__/
 *.qgz~
 .DS_Store
 
+# SQLite's journal files, which QGIS makes beside the tutorial GeoPackage when it is opened in place.
+# The committed docs/tutorial-data/ holds README.md, tutorial.gpkg and tutorial.qgz only: open a copy.
+/docs/tutorial-data/*-wal
+/docs/tutorial-data/*-shm
+/docs/tutorial-data/*-journal
+
 # QGIS profile written by headless pytest-qgis runs (test artifact, not source)
 .qgis-settings/
 

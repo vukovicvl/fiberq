@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 130 test files and 2,558 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 132 test files and 2,588 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -9,7 +9,7 @@ plugin's entry points are tested, how coverage is measured, the code the tests s
 flaky tests, temporary folders, platforms and test data.
 
 WP5, named below, is the work package "Automated tests and CI" of FiberQ's NLnet NGI0 Commons Fund
-grant.
+grant, and WP6 is its work package "Documentation, tutorials and demo dataset".
 
 The tools are pinned with their hashes in `ci/requirements-test.txt` (pytest 9.1.1, pytest-qgis 4.1.1,
 coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
@@ -20,7 +20,7 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
 | Fast | `pure` | the python image, with no QGIS | the 42 test files that import with no QGIS, GDAL or Qt: 587 of their tests run, and the 421 that do not stop on QGIS or GDAL are its pure items (420 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,558 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,588 tests on each leg | 8 to 23 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 18 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -631,15 +631,29 @@ processes need QGIS.
 
 The app stages run `tests/app/` with `ci/app-smoke.sh` ([The app smoke](#the-app-smoke)).
 
+## WP6's test files
+
+They check the user guide, the quickstart and the tutorial against the plugin, and the tutorial's dataset
+against its generator.
+
+| File | Item | Kind | Tests | Pure items |
+|---|---|---|---|---|
+| `tests/test_user_guide_coverage.py` | the user guide and the quickstart (6.1), and the tutorial (6.2) | reads the guides and the initGui golden file as text: every toolbar, menu and action named in the user guide, the relative links of the guides and the tutorial resolved, the pictures they show the ones `tests/app/guide.py` takes | 4 | 4 |
+| `tests/test_tutorial_data.py`, with `tests/fixtures/make_tutorial_project.py` and `docs/tutorial-data/` | the tutorial dataset (6.2) | on every leg: the committed GeoPackage and project compared, by content and by style, with what the generator builds there; every layer type holds features, only FiberQ's codes are stored, every identity is unique, every label is in FiberQ's own font, with Arial and Helvetica to fall back to; validation finds only the planted fault, which recalculating lengths fixes; the data README names the QGIS that saved the project | 15 | 0 |
+| `tests/test_tutorial.py` | the tutorial (6.2) | on every leg: the tutorial's thirteen steps on a copy of the dataset, through FiberQ's own tools and dialogs on a real map canvas, the schematic in a child process; step by step, the messages of FiberQ's that `docs/tutorial.md` quotes, the counts, lengths and names its steps give, and the FiberQ windows, buttons and menu entries it names, the menu entries against the initGui golden file (not QGIS's own menus and notices) | 15 | 0 |
+
+The two tutorial test files import QGIS at their top, so the fast stage leaves them out.
+
 ## The fast-stage count
 
-Measured with the core-logic tests added, then recounted in the python image (uid 1000) with WP6's guide test,
-`tests/test_user_guide_coverage.py`, whose 4 pure items pass in all three columns:
+Measured with the core-logic tests added, then recounted in the python image (uid 1000) with WP6's test files:
+the guide test, `tests/test_user_guide_coverage.py`, whose 4 pure items pass in all three columns, and the two
+tutorial test files, which the stage leaves out:
 
 | | Python image, uid 1000 (host mode) | Python image, root (GitLab, in place) | A machine with QGIS, GDAL and lrelease (in place) |
 |---|--:|--:|--:|
 | test files picked | 42 | 42 | 42 |
-| test files left out | 88 | 88 | 88 |
+| test files left out | 90 | 90 | 90 |
 | tests collected | 614 | 614 | 614 |
 | tests deselected (a pytest-qgis fixture) | 27 | 27 | 27 |
 | tests run | 587 | 587 | 587 |
@@ -859,16 +873,19 @@ by hand in QGIS, on Windows too when a Windows machine is at hand ([RELEASE.md](
 
 ## Test data
 
-Every dataset the tests use is synthetic and comes from this repository: the generators in
-`tests/fixtures/` build them during the run, tests build small layers and tables in their own code, the app
-stages draw their project by clicks in QGIS, and the demo project and bundles in `docs/samples/` are written
-by `docs/samples/generate.py`. No test downloads anything, and in host mode the stage containers have no
-network. The suite uses no third-party data. The other files the tests read are the repository's own: the
-plugin's styles, icons, translation catalogues and `metadata.txt`, its source code, and the documents that
-some tests check against the code.
+Every dataset the tests use is synthetic and comes from this repository: the generators in `tests/fixtures/`
+build them during the run, tests build small layers and tables in their own code, the app stages draw their
+project by clicks in QGIS, the demo project and bundles in `docs/samples/` are written by
+`docs/samples/generate.py`, and the tutorial dataset in `docs/tutorial-data/` is written once by
+`tests/fixtures/make_tutorial_project.py`, in the pinned QGIS 3.44 image, and committed;
+`tests/test_tutorial_data.py` checks on every leg that it is still what the generator builds. No test
+downloads anything, and in host mode the stage containers have no network. The suite uses no third-party data.
+The other files the tests read are the repository's own: the plugin's styles, icons, translation catalogues
+and `metadata.txt`, its source code, and the documents that some tests check against the code.
 
 ---
 
 *The fast stage, the coverage measurement, the initGui golden file, the lifecycle ratchet, the app stages,
 the core-logic tests and this page were developed with support from the [NLnet](https://nlnet.nl) NGI0
-Commons Fund, as part of WP5.*
+Commons Fund, as part of WP5. WP6's test files and the tutorial dataset were developed with the same support, as
+part of WP6.*

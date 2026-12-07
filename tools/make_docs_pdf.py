@@ -29,6 +29,7 @@ OUT = ROOT / "dist" / "docs"
 PUBLISHED = [
     "user-guide.md",
     "quickstart.md",
+    "tutorial.md",
     "interchange-guide.md",
     "interchange-format.md",
     "interchange-mapping.md",
@@ -46,6 +47,7 @@ PUBLISHED = [
 WEB_NAMES = {
     "user-guide": "FiberQ-User-Guide",
     "quickstart": "FiberQ-Quickstart",
+    "tutorial": "FiberQ-Tutorial",
     "interchange-guide": "FiberQ-Interchange-Guide",
     "interchange-format": "FiberQ-Interchange-Format-Specification",
     "interchange-mapping": "FiberQ-Interchange-Field-Mapping",
@@ -111,7 +113,7 @@ p { margin: 0 0 7pt; text-align: justify; }
 ul, ol { margin: 0 0 8pt; padding-left: 16pt; }
 li { margin-bottom: 3pt; }
 
-a { color: #10553c; text-decoration: none; border-bottom: 0.4pt solid #b7d6c8; }
+a { color: #10553c; text-decoration: none; border-bottom: 0.4pt solid #b7d6c8; hyphens: manual; }
 
 code {
     font-family: "DejaVu Sans Mono", monospace;
@@ -119,6 +121,7 @@ code {
     background: #f2f4f3;
     padding: 0.5pt 2pt;
     border-radius: 2pt;
+    hyphens: manual;
 }
 pre {
     font-family: "DejaVu Sans Mono", monospace;

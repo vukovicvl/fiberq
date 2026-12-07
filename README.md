@@ -82,12 +82,15 @@ human-reviewed software, released under GPL-3.0-or-later.
 ## License
 
 Unless a file says otherwise, the FiberQ plugin and the rest of this repository are
-licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). These documents are licensed
+licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). These files are licensed
 differently:
 
-- The user guide, the quickstart and their pictures (`docs/user-guide.md`,
-  `docs/quickstart.md`, `docs/images/`): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
-  or, at your option, GPL-3.0-or-later.
+- The user guide, the quickstart, the tutorial and their pictures (`docs/user-guide.md`,
+  `docs/quickstart.md`, `docs/tutorial.md`, `docs/images/`):
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) or, at your option, GPL-3.0-or-later.
+- The tutorial dataset (`docs/tutorial-data/`):
+  [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) or, at your option,
+  GPL-3.0-or-later.
 - The interchange format specification and its field mapping
   (`docs/interchange-format.md`, `docs/interchange-mapping.md`):
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
