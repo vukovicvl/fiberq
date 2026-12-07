@@ -52,6 +52,7 @@ sys.path when it is imported; main() does.
 import argparse
 import json
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -739,27 +740,29 @@ def _gpkg_geometry(blob):
 def read_gpkg(path):
     """The GeoPackage as plain data, read with sqlite3 in read-only mode (no GDAL, no QGIS).
 
-    ``{"contents": {table: (data_type, srs_id)}, "metadata": {key: value},
-    "tables": {table: {"columns": [...], "rows": [(fid, kind, coords, {column: value})]}}}``
+    ``{"contents": {table: (data_type, srs_id, last_change)}, "metadata": {key: value},
+    "tables": {table: {"columns": [...], "types": [declared type of each column],
+    "rows": [(fid, kind, coords, {column: value})]}}}``
     """
     connection = sqlite3.connect(f"file:{os.path.abspath(path)}?mode=ro", uri=True)
     try:
-        contents = {row[0]: (row[1], row[2]) for row in connection.execute(
-            "SELECT table_name, data_type, srs_id FROM gpkg_contents")}
+        contents = {row[0]: (row[1], row[2], row[3]) for row in connection.execute(
+            "SELECT table_name, data_type, srs_id, last_change FROM gpkg_contents")}
         metadata = {}
         if "_fiberq_metadata" in contents:
             metadata = dict(connection.execute("SELECT key, value FROM _fiberq_metadata"))
         tables = {}
-        for table, (data_type, _srs) in sorted(contents.items()):
+        for table, (data_type, _srs, _changed) in sorted(contents.items()):
             if data_type != "features":
                 continue
-            columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
+            info = list(connection.execute(f'PRAGMA table_info("{table}")'))
+            columns = [row[1] for row in info]
             rows = []
             for values in connection.execute(f'SELECT * FROM "{table}" ORDER BY fid'):
                 record = dict(zip(columns, values))
                 kind, coords = _gpkg_geometry(record.pop("geom"))
                 rows.append((record.pop("fid"), kind, coords, record))
-            tables[table] = {"columns": columns, "rows": rows}
+            tables[table] = {"columns": columns, "types": [row[2] for row in info], "rows": rows}
         return {"contents": contents, "metadata": metadata, "tables": tables}
     finally:
         connection.close()
@@ -771,6 +774,22 @@ def _same(expected, found):
     if isinstance(expected, float):
         return isinstance(found, (int, float)) and abs(found - expected) <= TOLERANCE + 1e-9
     return found == expected
+
+
+#: The column type GDAL's GeoPackage driver declares for each OGR field type write_gpkg() uses; a bool field is
+#: an OFTInteger with the OFSTBoolean subtype, declared BOOLEAN.
+_DECLARED = {"OFTString": "TEXT", "OFTInteger": "MEDIUMINT", "OFTReal": "REAL"}
+
+
+def column_types(canonical, model):
+    """The declared types of a table's columns, as write_gpkg() makes them: the fid, the geometry, the fields."""
+    from fiberq.models import schema
+
+    types = {f.key: f.field_type for f in schema.LAYER_SCHEMAS[canonical].fields}
+    declared = ["INTEGER", _geometry_kind(canonical).upper()]
+    for key in model["fields"][canonical]:
+        declared.append("BOOLEAN" if types[key] == "bool" else _DECLARED[_OGR_TYPE[types[key]]])
+    return declared
 
 
 def gpkg_differences(path, model):
@@ -788,6 +807,9 @@ def gpkg_differences(path, model):
     extra = sorted(set(found["contents"]) - set(expected_tables) - {"_fiberq_metadata"})
     if extra:
         out.append(f"tables nobody expects: {', '.join(extra)}")
+    stamped = sorted(table for table, (_type, _srs, changed) in found["contents"].items() if changed != LAST_CHANGE)
+    if stamped:
+        out.append(f"gpkg_contents.last_change is not {LAST_CHANGE} for {', '.join(stamped)}")
     for table, canonical in sorted(expected_tables.items()):
         if table not in found["tables"]:
             out.append(f"{table}: missing")
@@ -798,6 +820,9 @@ def gpkg_differences(path, model):
         if found["tables"][table]["columns"] != columns:
             out.append(f"{table}: columns {found['tables'][table]['columns']}, not {columns}")
             continue
+        types = column_types(canonical, model)
+        if found["tables"][table]["types"] != types:
+            out.append(f"{table}: column types {found['tables'][table]['types']}, not {types}")
         rows = found["tables"][table]["rows"]
         expected_rows = model["rows"][canonical]
         if [r[0] for r in rows] != [r[0] for r in expected_rows]:
@@ -834,7 +859,7 @@ def qgz_differences(qgz_path, model):
     from fiberq.core.schema_version import SCHEMA_VERSION_KEY, SCHEMA_VERSION_SCOPE
     from fiberq.models import schema
 
-    root, text = read_qgs(qgz_path)
+    root, _text = read_qgs(qgz_path)
     out = []
     for attribute in ("saveUser", "saveUserFull"):
         if root.get(attribute):
@@ -878,10 +903,123 @@ def qgz_differences(qgz_path, model):
     style = root.find("ProjectStyleSettings")
     if style is None or style.get("RandomizeDefaultSymbolColor") != "0":
         out.append("new symbols get random colours")
-    # Nothing of the machine that wrote it: no absolute path, no folder of the container or the host.
-    for fragment in ("/out/", "/w/", "/tmp/", "/home/", "/root/", "file://"):
-        if fragment in text:
-            out.append(f"the project mentions {fragment!r}")
+    # Nothing of the machine that wrote it. Every layer reads the GeoPackage beside the project, every SVG is named
+    # without a folder (QGIS looks it up in its SVG paths, where FiberQ puts its icons), and no value anywhere, the
+    # symbols QGIS keeps as embedded XML documents included, is an absolute path or a file URL.
+    sources = [node.findtext("datasource") or "" for node in root.findall("projectlayers/maplayer")]
+    sources += [node.get("source") or "" for node in root.iter("layer-tree-layer")]
+    for source in sources:
+        if not source.startswith("./"):
+            out.append(f"a layer reads {source!r}, not a file beside the project")
+    for value in _strings(root):
+        if value.lower().endswith(".svg") and ("/" in value or "\\" in value):
+            out.append(f"an SVG is named with its folder: {value!r}")
+        elif _ABSOLUTE.match(value) or "file:" in value.lower():
+            out.append(f"the project names a path of the machine that wrote it: {value[:100]!r}")
+    return out
+
+
+#: The start of an absolute path: POSIX, Windows (a drive or a share) or a home folder.
+_ABSOLUTE = re.compile(r"/|\\\\|[A-Za-z]:[\\/]|~[/\\]")
+
+
+def _strings(element):
+    """Every attribute value and text of an XML tree, and of the XML documents some of its values hold."""
+    for node in element.iter():
+        values = list(node.attrib.values())
+        if node.text and node.text.strip():
+            values.append(node.text.strip())
+        for value in values:
+            if value.startswith("<"):
+                try:
+                    embedded = ElementTree.fromstring(value)
+                except ElementTree.ParseError:
+                    pass
+                else:
+                    yield from _strings(embedded)
+                    continue
+            yield value
+
+
+def _plain(value):
+    """A category value as text, NULL as ''."""
+    if value is None or (hasattr(value, "isNull") and value.isNull()):
+        return ""
+    return str(value)
+
+
+def _symbol_kinds(symbol):
+    """``[(symbol layer type, SVG file name or '')]`` of a symbol, top level only."""
+    if symbol is None:
+        return None
+    kinds = []
+    for index in range(symbol.symbolLayerCount()):
+        layer = symbol.symbolLayer(index)
+        svg = os.path.basename(layer.path()) if layer.layerType() == "SvgMarker" else ""
+        kinds.append((layer.layerType(), svg))
+    return kinds
+
+
+def style_summary(layer):
+    """What the styling of ``layer`` decides, as plain values read through the QGIS API.
+
+    The renderer, its categories and the kinds of its symbol layers with their SVG names; the labels: on or off,
+    the field or expression and the priority; each field's alias and editor widget. Not the sizes, colours or
+    label placement, which differ between QGIS versions: FiberQ's manhole labels are placed one way on 3.22 and
+    another on 3.44.
+    """
+    renderer = layer.renderer()
+    summary = {"renderer": None if renderer is None else renderer.type()}
+    if renderer is not None and renderer.type() == "categorizedSymbol":
+        summary["classified by"] = renderer.classAttribute()
+        summary["categories"] = [(_plain(c.value()), c.label(), _symbol_kinds(c.symbol()))
+                                 for c in renderer.categories()]
+    elif renderer is not None and renderer.type() == "singleSymbol":
+        summary["symbol"] = _symbol_kinds(renderer.symbol())
+    summary["labels on"] = layer.labelsEnabled()
+    labeling = layer.labeling()
+    if labeling is not None and labeling.type() == "simple":
+        settings = labeling.settings()
+        summary["label text"] = (settings.fieldName, bool(settings.isExpression))
+        summary["label priority"] = settings.priority
+    else:
+        summary["labeling"] = None if labeling is None else labeling.type()
+    fields = layer.fields()
+    summary["aliases"] = {fields.at(i).name(): layer.attributeAlias(i) for i in range(fields.count())}
+    summary["editor widgets"] = {fields.at(i).name(): layer.editorWidgetSetup(i).type() for i in range(fields.count())}
+    return summary
+
+
+def style_differences(project, model, canonicals=BUILD_ORDER):
+    """Every way the layers of ``project`` (the tutorial project, read) are styled other than write_project() does.
+
+    Styles a new layer over each layer's source as write_project() does and compares the two style_summary()s,
+    both taken on this QGIS. Needs a running QgsApplication; changes nothing in ``project``.
+    """
+    from qgis.core import QgsVectorLayer
+
+    out = []
+    for canonical in canonicals:
+        name = model["names"][canonical]
+        saved = project.mapLayer(model["layer_ids"][canonical])
+        if saved is None:
+            out.append(f"{name}: not in the project")
+            continue
+        fresh = QgsVectorLayer(saved.source(), name, saved.providerType())
+        if not fresh.isValid():
+            out.append(f"{name}: {saved.source()} does not load")
+            continue
+        _style(canonical, fresh)
+        have, want = style_summary(saved), style_summary(fresh)
+        del fresh
+        for key in sorted(set(have) | set(want)):
+            old, new = have.get(key), want.get(key)
+            if isinstance(old, dict) and isinstance(new, dict):
+                for field in sorted(set(old) | set(new)):
+                    if old.get(field) != new.get(field):
+                        out.append(f"{name}: {key}, {field}: {old.get(field)!r}, not {new.get(field)!r}")
+            elif old != new:
+                out.append(f"{name}: {key} {old!r}, not {new!r}")
     return out
 
 

@@ -14,9 +14,10 @@ bytes change every time it is written (QGIS records when it saved it, names its 
 at random and gives the symbols random ids and the layers random elevation-profile colours,
 among other things). The GeoPackage is read with sqlite3 and the project's XML with zipfile,
 from copies in a temporary folder. Only the validation fixture opens the project in QGIS, from a
-copy of its own, since QGIS writes to a GeoPackage it opens. Reading a committed project needs
-no setId(), so this runs on every QGIS leg, 3.22 included. It imports qgis at the top, so the
-fast stage leaves it out.
+copy of its own, since QGIS writes to a GeoPackage it opens; it also compares each layer's style,
+as this QGIS reads it, with a new layer styled the generator's way. Reading a committed project
+needs no setId(), so this runs on every QGIS leg, 3.22 included. It imports qgis at the top, so
+the fast stage leaves it out.
 """
 import copy
 import pathlib
@@ -62,8 +63,8 @@ def copies(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def opened(qgis_app, tmp_path_factory):
-    """What opening a copy of the project in QGIS finds: the layers, a validation run, the length plan.
+def opened(qgis_app, tmp_path_factory, model):
+    """What opening a copy of the project in QGIS finds: the layers, a validation run, the length plan, the styles.
 
     Plain values only. No QgsProject leaves this fixture: one that outlives its test is destroyed at
     interpreter teardown, which segfaults on QGIS 4.0.
@@ -78,6 +79,13 @@ def opened(qgis_app, tmp_path_factory):
         layers = {layer_id: (layer.name(), layer.isValid()) for layer_id, layer in project.mapLayers().items()}
         result = run_validation(project=project)
         plan = plan_recalculation(project)
+        styles = tutorial.style_differences(project, model)
+        # Last, as it changes the project: two deliberate changes to the cables' style, which the comparison
+        # must name.
+        cables = project.mapLayer(model["layer_ids"]["Underground cables"])
+        cables.renderer().setClassAttribute("tip")
+        cables.setFieldAlias(cables.fields().indexOf("podtip"), "Changed")
+        style_bite = tutorial.style_differences(project, model, ("Underground cables",))
         return {
             "read": read,
             "crs": project.crs().authid(),
@@ -92,6 +100,8 @@ def opened(qgis_app, tmp_path_factory):
             "changes": [(c.layer_name, c.feature_id, c.field_name, c.old_value, c.new_value) for c in plan.changes],
             "changed_features": plan.feature_count,
             "not_planned": list(plan.failed_layers) + list(plan.skipped_layers),
+            "styles": styles,
+            "style_bite": style_bite,
         }
     finally:
         project.clear()
@@ -131,6 +141,38 @@ def test_the_comparison_finds_one_changed_value(model, copies):
     attrs["duzina_m"] = attrs["duzina_m"] + 0.01
     differences = tutorial.gpkg_differences(str(copies / tutorial.GPKG_NAME), changed)
     assert len(differences) == 1 and f"fid {fid}: duzina_m" in differences[0], differences
+
+
+def test_the_comparison_finds_machine_paths(model, copies, tmp_path):
+    """An SVG named with its folder and a layer read from an absolute path are both named."""
+    changed = tmp_path / tutorial.QGZ_NAME
+    with zipfile.ZipFile(copies / tutorial.QGZ_NAME) as archive:
+        items = [(info, archive.read(info.filename)) for info in archive.infolist()]
+    with zipfile.ZipFile(changed, "x", zipfile.ZIP_DEFLATED) as archive:
+        for info, data in items:
+            if info.filename.endswith(".qgs"):
+                text = data.decode("utf-8")
+                edited = text.replace('value="map_odf.svg"', 'value="C:\\icons\\map_odf.svg"')
+                edited = edited.replace("<datasource>./tutorial.gpkg|layername=ODF<",
+                                        "<datasource>/Users/someone/tutorial.gpkg|layername=ODF<")
+                assert edited.count("C:\\icons") == 1 and edited.count("/Users/someone") == 1
+                data = edited.encode("utf-8")
+            archive.writestr(info, data)
+    differences = tutorial.qgz_differences(str(changed), model)
+    assert any(line.startswith("an SVG is named with its folder: 'C:") for line in differences), differences
+    assert any(line.startswith("a layer reads '/Users/someone/") for line in differences), differences
+
+
+def test_the_project_styles_its_layers_as_the_generator_does(opened):
+    """Renderers, categories, symbol kinds and SVGs, labels and their priority, aliases and editor widgets."""
+    assert opened["styles"] == [], "docs/tutorial-data/tutorial.qgz " + REGENERATE + "\n  ".join(opened["styles"])
+
+
+def test_the_style_comparison_finds_two_changes(opened):
+    bite = opened["style_bite"]
+    assert len(bite) == 2, bite
+    assert any("classified by 'tip', not 'podtip'" in line for line in bite), bite
+    assert any("aliases, podtip: 'Changed', not 'Segment type'" in line for line in bite), bite
 
 
 def test_the_model_is_the_same_every_time(model, qgis_app):
