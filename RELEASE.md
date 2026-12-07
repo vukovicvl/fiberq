@@ -59,6 +59,12 @@ again; the others are yours.
       tree is committed, `sh tools/guide-screenshots.sh <a new folder>` does the quickstart in QGIS 4.2,
       checks what each of its steps says you will see, and writes the pictures into `docs/images/`. Look
       at the pictures that changed (`git diff --stat docs/images`) before you commit them.
+- [ ] The tutorial and its dataset show this release (`tests/test_tutorial.py` and
+      `tests/test_tutorial_data.py`, on every leg; *release run*). When the second says
+      `docs/tutorial-data/` no longer matches its generator (after a change to the schema, the styles or
+      FiberQ's measures), write the files again as `tests/fixtures/make_tutorial_project.py` says; when a
+      number or message that `docs/tutorial.md` quotes changes, update the tutorial and the test together.
+      The version in the tutorial's title is yours to update.
 
 ## Steps
 
@@ -113,10 +119,11 @@ again; the others are yours.
    that the new version reaches the QGIS Plugin Manager (it can take a few minutes). The upload is a
    manual web step; keep any credentials out of the repository.
 
-8. **Publish and announce.** Publish the release notes, with the zip and its `.sha256` file, on the
-   forge release pages and on the project website. Render the changed guides as PDFs (`make docs-pdf`)
-   and update them on the website. Announce the release with a note to the fiberq.net newsletter
-   subscribers and a post on LinkedIn, and a YouTube video when there is one.
+8. **Publish and announce.** Publish the release notes, with the zip and its `.sha256` file, on the forge
+   release pages and on the project website. Render the changed guides as PDFs (`make docs-pdf`) and
+   update them on the website, with the tutorial's data zip when `docs/tutorial-data/` changed
+   (`python3 tests/fixtures/make_tutorial_project.py --zip <new file>`). Announce the release with a note
+   to the fiberq.net newsletter subscribers and a post on LinkedIn, and a YouTube video when there is one.
 
 9. **The run record.** Copy `summary.md` of the release run that `make tag` named ("Release run:
    <folder>") to `docs/ci/<version>.md`, with the local path of the run folder in it shortened to

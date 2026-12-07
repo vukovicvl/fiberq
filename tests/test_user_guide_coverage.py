@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The user guide names every toolbar and menu FiberQ builds and every action and submenu on them, its links
-resolve, and each of its pictures can be taken again (WP6 6.1).
+"""The user guide names every toolbar and menu FiberQ builds and every action and submenu on them, the links of
+the guides and the tutorial resolve, and each of their pictures can be taken again (WP6 6.1 and 6.2).
 
 FiberQ's user interface is recorded in ``tests/initgui_golden.json``, the initGui golden file (see
 docs/testing.md, "The initGui golden file"). These tests read that file and the guides as text: when a
@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "tests" / "initgui_golden.json"
-GUIDES = (ROOT / "docs" / "user-guide.md", ROOT / "docs" / "quickstart.md")
+GUIDES = (ROOT / "docs" / "user-guide.md", ROOT / "docs" / "quickstart.md", ROOT / "docs" / "tutorial.md")
 SCENARIO = ROOT / "tests" / "app" / "guide.py"
 IMAGES = ROOT / "docs" / "images"
 

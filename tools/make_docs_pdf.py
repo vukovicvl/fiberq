@@ -29,6 +29,7 @@ OUT = ROOT / "dist" / "docs"
 PUBLISHED = [
     "user-guide.md",
     "quickstart.md",
+    "tutorial.md",
     "interchange-guide.md",
     "interchange-format.md",
     "interchange-mapping.md",
@@ -46,6 +47,7 @@ PUBLISHED = [
 WEB_NAMES = {
     "user-guide": "FiberQ-User-Guide",
     "quickstart": "FiberQ-Quickstart",
+    "tutorial": "FiberQ-Tutorial",
     "interchange-guide": "FiberQ-Interchange-Guide",
     "interchange-format": "FiberQ-Interchange-Format-Specification",
     "interchange-mapping": "FiberQ-Interchange-Field-Mapping",
