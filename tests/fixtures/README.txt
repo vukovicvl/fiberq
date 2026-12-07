@@ -12,3 +12,9 @@
 #                          stamps, so they are not reproducible).
 #                          tests/test_city_fixture.py pins the XS digest: change the
 #                          generator and the benchmark baseline has to be re-measured
+#   make_tutorial_project.py  WP6's tutorial neighbourhood, the one exception to the rule
+#                          above: its output is committed as docs/tutorial-data/
+#                          (tutorial.gpkg, tutorial.qgz), written in the pinned QGIS
+#                          3.44 image; tests/test_tutorial_data.py fails when the
+#                          committed files no longer match it; --zip builds the
+#                          website's copy of the folder
