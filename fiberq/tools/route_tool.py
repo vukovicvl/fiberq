@@ -20,6 +20,7 @@ from ..core.route_manager import add_route_columns
 # Phase 5.2: Logging
 from ..utils.errors import OperationErrors, add_and_save
 from ..utils.geometry import held_by_its_box, polylines
+from ..utils.legacy_bridge import is_name_like
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
 from ..utils.spatial import features_within
@@ -134,9 +135,12 @@ class ManualRouteTool(QgsMapTool):
         node_layers = []
         for lyr in QgsProject.instance().mapLayers().values():
             try:
+                # Also under a name the schema takes for one of them, such as
+                # "Patch Panel" or "Nastavci", where find_layer_like puts a new
+                # element (WP5-FU-37)
                 if (isinstance(lyr, QgsVectorLayer) and  # noqa: W504
                     lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and  # noqa: W504
-                        lyr.name() in node_layer_names):
+                        is_name_like(lyr.name(), node_layer_names)):
                     node_layers.append(lyr)
             except Exception as e:
                 logger.debug(f"Error in ManualRouteTool._find_snap_point: {e}")

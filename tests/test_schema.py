@@ -7,6 +7,8 @@ and they guard the contract that the de-dup delegations rely on.
 import importlib.util
 import os
 
+import pytest
+
 # Load schema.py standalone (it has no intra-package imports), so these tests run
 # without QGIS bindings / the package __init__ chain.
 _SCHEMA_PATH = os.path.join(
@@ -138,3 +140,17 @@ def test_value_maps_present_where_expected():
     assert cable["tip"].legacy_values == {"opticki": "Optical", "bakarnI": "Copper"}
     route = {f.key: f for f in schema.LAYER_SCHEMAS["Route"].fields}
     assert route["tip_trase"].value_map["Aerial"] == "vazdusna"
+
+
+@pytest.mark.parametrize("tubes, per_tube, fibers, total", [
+    (2, 12, 24, 24),       # the product, when tubes and fibers per tube are both given
+    (4, 12, 30, 48),       # the product, over a Number of fibers typed by hand
+    (1, 0, 12, 12),        # WP5-FU-57: Fibers per tube left at 0 gave Total fibers 0
+    (0, 0, 12, 12),
+    (0, 0, 0, 0),
+    (None, None, 12, 12),  # NULL counts as 0
+    (-1, 12, 8, 8),        # so does a negative number
+    ("x", 3, "5", 5),      # and text that is not a number; "5" is 5
+])
+def test_total_fibers_is_the_product_or_else_the_number_of_fibers(tubes, per_tube, fibers, total):
+    assert schema.total_fibers_of(tubes, per_tube, fibers) == total

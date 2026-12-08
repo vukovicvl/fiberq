@@ -8,14 +8,16 @@ Pipe tool ask ``utils.routing.build_path_across_network`` for a path over the ve
 paths on the benchmark city; neither knows what a path should be. This file adds the known answers: the order and
 the length of the path across junctions, gaps just under and just over the tolerance, multipart routes and loops;
 the first run of the joined-routes search, which no earlier test reaches; and, through the plugin's own Lay cable,
-the length it stores for a path across several routes and what it tells the user.
+the length it stores for a path across several routes and what it tells the user, and the path the plugin gives the
+Pipe tool.
 
 The answers follow how the search works. Each vertex is keyed by its cell in a grid as wide as the tolerance
 (``utils/geometry.fuzzy_key``), the first vertex read stands for its cell, consecutive vertices in different cells
-are joined, and the graph is walked breadth first. The tolerance is 3.0: lay cable passes 6 screen pixels in map units,
-at 0.5 map units per pixel here. Cell k holds k - 0.5 < x / 3 < k + 0.5, so cell 34 is 100.5 < x < 103.5. Every
-coordinate keeps at least 0.03 of a cell from a cell's edge, so that rounding cannot move it, except in the test of
-a small gap across a cell's edge, which straddles one on purpose, 0.05 map units on each side.
+are joined, and the shortest path through the cells' vertices is taken. The tolerance is 3.0: lay cable passes 6
+screen pixels in map units, at 0.5 map units per pixel here. Cell k holds k - 0.5 < x / 3 < k + 0.5, so cell 34 is
+100.5 < x < 103.5. Every coordinate keeps at least 0.03 of a cell from a cell's edge, so that rounding cannot move
+it, except in the test of a small gap across a cell's edge, which straddles one on purpose, 0.05 map units on each
+side.
 
 The routes are a memory layer in EPSG:3857 near the origin, read in the order its features are given. A path is a
 list of points compared exactly (it holds the routes' own vertices); a length with a square root is compared to
@@ -28,10 +30,11 @@ from one QGIS start to the next, so neither the cable's direction nor its ``od``
 the cable on the WGS 84 ellipsoid, the one EPSG:3857 names, since the project has none (``utils/measure.py``):
 near the origin a map metre east-west is a metre on the ground, and a map metre north-south is (1 - e**2) of one.
 
-Three tests are expected failures, each raising an exception of its own for its defect: the search counts segments,
-not metres; routes join by grid cell, not by distance; one non-finite vertex anywhere stops the whole search. Until
-v1.7.0, two elements nearest one vertex got a path of that one point, and lay cable a cable of one vertex
-(WP5-FU-33); two tests check that there is no path now, and that lay cable lays nothing and warns.
+Two tests are expected failures, each raising an exception of its own for its defect: routes join by grid cell, not
+by distance; one non-finite vertex anywhere stops the whole search. Until v1.8.0 the search counted segments, not
+metres (WP5-FU-31); three tests check that the shorter street is taken now, by the search, by Lay cable and in the
+Pipe tool's path. Until v1.7.0, two elements nearest one vertex got a path of that one point, and lay cable a cable
+of one vertex (WP5-FU-33); two tests check that there is no path now, and that lay cable lays nothing and warns.
 """
 import math
 
@@ -45,7 +48,8 @@ from fiberq.utils import routing
 from fiberq.utils.compat import FieldType, new_field
 from fiberq.utils.measure import distance_area
 
-#: 6 screen pixels at 0.5 map units per pixel: the tolerance lay cable passes (core/cable_manager.py:948).
+#: 6 screen pixels at 0.5 map units per pixel: the tolerance lay cable passes (CableManager.lay_cable's joined-routes
+#: fallback, mapUnitsPerPixel() * 6).
 TOL = 3.0
 
 #: The T junction: a west arm, an east arm and a stem north from (60, 0), each its own route.
@@ -295,12 +299,10 @@ def test_a_loop_is_walked_along_the_street_with_fewer_and_shorter_segments(proje
     assert _length(path) == pytest.approx(101.980390, abs=1e-6)
 
 
-@pytest.mark.xfail(strict=True, raises=PathCountsSegments,
-                   reason="WP5-FU-31: the search across several routes takes the fewest segments, not the shortest "
-                          "path; the v1.8.0 fix removes this marker")
 def test_a_loop_is_walked_along_the_shorter_street(project):
     """Two streets from (0, 0) to (100, 0), each of two routes: a short one of four segments, 2 sqrt(650) +
-    2 sqrt(629) = 101.149940, and a long one of two, 2 sqrt(42500) = 412.310563. Measured: the long one."""
+    2 sqrt(629) = 101.149940, and a long one of two, 2 sqrt(42500) = 412.310563. Until v1.8.0 the search took the
+    long one, the path of fewer segments (WP5-FU-31)."""
     routes = _routes(project, [(0, 0), (25, 5), (50, 7)], [(50, 7), (75, 5), (100, 0)], [(0, 0), (50, -200)],
                      [(50, -200), (100, 0)])
     path = _network(routes, (0, 0), (100, 0))
@@ -399,6 +401,38 @@ def test_lay_cable_follows_the_t_junction_and_stores_its_ground_length(project, 
     assert _vertices(laid[0]) in (T_PATH, T_PATH[::-1])
     assert laid[0]["duzina_m"] == pytest.approx(60 + 90 * NS, abs=1e-6)
     assert laid[0]["total_len_m"] == laid[0]["duzina_m"]
+
+
+#: The two streets of ``test_a_loop_is_walked_along_the_shorter_street``, each of two routes, and the short one's
+#: points from (0, 0) to (100, 0).
+TWO_STREETS = ([(0, 0), (25, 5), (50, 7)], [(50, 7), (75, 5), (100, 0)], [(0, 0), (50, -200)], [(50, -200), (100, 0)])
+SHORT_STREET = [(0.0, 0.0), (25.0, 5.0), (50.0, 7.0), (75.0, 5.0), (100.0, 0.0)]
+
+
+def test_lay_cable_takes_the_shorter_street_and_stores_its_ground_length(project, monkeypatch):
+    """WP5-FU-31, through Lay cable: poles at the two ends of the two streets. The cable follows the short street of
+    four segments, 2 sqrt(25**2 + (5 x 0.99330562)**2) + 2 sqrt(25**2 + (2 x 0.99330562)**2) = 101.134725 m on the
+    ground, and stores that as its length and its total. Until v1.8.0 it took the long street of two segments,
+    2 sqrt(50**2 + (200 x 0.99330562)**2) = 409.713276 m."""
+    cables, said, bar = _lay_cable(project, monkeypatch, TWO_STREETS, [(0, 0), (100, 0)])
+    assert said == [LAID]
+    assert bar == []
+    laid = list(cables.getFeatures())
+    assert len(laid) == 1
+    vertices, length = _vertices(laid[0]), laid[0]["duzina_m"]
+    assert vertices in (SHORT_STREET, SHORT_STREET[::-1]), "took %r, %.6f m long" % (vertices, length)
+    assert length == pytest.approx(101.134725, abs=1e-6)
+    assert laid[0]["total_len_m"] == length
+
+
+def test_the_pipe_tool_takes_the_shorter_street(project):
+    """WP5-FU-31: the Pipe tool asks the plugin's ``_build_path_across_network`` for its path, with 6 pixels of the
+    map canvas as the tolerance (``tools/pipe_tool.py``), 3.0 here. Between the two ends of the two streets the
+    path is the short street. Until v1.8.0 it was the long one, (0, 0), (50, -200), (100, 0)."""
+    routes = _routes(project, *TWO_STREETS)
+    plugin = wired_plugin(CoreIface())
+    path = _xy(plugin._build_path_across_network(routes, QgsPointXY(0, 0), QgsPointXY(100, 0), TOL))
+    assert path == SHORT_STREET
 
 
 def test_lay_cable_lays_nothing_across_a_gap_just_over_the_tolerance(project, monkeypatch):

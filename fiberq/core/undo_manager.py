@@ -28,7 +28,7 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
-from ..utils.errors import OperationErrors, check_commit
+from ..utils.errors import OperationErrors, commit_and_take_ids
 from ..utils.logger import get_logger
 from ..utils.spatial import indexable_box
 logger = get_logger(__name__)
@@ -201,11 +201,17 @@ class FiberQUndoManager:
             geom_wkt, attrs = _snapshot_feature(feature)
             fid = feature.id()
 
-            # After commitChanges, the original feature object may have
-            # a temporary negative ID. Try to find the real committed FID
-            # by matching geometry (most reliable for just-added features).
-            if fid < 0:
-                fid = self._find_committed_fid(layer, geom_wkt)
+            # WP5-FU-11. The callers save with utils.errors.commit_and_take_ids
+            # (add_and_save does), so a saved feature carries its saved fid. A
+            # negative id is either an add still in an open edit session --
+            # Lay cable and the Objects tool leave theirs in the user's session
+            # -- where that id names it, or one whose saved fid the commit did
+            # not give, which is looked up by its fiberq_uuid. Only a layer
+            # without identities falls back to the shape, as before.
+            if fid < 0 and not _still_buffered(layer, fid):
+                fid = _fid_of_uuid(layer, attrs)
+                if fid is None:
+                    fid = self._find_committed_fid(layer, geom_wkt)
 
             op = UndoOp(
                 op_type=OpType.ADD,
@@ -313,7 +319,7 @@ class FiberQUndoManager:
                              self.iface, absorb=True) as errors:
             if op.op_type == OpType.ADD:
                 # Undo add = delete the feature
-                success = self._delete_feature(layer, op.feature_id, errors)
+                success = self._delete_feature(layer, _resolve(layer, op), errors)
 
             elif op.op_type == OpType.DELETE:
                 # Undo delete = re-add the feature
@@ -326,7 +332,7 @@ class FiberQUndoManager:
             elif op.op_type == OpType.MODIFY:
                 # Undo modify = restore old geometry/attributes
                 success = self._restore_feature(
-                    layer, op.feature_id,
+                    layer, _resolve(layer, op),
                     op.old_geometry_wkt, op.old_attributes, errors
                 )
 
@@ -405,12 +411,12 @@ class FiberQUndoManager:
 
             elif op.op_type == OpType.DELETE:
                 # Redo delete = delete the feature again
-                success = self._delete_feature(layer, op.feature_id, errors)
+                success = self._delete_feature(layer, _resolve(layer, op), errors)
 
             elif op.op_type == OpType.MODIFY:
                 # Redo modify = apply the new state again
                 success = self._restore_feature(
-                    layer, op.feature_id,
+                    layer, _resolve(layer, op),
                     op.geometry_wkt, op.attributes, errors
                 )
 
@@ -506,7 +512,7 @@ class FiberQUndoManager:
             return False
         return True
 
-    def _commit(self, layer, errors):
+    def _commit(self, layer, errors, added=()):
         """Commit what this manager buffered, and remember if it was refused.
 
         No ``rollBack()``: QGIS keeps a refused commit's edits buffered, so the
@@ -514,8 +520,11 @@ class FiberQUndoManager:
         That is ``fiberq.utils.errors``' rule and the reason ``_unsaved``
         exists -- the retry needs both the buffered edit and the knowledge that
         this manager owns it.
+
+        ``added``: the features this manager added in the session; each comes
+        back carrying the fid it was saved under (WP5-FU-11).
         """
-        if check_commit(layer, errors, what=layer.name()):
+        if commit_and_take_ids(layer, list(added), errors, what=layer.name()):
             self._unsaved.discard(layer.id())
             return True
         self._unsaved.add(layer.id())
@@ -531,8 +540,8 @@ class FiberQUndoManager:
         repainted the canvas while the GeoPackage still held the row. It came
         back on the next project open.
         """
-        # Verify the feature exists
-        feat = layer.getFeature(fid)
+        # Verify the feature exists (None: _resolve found no feature it is sure of)
+        feat = layer.getFeature(fid) if fid is not None else QgsFeature()
         if not feat.isValid():
             logger.warning("Feature %s not found in %s", fid, layer.name())
             return False
@@ -594,7 +603,7 @@ class FiberQUndoManager:
                 layer.rollBack()
             errors.add(layer.name(), QCoreApplication.translate('FiberQUndo', _NOT_EDITABLE))
             return None
-        if we_started and not self._commit(layer, errors):
+        if we_started and not self._commit(layer, errors, [f]):
             # Measured: without this, _find_committed_fid runs anyway and reads
             # THROUGH the edit buffer, so it answered -2 -- a buffer-only id.
             # undo()'s `if new_fid is not None` was satisfied, it set
@@ -603,8 +612,14 @@ class FiberQUndoManager:
             # a later redo then operated on fid -2.
             return None
 
-        # Find the committed FID
-        return self._find_committed_fid(layer, geom_wkt)
+        # WP5-FU-11: the fid the commit saved it under, or, in a session the
+        # user owns, its id in that session. Looked up by shape, a GeoPackage
+        # row put back under its OLD fid lost to any feature saved after it
+        # within 1 mm, and the redo then deleted that feature.
+        if f.id() >= 0 or _still_buffered(layer, f.id()):
+            return f.id()
+        found = _fid_of_uuid(layer, attributes or {})
+        return found if found is not None else self._find_committed_fid(layer, geom_wkt)
 
     def _restore_feature(self, layer, fid, geom_wkt, attributes, errors):
         """
@@ -623,7 +638,7 @@ class FiberQUndoManager:
         the NEW one, so the next undo of that feature worked from a baseline
         that had never existed.
         """
-        feat = layer.getFeature(fid)
+        feat = layer.getFeature(fid) if fid is not None else QgsFeature()
         if not feat.isValid():
             logger.warning("Feature %s not found in %s for restore", fid, layer.name())
             return False
@@ -712,6 +727,55 @@ class FiberQUndoManager:
                         best_dist = d  # noqa: F841
 
         return best_fid
+
+
+def _still_buffered(layer, fid):
+    """True when ``fid`` is an add still waiting in ``layer``'s open edit session (WP5-FU-11)."""
+    try:
+        buffer = layer.editBuffer() if layer.isEditable() else None
+        return buffer is not None and buffer.isFeatureAdded(fid)
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        logger.warning("could not read a layer's edit session: %s", exc)
+        return False
+
+
+def _resolve(layer, op):
+    """The fid of the feature ``op`` is about, now (WP5-FU-11).
+
+    The recorded fid while the feature there still carries the recorded
+    ``fiberq_uuid``; otherwise the one feature that does. That covers an add
+    left in the user's session that the user has saved since -- its temporary
+    id names nothing now -- and a fid that came to name another feature. With
+    no uuid recorded, or none on the layer, the recorded fid, as before; and
+    None when the uuid names no feature or more than one, so that nothing is
+    deleted or rewritten on a guess.
+    """
+    attributes = op.attributes or {}
+    uuid = attributes.get("fiberq_uuid")
+    if not isinstance(uuid, str) or not uuid or layer.fields().indexOf("fiberq_uuid") == -1:
+        return op.feature_id
+    if op.feature_id is not None:
+        there = layer.getFeature(op.feature_id)
+        if there.isValid() and there["fiberq_uuid"] == uuid:
+            return op.feature_id
+    return _fid_of_uuid(layer, attributes)
+
+
+def _fid_of_uuid(layer, attributes):
+    """The fid of the one feature of ``layer`` whose ``fiberq_uuid`` is the recorded one, or None (WP5-FU-11).
+
+    None when the record has no uuid, the layer no such column, or the uuid
+    names no feature or more than one: the caller then looks the feature up as
+    it did before identities existed.
+    """
+    uuid = attributes.get("fiberq_uuid")
+    if not isinstance(uuid, str) or not uuid or layer.fields().indexOf("fiberq_uuid") == -1:
+        return None
+    request = (QgsFeatureRequest()
+               .setFilterExpression(QgsExpression.createFieldEqualityExpression("fiberq_uuid", uuid))
+               .setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes().setLimit(2))
+    fids = [feature.id() for feature in layer.getFeatures(request)]
+    return fids[0] if len(fids) == 1 else None
 
 
 def _newest_match_near(layer, target_geom):

@@ -15,9 +15,15 @@ provider other than memory or a GeoPackage -- it scans, as before.
 That makes the answer the scan's in every state, including the ones the
 design review found where the scan's answer is not the new feature: a far
 one-vertex line, which GEOS measures as -1 from everything, added after the
-target; a multipart whose only part has one vertex, measured as 0.0; an undo
-of a delete, which a GeoPackage re-adds at its OLD fid. The scan's answer is
-kept there too, whatever it is: changing it is not a performance change.
+target; a multipart whose only part has one vertex, measured as 0.0. Those
+answers are kept for a feature that reaches ``record_add`` with a temporary
+id and no ``fiberq_uuid``: changing them is not a performance change.
+
+WP5-FU-11 took the lookup out of the paths where its answer was another
+feature. A target still in an open edit session is recorded by its temporary
+id, an undo of a delete records the fid its commit put the row back under,
+and the plugin's own placements arrive carrying their saved fid
+(``utils.errors.commit_and_take_ids``, tested in ``test_undo_add_identity.py``).
 
 **Counted, not timed**, as branch 11 did. On a GeoPackage the two reads are
 the R-tree and the primary key. A memory layer has neither index in v1.6.0
@@ -265,44 +271,43 @@ def test_coincident_features_record_the_newer(project, tmp_path, manager, storag
 
 
 @pytest.mark.parametrize("storage", STORAGES)
-def test_a_target_still_in_the_edit_buffer_is_looked_up_as_before(project, tmp_path, manager, storage):
-    """A session the user owns is not committed: the target keeps a temporary id, the lowest."""
+def test_a_target_still_in_the_edit_buffer_is_recorded_by_its_temporary_id(project, tmp_path, manager, storage):
+    """WP5-FU-11. A session the user owns is not committed: the target keeps a temporary id, the lowest, so the
+    scan took any saved row within 1 mm for it -- here a one-vertex line, which GEOS measures as -1 from
+    everything -- and FiberQ Undo deleted that row. The temporary id names the target while the session is open."""
     layer = _layer(project, tmp_path, storage)
     _commit(layer, ("MultiLineString ((0 0, 10 0))", "saved"), ("LineString (9000 9000)", "degenerate"))
     assert layer.startEditing()
     target = _feature(layer, "MultiLineString ((20 0, 30 0))", "buffered")
     assert layer.addFeature(target)
     try:
-        fid, name = _recorded(manager, layer, target)
-        assert fid == _scan(layer, target.geometry().asWkt())
-        assert name == "degenerate", "premise: the scan reads through the buffer and finds the newer row"
+        assert _named(layer, _scan(layer, target.geometry().asWkt())) == "degenerate", (
+            "premise: the scan reads through the buffer and finds the newer row")
+        assert _recorded(manager, layer, target) == (target.id(), "buffered")
     finally:
         layer.rollBack()
 
 
 @pytest.mark.parametrize("storage", STORAGES)
-def test_a_layer_whose_rows_are_all_in_the_edit_buffer_is_looked_up_as_before(
+def test_a_layer_whose_rows_are_all_in_the_edit_buffer_records_the_target_by_its_temporary_id(
         project, tmp_path, manager, storage):
-    """No saved row to compare with: only the scan knows which buffered id is the higher.
-
-    A GeoPackage's buffered adds have no ``fid`` value yet, so a query on that
-    column cannot see them; this is why a layer being edited is scanned.
-    """
+    """WP5-FU-11. No saved row at all: the scan kept the higher temporary id, the degenerate row added first."""
     layer = _layer(project, tmp_path, storage)
     assert layer.startEditing()
     degenerate = _feature(layer, "LineString (9000 9000)", "degenerate")
     target = _feature(layer, "MultiLineString ((20 0, 30 0))", "buffered")
     assert layer.addFeature(degenerate) and layer.addFeature(target)
     try:
-        fid, name = _recorded(manager, layer, target)
-        assert fid == _scan(layer, target.geometry().asWkt())
-        assert name == "degenerate", "premise: the scan keeps the higher temporary id"
+        assert _named(layer, _scan(layer, target.geometry().asWkt())) == "degenerate", (
+            "premise: the scan keeps the higher temporary id")
+        assert _recorded(manager, layer, target) == (target.id(), "buffered")
     finally:
         layer.rollBack()
 
 
-def test_undoing_a_delete_on_a_geopackage_records_the_scans_answer(project, tmp_path, manager):
-    """The re-added row keeps its OLD fid, so it is not the newest; the scan's answer stands."""
+def test_undoing_a_delete_on_a_geopackage_records_the_row_it_put_back(project, tmp_path, manager):
+    """WP5-FU-11. The re-added row keeps its OLD fid, so it is not the newest, and the scan took the newer row
+    within 1 mm for it (a redo then deleted that row). The commit says which fid the row went back to."""
     layer = _layer(project, tmp_path, "gpkg")
     _commit(layer, ("MultiLineString ((0 0, 10 0))", "deleted"), ("MultiLineString ((20 0, 30 0))", "kept"),
             ("LineString (9000 9000)", "degenerate"))
@@ -313,8 +318,10 @@ def test_undoing_a_delete_on_a_geopackage_records_the_scans_answer(project, tmp_
     assert layer.commitChanges()
     assert manager.undo() is True
     redo = manager._redo_stack[-1]
-    assert redo.feature_id == _scan(layer, redo.geometry_wkt)
-    assert _named(layer, redo.feature_id) == "degenerate", "premise: the scan's answer is the newer row"
+    assert _named(layer, _scan(layer, redo.geometry_wkt)) == "degenerate", "premise: the scan's answer is the newer row"
+    assert (redo.feature_id, _named(layer, redo.feature_id)) == (victim.id(), "deleted")
+    assert manager.redo() is True
+    assert sorted(f["name"] for f in layer.getFeatures()) == ["degenerate", "kept"]
 
 
 @pytest.mark.parametrize("storage", STORAGES)

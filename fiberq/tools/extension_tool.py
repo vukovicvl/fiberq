@@ -27,6 +27,7 @@ from ..utils.legacy_bridge import (
     NASTAVAK_DEF,
     _apply_fixed_text_label,
     _map_icon_path,
+    find_layer_like,
 )
 
 # Phase 5.2: Logging
@@ -130,24 +131,17 @@ class ExtensionTool(QgsMapToolEmitPoint):
             self.snapper.clear()
             return
 
-        # Find existing Joint Closures layer (supports old name "Nastavci")
-        nastavak_layer = None
-        target_names = {
-            NASTAVAK_DEF.get("name", "Joint Closures"),
-            "Nastavci",
-        }
-        for lyr in QgsProject.instance().mapLayers().values():
-            if (
-                isinstance(lyr, QgsVectorLayer)
-                and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry  # noqa: W503
-                and lyr.name() in target_names  # noqa: W503
-            ):
-                nastavak_layer = lyr
-                self._apply_joint_closure_aliases(nastavak_layer)
-                # Phase 0.1: Ensure UUID field exists. False where it cannot be
-                # added (reason logged); the closure is then placed without an ID.
-                ensure_uuid_field(nastavak_layer)
-                break
+        # Find existing Joint Closures layer, also under its old name "Nastavci",
+        # as find_layer_like ranks them (WP5-FU-37): a project saved after that
+        # defect keeps an empty memory "Joint Closures" beside its "Nastavci",
+        # and the closure goes into the layer saved in the file.
+        nastavak_layer = find_layer_like(NASTAVAK_DEF.get("name", "Joint Closures"),
+                                         QgsWkbTypes.GeometryType.PointGeometry)
+        if nastavak_layer is not None:
+            self._apply_joint_closure_aliases(nastavak_layer)
+            # Phase 0.1: Ensure UUID field exists. False where it cannot be
+            # added (reason logged); the closure is then placed without an ID.
+            ensure_uuid_field(nastavak_layer)
 
         # 2) If doesn't exist – create new
         if nastavak_layer is None:

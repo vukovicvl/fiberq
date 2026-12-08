@@ -250,10 +250,16 @@ importing an interchange bundle does.)
 | slack_m | double | m | | Slack [m] |
 | total_len_m | double | m | | Total length [m] |
 | fibers_per_tube | int | | fiber-schema (interchange) | Fibers per tube |
-| total_fibers | int | | fiber-schema (interchange) | Total fibers |
+| total_fibers | int | | fiber-schema (interchange); broj_cevcica × fibers_per_tube, else broj_vlakana (see below) | Total fibers |
 | color_standard | text | | fiber-schema (interchange), e.g. TIA-598-C | Color standard |
 | branch_index | int | | on demand: created the first time a cable is branched | — |
 | fiberq_uuid | text | | identity | FiberQ UUID |
+
+`total_fibers` is `broj_cevcica` × `fibers_per_tube` when that product is above 0,
+otherwise Number of fibers (`broj_vlakana`), which is what Lay cable stores from 1.8.0.
+In every row, 0 or NULL means "not given: use `broj_vlakana`". Until 1.8.0 Lay cable
+stored the product alone, so rows written before 1.8.0 hold 0 where Fibers per tube was
+left at 0, and FiberQ leaves such rows as they are.
 
 ### Fiber break
 Point. Legacy name `Prekid vlakna`.

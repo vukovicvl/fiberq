@@ -21,7 +21,7 @@ from ..core.slack_manager import slack_operation
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
 # Phase 5.2: Logging
-from ..utils.errors import OperationErrors, check_commit, describe
+from ..utils.errors import OperationErrors, commit_and_take_ids, describe
 from ..utils.geometry import (
     has_a_one_vertex_part as _has_a_one_vertex_part,
     has_an_arc_without_a_circle as _has_an_arc_without_a_circle,
@@ -433,7 +433,9 @@ class SlackPlaceTool(QgsMapTool):
             errors.add(vl.name(), QCoreApplication.translate(
                 'FiberQSlack', "the slack point was rejected by the layer"))
             return
-        if not check_commit(vl, errors):
+        # WP5-FU-11: f comes back carrying the fid it was saved under, which
+        # the undo record keeps instead of looking the slack up by its point.
+        if not commit_and_take_ids(vl, [f], errors):
             return
         vl.triggerRepaint()
 

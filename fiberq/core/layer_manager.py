@@ -189,15 +189,12 @@ def _ensure_element_layer_with_style(plugin, layer_name: str):
     Returns:
         QgsVectorLayer: The element layer
     """
-    # Find existing layer
-    elem_layer = None
-    for lyr in QgsProject.instance().mapLayers().values():
-        try:
-            if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and lyr.name() == layer_name:
-                elem_layer = lyr
-                break
-        except Exception as e:
-            logger.debug(f"Error in element layer creation: {e}")
+    # Find existing layer: this name, or a name the schema takes for it
+    # ("Nastavci", "Patch Panel"), as a point layer (WP5-FU-37). Change element
+    # type moves the element into what this returns, so a layer missed here is
+    # a memory layer the element leaves the project's file for.
+    from ..utils.legacy_bridge import find_layer_like
+    elem_layer = find_layer_like(layer_name, QgsWkbTypes.GeometryType.PointGeometry)
 
     if elem_layer is None:
         # Create new layer
@@ -432,25 +429,19 @@ def _ensure_region_layer(core):
     try:
         proj = QgsProject.instance()
 
-        # Find existing layer ('Rejon' or 'Service Area')
-        for lyr in proj.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry  # noqa: W503
-                    and lyr.name() in ('Rejon', 'Service Area')  # noqa: W503
-                ):
-                    # Rename old 'Rejon' to 'Service Area'
-                    if lyr.name() == 'Rejon':
-                        try:
-                            lyr.setName('Service Area')
-                        except Exception as e:
-                            logger.debug(f"Error in _ensure_region_layer: {e}")
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Skipping layer while locating region layer: {e}")
-                continue
+        # Find existing layer: 'Service Area', or a name the schema takes for
+        # it ('Service area', 'Rejon'), as a polygon layer (WP5-FU-37)
+        from ..utils.legacy_bridge import find_layer_like
+        lyr = find_layer_like('Service Area', QgsWkbTypes.GeometryType.PolygonGeometry)
+        if lyr is not None:
+            # Rename old 'Rejon' to 'Service Area'
+            if lyr.name() == 'Rejon':
+                try:
+                    lyr.setName('Service Area')
+                except Exception as e:
+                    logger.debug(f"Error in _ensure_region_layer: {e}")
+            ensure_uuid_field(lyr)
+            return lyr
 
         # Create new layer
         crs = proj.crs().authid() if proj and proj.crs().isValid() else 'EPSG:3857'
@@ -700,25 +691,15 @@ def _ensure_objects_layer(core):
     try:
         prj = QgsProject.instance()
 
-        # Find existing layer ('Objekti' or 'Objects')
-        for lyr in prj.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.wkbType() in (  # noqa: W503
-                        QgsWkbTypes.Type.Polygon,
-                        QgsWkbTypes.Type.MultiPolygon,
-                        QgsWkbTypes.Type.PolygonZM,
-                        QgsWkbTypes.Type.MultiPolygonZM,
-                    )
-                    and lyr.name() in ("Objekti", "Objects")  # noqa: W503
-                ):
-                    _apply_objects_field_aliases(lyr)
-                    _set_objects_layer_alias(lyr)
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Error in _ensure_objects_layer: {e}")
+        # Find existing layer: 'Objects', or a name the schema takes for it
+        # ('Objekti'), with polygons of any kind (WP5-FU-37)
+        from ..utils.legacy_bridge import find_layer_like
+        lyr = find_layer_like("Objects", QgsWkbTypes.GeometryType.PolygonGeometry)
+        if lyr is not None:
+            _apply_objects_field_aliases(lyr)
+            _set_objects_layer_alias(lyr)
+            ensure_uuid_field(lyr)
+            return lyr
 
         # Create new layer
         crs = core.iface.mapCanvas().mapSettings().destinationCrs().authid()

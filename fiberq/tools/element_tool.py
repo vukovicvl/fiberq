@@ -21,6 +21,7 @@ from qgis.gui import QgsMapToolEmitPoint, QgsVertexMarker, QgsMapToolIdentify
 from .base import (
     PlacementSnapper, SNAP_CABLE_LAYERS, SNAP_NODE_LAYERS, SNAP_ROUTE_LAYERS,
 )
+from ..models.schema import canonical_layer_name
 
 # Import from legacy bridge for compatibility
 from ..utils.legacy_bridge import (
@@ -30,6 +31,8 @@ from ..utils.legacy_bridge import (
     _apply_fixed_text_label,
     _default_fields_for,
     _normalize_name,
+    find_layer_like,
+    is_name_like,
 )
 
 # Import element dialog
@@ -119,15 +122,10 @@ class PlaceElementTool(QgsMapToolEmitPoint):
         # no mouse move before it place on whatever was hovered over last.
         final_point, _match = self.snapper.snap(event)
 
-        # Pre-placement dialog (dynamic attributes)
-        existing_layer = None
-        try:
-            for lyr in QgsProject.instance().mapLayers().values():
-                if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and lyr.name() == self.target_layer_name:
-                    existing_layer = lyr
-                    break
-        except Exception:
-            existing_layer = None
+        # Pre-placement dialog (dynamic attributes). The layer is found as the
+        # ensure functions find it: this name, or a name the schema takes for
+        # it, such as "Patch Panel" for Patch panel (WP5-FU-37).
+        existing_layer = find_layer_like(self.target_layer_name, QgsWkbTypes.GeometryType.PointGeometry)
 
         # If target is 'Prekid', automatically set name without dialog
         if 'prekid' in self.target_layer_name.lower():
@@ -148,11 +146,7 @@ class PlaceElementTool(QgsMapToolEmitPoint):
             return
 
         # Find or create layer
-        elem_layer = None
-        for lyr in QgsProject.instance().mapLayers().values():
-            if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and lyr.name() == self.target_layer_name:
-                elem_layer = lyr
-                break
+        elem_layer = find_layer_like(self.target_layer_name, QgsWkbTypes.GeometryType.PointGeometry)
 
         if elem_layer is None:
             crs = self.canvas.mapSettings().destinationCrs().authid()
@@ -380,8 +374,10 @@ class ChangeElementTypeTool(QgsMapToolIdentify):
 
             name = (lyr.name() or "").strip()
 
-            # English names (Placing elements)
-            if name in self._element_names():
+            # English names (Placing elements), or a name the schema takes for
+            # one of them, such as "Patch Panel", where find_layer_like puts a
+            # new element (WP5-FU-37)
+            if is_name_like(name, self._element_names()):
                 return True
 
             # Legacy Serbian names for old projects
@@ -424,6 +420,11 @@ class ChangeElementTypeTool(QgsMapToolIdentify):
             current = hit_layer.name()
         except Exception:
             current = ""
+        # An element in "Patch Panel" or "Nastavci" is of the type the schema
+        # takes that name for: offered first, and OK on it changes nothing, as
+        # on an element in a layer of the type's own name (WP5-FU-37)
+        if current not in names and canonical_layer_name(current) in names:
+            current = canonical_layer_name(current)
         try:
             new_name, ok = QInputDialog.getItem(
                 self.iface.mainWindow(), "Change element type", "New type:",

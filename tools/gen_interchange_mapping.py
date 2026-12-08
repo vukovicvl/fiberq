@@ -44,6 +44,16 @@ ROSTER_TITLES = [
 TYPE_NAMES = {"text": "text", "int": "integer", "double": "real",
               "enum": "text (domain)", "year": "integer", "bool": "boolean"}
 
+#: What a field's type, units and vocabulary cannot say: (roster, stored key) -> the
+#: note its row carries. Total fibers follows schema.total_fibers_of (WP5-FU-57).
+FIELD_NOTES = {
+    ("cable", "total_fibers"): (
+        "`tube_count` × `fibers_per_tube` when that product is above 0, otherwise "
+        "`fiber_count` (`broj_vlakana`); in every row, 0 or NULL means not given: use "
+        "`fiber_count` (rows written before 1.8.0 hold 0 where `fibers_per_tube` was "
+        "left at 0)"),
+}
+
 
 def roster_of(layer_name):
     fq_type, _p = ic.type_for_layer(layer_name)
@@ -68,6 +78,10 @@ def types_for_roster(roster):
 
 
 facts = field_facts()
+unmapped = sorted(f"{roster}.{stored}" for roster, stored in FIELD_NOTES
+                  if stored not in fm.ROSTERS.get(roster, {}))
+if unmapped:
+    raise SystemExit(f"FIELD_NOTES names fields no roster maps: {unmapped}")
 out = []
 w = out.append
 
@@ -168,6 +182,8 @@ for roster, title in ROSTER_TITLES:
         elif options:
             notes.append("one of " + ", ".join(f"`{o}`" for o in options)
                          + " (stored and carried as-is)")
+        if (roster, stored) in FIELD_NOTES:
+            notes.append(FIELD_NOTES[(roster, stored)])
         if stored == canonical:
             notes.append("same name on both sides")
         w(f"| `{canonical}` | `{stored}` | {TYPE_NAMES.get(ftype, ftype)} | "

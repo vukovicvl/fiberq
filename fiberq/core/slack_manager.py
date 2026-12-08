@@ -36,7 +36,7 @@ from ..i18n import safe_format
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
 # Phase 5.2: Logging
-from ..utils.errors import OperationErrors, check_commit, describe
+from ..utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe
 from ..utils.geopackage import database_answers_writes
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
@@ -548,7 +548,8 @@ class SlackManager:
             errors.add(vl.name(), QCoreApplication.translate(
                 'FiberQSlack', "the slack point was rejected by the layer"))
             return False
-        if not check_commit(vl, errors):
+        # WP5-FU-11: f comes back carrying the fid it was saved under.
+        if not commit_and_take_ids(vl, [f], errors):
             return False
 
         self._record_slack_undo(vl, f, errors)
@@ -688,7 +689,8 @@ class SlackManager:
         4.2.3), and the session held nothing else. Each is checked against its
         slack -- the same uuid, or the same point on a layer without a uuid
         column -- and a list that does not match changes nothing: the slacks
-        keep their temporary ids and ``record_add`` finds each by its point.
+        keep their temporary ids, and ``record_add`` finds each by its
+        ``fiberq_uuid``, or by its point on a layer without one.
         """
         if len(saved) != len(slacks):
             return

@@ -392,3 +392,67 @@ def test_the_network_graph_still_reads_a_plain_route(project):
 
     assert len(segments) == 2
     assert len(key_to_point) == 3
+
+
+# ---------------------------------------------------------------------------
+# Total fibers (WP5-FU-57)
+# ---------------------------------------------------------------------------
+
+def test_total_fibers_falls_back_to_the_number_of_fibers_and_travels_in_a_bundle(
+        project, monkeypatch, said, tmp_path):
+    """WP5-FU-57. A 12-fibre cable laid with Fibers per tube left at 0 was stored, and exported, with Total fibers
+    0: lay cable wrote tubes x fibers per tube alone. Now it stores Number of fibers, 12, and the bundle carries it
+    there and back. A cable already stored with 0 is left as it was, in the project and in the bundle: the fix
+    changes what is written, not what is there."""
+    from fiberq.core.interchange_bundle import InterchangeBundleWriter
+    from fiberq.core.interchange_import import InterchangeBundleReader
+    import fiberq.dialogs.cable_dialog as cable_dialog
+
+    class DefaultsPicker:
+        """What v1.7.0's picker answered for a 12-fibre cable with the defaults: one tube estimated, 0 per tube."""
+        def __init__(self, *a, **k):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        @staticmethod
+        def values():
+            return dict(PICKED, broj_cevcica=1, broj_vlakana=12, fibers_per_tube=0, total_fibers=0)
+
+    monkeypatch.setattr(cable_dialog, "CablePickerDialog", DefaultsPicker)
+    cables = _cables_layer(project)
+    _routes_and_poles(project, ["LineString (0 0, 10 0, 20 0)"])
+    _manager().lay_cable()
+    assert cables.featureCount() == 1, said
+    laid = next(cables.getFeatures())
+    assert (laid["broj_vlakana"], laid["fibers_per_tube"], laid["total_fibers"]) == (12, 0, 12)
+
+    old = QgsFeature(cables.fields())
+    old.setGeometry(QgsGeometry.fromWkt("LineString (0 5, 20 5)"))
+    for name, value in (("naziv", "C-old"), ("broj_vlakana", 12), ("fibers_per_tube", 0), ("total_fibers", 0),
+                        ("fiberq_uuid", "u-old")):
+        old[name] = value
+    assert cables.dataProvider().addFeatures([old])[0]
+
+    path = str(tmp_path / "bundle.gpkg")
+    written = InterchangeBundleWriter(project).write(path)
+    assert written.ok, written.errors
+    con = sqlite3.connect(path)
+    try:
+        rows = {name: (count, total) for name, count, total in con.execute(
+            'SELECT name, fiber_count, total_fibers FROM "Underground cables"')}
+    finally:
+        con.close()
+    assert rows == {"C-new": (12, 12), "C-old": (12, 0)}
+
+    target = QgsProject()
+    try:
+        read = InterchangeBundleReader(target).read(path)
+        assert read.ok, read.errors
+        back = {f["naziv"]: (f["broj_vlakana"], f["total_fibers"])
+                for layer in target.mapLayers().values() if layer.name() == "Underground cables"
+                for f in layer.getFeatures()}
+        assert back == {"C-new": (12, 12), "C-old": (12, 0)}
+    finally:
+        target.clear()

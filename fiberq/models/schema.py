@@ -593,3 +593,25 @@ def get_layer_schema(name: str) -> Optional[LayerSchema]:
 def is_element_layer(name: str) -> bool:
     """True if ``name`` is one of the shared-roster point-element layers."""
     return name in ELEMENT_LAYER_NAMES
+
+
+def _count(value) -> int:
+    """``value`` as a count: a whole number of 0 or more, and 0 for NULL or anything unreadable."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if number > 0 else 0
+
+
+def total_fibers_of(tubes, fibers_per_tube, fiber_count) -> int:
+    """A cable's Total fibers (``total_fibers``): tubes x fibers per tube, or Number of fibers.
+
+    WP5-FU-57. Lay cable stored tubes x fibers per tube alone, so a cable laid
+    with Fibers per tube left at its default 0 was stored, and exported, with
+    Total fibers 0 beside a right Number of fibers (``broj_vlakana``). The
+    product stands when it is above 0; otherwise Number of fibers does. NULL,
+    negative or unreadable inputs count as 0, so the answer is never negative.
+    """
+    product = _count(tubes) * _count(fibers_per_tube)
+    return product if product > 0 else _count(fiber_count)

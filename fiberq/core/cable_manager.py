@@ -41,7 +41,8 @@ from qgis.core import (
 # Phase 5.2: Logging
 from . import interchange_fields as fm
 from ..i18n import safe_format
-from ..utils.errors import OperationErrors, add_columns, check_commit, describe
+from ..models.schema import total_fibers_of
+from ..utils.errors import OperationErrors, add_columns, check_commit, commit_and_take_ids, describe
 from ..utils.geometry import line_parts
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
@@ -683,12 +684,16 @@ class CableManager:
         """
         from ..dialogs.cable_dialog import CablePickerDialog
         from ..models.element_defs import NASTAVAK_DEF, ELEMENT_DEFS
+        from ..utils.legacy_bridge import is_name_like
 
-        # Collect selections from all element layers (+ Poles + Manholes)
+        # Collect selections from all element layers (+ Poles + Manholes), also
+        # under a name the schema takes for one of them, such as "Patch Panel"
+        # or "Nastavci", where find_layer_like puts a new element (WP5-FU-37)
         relevant_names = [NASTAVAK_DEF['name']] + [d['name'] for d in ELEMENT_DEFS] + ['Poles', 'Stubovi', 'OKNA', 'Manholes']
         selected = []
         for lyr in QgsProject.instance().mapLayers().values():
-            if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and lyr.name() in relevant_names:
+            is_point = isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry
+            if is_point and is_name_like(lyr.name(), relevant_names):
                 feats = lyr.selectedFeatures()
                 for f in feats:
                     selected.append((lyr, f))
@@ -767,7 +772,9 @@ class CableManager:
         konstr_bez_metalnih = vals["konstr_bez_metalnih"]
         # Phase 0.3: Fiber schema for FiberQ Designer
         fibers_per_tube = vals.get("fibers_per_tube", 0)
-        total_fibers = vals.get("total_fibers", 0)
+        # WP5-FU-57: tubes x fibers per tube, or Number of fibers when that is
+        # 0, whatever the picker computed (the rule is the schema's).
+        total_fibers = total_fibers_of(broj_cevcica, fibers_per_tube, broj_vlakana)
         color_standard = vals.get("color_standard", "")
 
         # Select cable layer
@@ -1059,7 +1066,10 @@ class CableManager:
                 if not was_editing:
                     cables_layer.rollBack()
                 return
-            if not was_editing and not check_commit(cables_layer, errors):
+            # WP5-FU-11: feat comes back carrying the fid it was saved under.
+            # In the user's own session it keeps its id there, which names it
+            # for the undo record until that session is saved.
+            if not was_editing and not commit_and_take_ids(cables_layer, [feat], errors):
                 return
             cables_layer.updateExtents()
             cables_layer.triggerRepaint()

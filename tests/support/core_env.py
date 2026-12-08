@@ -391,10 +391,10 @@ def wired_plugin(iface):
 def patch_cable_picker(monkeypatch, values):
     """Replace the cable picker with one that is accepted at once and answers ``values``; return its class.
 
-    Lay cable imports ``CablePickerDialog`` from ``fiberq.dialogs.cable_dialog`` when it runs
-    (``cable_manager.py:684``), so the class is replaced on that module. The stand-in takes any arguments, its
-    ``exec()`` returns ``QDialog.DialogCode.Accepted`` and its ``values()`` a copy of ``values``. ``monkeypatch`` is
-    pytest's fixture or a ``pytest.MonkeyPatch.context()``.
+    Lay cable imports ``CablePickerDialog`` from ``fiberq.dialogs.cable_dialog`` when it runs (``lay_cable`` imports
+    ``CablePickerDialog`` inside the function), so the class is replaced on that module. The stand-in takes any
+    arguments, its ``exec()`` returns ``QDialog.DialogCode.Accepted`` and its ``values()`` a copy of ``values``.
+    ``monkeypatch`` is pytest's fixture or a ``pytest.MonkeyPatch.context()``.
     """
     from fiberq.dialogs import cable_dialog
 
