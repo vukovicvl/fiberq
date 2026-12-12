@@ -15,7 +15,6 @@ from ..utils.compat import FieldType, geometries_equal, new_field
 from qgis.PyQt.QtWidgets import QDialog, QMessageBox
 
 from qgis.core import (
-    Qgis,
     QgsProject,
     QgsVectorLayer,
     QgsExpression,
@@ -36,6 +35,7 @@ from ..i18n import safe_format
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
 # Phase 5.2: Logging
+from ..utils.commit_window import plain_edit_mode
 from ..utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe
 from ..utils.geopackage import database_answers_writes
 from ..utils.logger import get_logger
@@ -83,10 +83,7 @@ def _plain_edit_mode() -> bool:
     many there: measured on 3.22.16, 3.44.15 and 4.2.3 in the design review,
     the per-slack commits saved other layers' edits as they went.
     """
-    project = QgsProject.instance()
-    if hasattr(project, "transactionMode"):
-        return project.transactionMode() == Qgis.TransactionMode.Disabled
-    return not project.autoTransaction()
+    return plain_edit_mode(QgsProject.instance())
 
 
 def _saves_all_or_nothing(layer) -> bool:

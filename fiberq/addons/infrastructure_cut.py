@@ -22,6 +22,7 @@ from qgis.gui import QgsMapTool, QgsVertexMarker
 # Phase 5.3: Logging
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
+from ..utils.uuid_utils import bind_carriers
 logger = get_logger(__name__)
 
 
@@ -319,9 +320,12 @@ class InfrastructureCutTool(QgsMapTool):
             layer.startEditing()
         layer.beginEditCommand("Infrastructure cut")
         ok = layer.deleteFeature(feat.id())
-        ok = ok and layer.addFeatures([f1, f2])
+        # One add each, so each half learns its id: both wait in the open
+        # session, each carrying its FiberQ ID (utils/uuid_utils.py).
+        ok = ok and layer.addFeature(f1) and layer.addFeature(f2)
         if ok:
             layer.endEditCommand()
+            bind_carriers(layer, [f1, f2])
             layer.triggerRepaint()
             return True
         else:

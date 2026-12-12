@@ -124,14 +124,24 @@ Rules:
 - assigned **once**, when the object is first created, by whichever tool created it;
 - **never** regenerated — a tool that reassigns identities breaks every relation in the
   bundle and fails conformance;
-- splitting one object into two produces **two new** identities, and the original is
-  gone. Merging produces one new identity;
+- splitting one object into two leaves each part with an identity of its own. One part
+  may keep the original's, and then only the other gets a new one; two parts never share
+  one. Merging produces one new identity;
 - relations reference objects **by `fiberq_uuid` only**, never by row id, feature id, or
   layer name — those are local to a file and do not survive a round trip.
 
+A reader that compares two bundles cannot tell a split from an edit by identity alone:
+the part that kept the identity appears as changed, the other as added.
+
 Inside the plugin, validation rule **B4** reports a feature whose `fiberq_uuid` is
 missing or shared with another. It does not block an export, so a bundle written from a
-project B4 flags carries the same fault.
+project B4 flags carries the same fault. From FiberQ 1.8.0 the export says how many
+identities are shared and leaves out the `fq_relation_member` and `fq_path_stop` rows
+that name a feature holding one, since a reader could not tell which feature they mean.
+Two exported features holding one identity count wherever each was stored: the bundle
+is one data source. The import attaches no relation member or path stop to an identity
+it adds more than once, to one layer or to several: it says so, and keeps them as
+references it could not resolve, written out again with the next bundle.
 
 ## 5. Coordinates and measurement
 

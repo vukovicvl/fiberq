@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from qgis import core as qgis_core
 from qgis.core import (
-    Qgis, QgsAnnotationLayer, QgsProject, QgsVectorLayer, QgsVectorFileWriter,
+    Qgis, QgsAnnotationLayer, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsVectorFileWriter,
     QgsCoordinateTransformContext, QgsCoordinateReferenceSystem,
     QgsMapLayerStyle, QgsMessageLog,
 )
@@ -455,6 +455,40 @@ def _writer_result(result):
     if isinstance(result, tuple):
         return result[0], (result[1] if len(result) > 1 else "")
     return result, ""
+
+
+def _written_as_read(layer, fids):
+    """False where QGIS's writer may give the features of ``layer`` other fids than ``fids`` (ExportManager._repoint).
+
+    A GeoPackage layer's fids may have gaps: the move keeps them when the layer
+    reads the same fids after it. The memory, OGR and SpatiaLite providers hand
+    the features out by fid, and the writer numbers them from 1 in that order,
+    so their fids must run from 1 without a gap; every other provider fails. The
+    writer also takes an integer column named fid, in upper or lower case, for
+    the fids, so a layer with such a column other than its own key passes only
+    where each feature holds its own fid there, or none: only such a layer pays
+    a read of the column (no geometry, that column only). The writer gives a
+    feature with none, as one added after a copy out of a GeoPackage leaves it,
+    the next fid: its own where the fids run from 1 without a gap, and in a
+    GeoPackage layer the fids after the move decide.
+    """
+    provider = layer.dataProvider()
+    if provider is None:
+        return False
+    kind = layer.providerType()
+    gpkg = kind == "ogr" and provider.storageType() == "GPKG"
+    if not gpkg and (kind not in ("memory", "ogr", "spatialite") or fids != list(range(1, len(fids) + 1))):
+        return False
+    column = next((i for i, field in enumerate(layer.fields()) if field.name().lower() == "fid"), -1)
+    if column < 0 or column in provider.pkAttributeIndexes():
+        return True
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([column])
+    for feature in layer.getFeatures(request):
+        value = feature.attribute(column)
+        # Empty (None, or a null QVariant): the writer gives such a feature the next fid.
+        if not (value is None or (hasattr(value, "isNull") and value.isNull())) and value != feature.id():
+            return False
+    return True
 
 
 class ExportManager:
@@ -1034,7 +1068,36 @@ class ExportManager:
         cannot open leaves the layer **invalid and silent**, which is why the
         validity check below is the whole point of this method rather than an
         afterthought.
+
+        Once the move took, with the layer under its id in the project, FiberQ
+        Undo is told (``FiberQUndoManager.moved_into_geopackage``) when one of
+        its operations names the layer (``FiberQUndoManager.names``), and only
+        then are the layer's fids read, before the move and after it: the places
+        recorded in the layer last as places in a GeoPackage layer do where the
+        fids show that the move kept them and the layer held the place's fid at
+        the move, and name nothing elsewhere. Kept means
+        (:func:`_written_as_read`): a GeoPackage layer, or the memory, OGR or
+        SpatiaLite provider with fids from 1 without a gap, read the layer
+        before the move, each feature held its own fid, or none, in a column
+        named fid other than the layer's key, where there is one, and the layer
+        under its id reads the same fids after the move, whether setDataSource
+        kept the layer object or it was built again from the GeoPackage. QGIS's
+        writer numbers the features from 1 in the order the layer hands them
+        out, which those three providers do by fid, except an OGR file whose
+        features carry ids of their own in another order, such as a GeoJSON file
+        written elsewhere, until QGIS saves an edit to it, and takes a column
+        named fid, as a GeoPackage table's key usually is, for the fids. The
+        mark FiberQ Undo looks for is the one the layer carried before the move,
+        read first with the fids.
         """
+        layer_id = layer.id()
+        undo = getattr(self.plugin, "undo_manager", None)
+        if undo is not None and not undo.names(layer_id):
+            undo = None
+        if undo is not None:
+            mark = undo.mark_of(layer)
+            fids = sorted(layer.allFeatureIds())
+            numbered = _written_as_read(layer, fids)
         try:
             layer.setDataSource(uri, layer.name(), "ogr")
         except (AttributeError, RuntimeError) as exc:
@@ -1045,6 +1108,9 @@ class ExportManager:
                 return False
         else:
             self._save_style(layer, errors)
+        moved = project.mapLayer(layer_id) if undo is not None else None
+        if moved is not None:
+            undo.moved_into_geopackage(layer_id, mark, numbered and sorted(moved.allFeatureIds()) == fids, set(fids))
         return True
 
     def _replace_with_fresh_layer(self, layer, project, uri, errors):
@@ -1461,9 +1527,12 @@ def save_all_layers_to_gpkg(iface, plugin=None):
     em.save_all_layers_to_gpkg()
 
 
-def export_one_layer_to_gpkg(layer, gpkg_path, iface, errors=None, table=None, replacing=False):
-    """Export one layer to GeoPackage (standalone function)."""
-    em = ExportManager(iface)
+def export_one_layer_to_gpkg(layer, gpkg_path, iface, errors=None, table=None, replacing=False, plugin=None):
+    """Export one layer to GeoPackage (standalone function).
+
+    ``plugin`` is how FiberQ Undo learns that the layer moved (``_repoint``).
+    """
+    em = ExportManager(iface, plugin)
     return em.export_one_layer_to_gpkg(layer, gpkg_path, errors, table, replacing)
 
 
@@ -1480,14 +1549,15 @@ def plan_gpkg_tables(layers, gpkg_path, iface, title, heading=GPKG_EXPORT):
     return em._plan(QgsProject.instance(), layers, gpkg_path, title, ["layer"] * len(layers), heading)
 
 
-def export_planned_layers(layers, gpkg_path, iface, errors, plan):
+def export_planned_layers(layers, gpkg_path, iface, errors, plan, plugin=None):
     """Write auto-save's ``layers`` where ``plan`` puts them; the indexes of the layers saved.
 
     Each as :func:`export_one_layer_to_gpkg` writes one, under the plan's
     name for it, as Save all does (see there why a name is not looked up
-    again before each write).
+    again before each write). ``plugin`` is how FiberQ Undo learns that the
+    layers moved (``_repoint``).
     """
-    em = ExportManager(iface)
+    em = ExportManager(iface, plugin)
     saved = set()
     for index, layer in enumerate(layers):
         table = plan.tables[index]

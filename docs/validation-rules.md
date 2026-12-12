@@ -142,10 +142,59 @@ that no two share it.
 
 **Typical causes:** features copied and pasted (which duplicates the id); features
 created by another tool that does not know about the field; a project older than
-the identity migration that has not been opened and migrated yet.
+the identity migration that has not been opened and migrated yet. From FiberQ 1.8.0
+a feature pasted, split or added with QGIS's own tools gets an id of its own when
+its layer is saved, so duplicates come from copies made before that, from a project
+that uses buffered transaction groups (Project Properties → Data Sources), where
+nothing runs at the save, or from a paste into a layer stored elsewhere than the
+original when the project also holds the original's layer in a second data source
+under the same FiberQ name, as the Preview Map's database copy of the layers is.
+FiberQ gives a feature a new id only when it can tell which feature is the
+original; when it cannot, it leaves the id on all of them and this rule reports
+them. So these causes remain:
+
+- two or more features added in the session hold one id and none of them can be
+  named as the original: for example two pastes of a feature that was cut, an id
+  typed into a new feature that was then copied (also when the copy was moved with
+  Change element type, when the save of one of them was refused once, or when one
+  of them was moved with QGIS's Cut and Paste after the other was saved), or
+  edits taken back with QGIS's Undo or a roll-back in an order FiberQ cannot
+  follow. FiberQ leaves the id on all of them;
+- a feature moved with Change element type whose delete is taken back in its own
+  layer while a saved feature holds the same id: it keeps that id, and the saved
+  feature keeps it too. This happens when the moved copy was saved before the
+  delete was undone, discarded or rolled back, whether the feature moved was
+  saved or still waiting in its session (an imported point, a placement of the
+  Objects tools); when the feature moved was a QGIS copy of a saved feature and
+  its layer is saved before the move's copy (in automatic transaction groups, in
+  either order); and, in automatic transaction groups, when a feature moved twice
+  comes back with QGIS's Undo in its own layer, which leaves its first copy in
+  place;
+- an id typed or calculated into saved features (in the attribute table, or with
+  the Field Calculator): FiberQ never changes the id a saved feature holds, and
+  FiberQ Undo leaves a placement whose id was changed, so the features keep the
+  id they were given;
+- a FiberQ Redo of a saved feature whose FiberQ Undo was taken back with QGIS's
+  Undo, outside automatic transaction groups (in one, that FiberQ Redo fails and
+  adds nothing): the feature QGIS's Undo brought back and the one FiberQ Redo
+  adds both hold the id until FiberQ Undo removes one of them;
+- a FiberQ Redo of a placement still waiting in its session (the Objects tools
+  leave theirs there) whose FiberQ Undo was taken back with QGIS's Undo, when the
+  layer is saved next: the placement and the feature FiberQ Redo adds both keep
+  the id; when FiberQ Undo and FiberQ Redo of it are repeated before the save,
+  each further FiberQ Undo removes one of the two, and the feature the first
+  FiberQ Redo added keeps the id beside the one the last FiberQ Redo added;
+  FiberQ Undo, which cannot tell them apart once they are saved, removes neither;
+- until a later fix, on QGIS 4.4 in automatic transaction groups, a feature pasted
+  or added into a layer after Rollback Edits that kept it editable and a save that
+  kept it editable too: a paste can keep the id it was copied with, and an added
+  feature can be saved with none.
 
 **What to do:** open and re-save the project so the migration runs. Duplicate ids
-need the copy deleted and redrawn.
+need the copy deleted and redrawn; from FiberQ 1.8.0 you can instead clear the
+FiberQ UUID of one of the two features in the attribute table and save the layer,
+and that feature gets a new one (in a project that uses buffered transaction
+groups, only when the project is next opened).
 
 ---
 
@@ -216,11 +265,13 @@ it look like.
    saved yet, a split, a tool such as Route correction) are re-measured when the
    layer is saved. A line edited in another program, with the plugin switched off,
    or in a FiberQ older than 1.6.0 keeps its old value. In a project that uses
-   buffered transaction groups (Project Properties → Data Sources) there is no
-   re-measuring at save, so FiberQ follows only the vertices you move on lines
-   already saved: a feature you add there (including the new part of a split, or
-   a paste), or a line that a tool such as Route correction changes, keeps its old
-   value.
+   automatic transaction groups (Project Properties → Data Sources), FiberQ 1.8.0
+   measures every edited line when the layer is saved instead: the length of a line
+   whose vertex you move changes at the save, not while you move it. In a project
+   that uses buffered transaction groups there is no re-measuring at save, so
+   FiberQ follows only the vertices you move on lines already saved: a feature you
+   add there (including the new part of a split, or a paste), or a line that a tool
+   such as Route correction changes, keeps its old value.
 2. **It was written in map units.** Versions of FiberQ before 1.4.0 stored the
    projected length for routes and cables. Until 1.6.0, **Cut infrastructure** did
    the same for the two parts it creates whenever the project had no ellipsoid set;

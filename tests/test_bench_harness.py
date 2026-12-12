@@ -37,12 +37,12 @@ import bench_common as common  # noqa: E402
 
 #: Wall-clock ceiling for one harness subprocess. The suite has no timeout
 #: plugin, so without this a wedged worker would run until the CI job's own
-#: limit. Generous: the whole smoke pass is ~17 s on a laptop.
+#: limit. Generous: the whole smoke pass is about 31 s on the 3.40 and 4.2 images.
 TIMEOUT_S = 900
 
-#: Cables for the ``slack_generate`` row. The benchmark measures 50; two are
-#: enough to show the post-condition ("two terminal slacks per selected cable")
-#: holds per cable, and 50 would add 11 seconds to every CI run.
+#: Cables for the three ``slack_generate`` rows. The benchmark measures 50; two
+#: are enough to show the post-condition ("two terminal slacks per selected
+#: cable") holds per cable, and 50 would make every CI run longer.
 SMOKE_K = 2
 
 
@@ -68,8 +68,9 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
 
     Marked slow for the sake of ``-m 'not slow'``, which is a developer's
     shortcut and not a CI setting: the suite runs plain ``pytest``, so this does
-    run on both images. It is about 17 s of them, which is what one pass over 23
-    scenarios costs; ``--k 2`` is what keeps the slack row from being 11 s of it.
+    run on both images. It is about 31 s of them (3.40 and 4.2 images), which is
+    what one pass over 33 scenarios costs; ``--k 2`` is what keeps the slack
+    rows short.
     """
     from bench_scenarios import REGISTRY
 
@@ -116,6 +117,110 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
     assert report["counts"]["errors"] == 0
     assert report["status"] == "ok"
     assert code == 0, output[-4000:]
+
+
+#: A smoke run in which the hooked rows fail one after the other, each after it attached the commit-time hooks: the
+#: placement's and the manhole click's setup find no route vertex (the SystemExit a factory raises on a dataset that
+#: cannot support its row), the paste into another layer and the paste in an automatic group are refused while
+#: their rows are built, and the slack click fails its post-condition after its call. The plain paste row before
+#: them and the unhooked row after them run as usual. After each row the driver prints the row's status, the
+#: receivers of the project's layersAdded, how many commits the dispatcher's slot saw during the row, and whether
+#: the row recorded a failure of its after().
+LEAK_DRIVER = '''\
+import sys
+sys.path.insert(0, {bench!r})
+import bench_scenarios
+import bench_smoke
+
+
+def no_route_vertex():
+    raise SystemExit("no route vertex to work from (raised by the test)")
+
+
+bench_scenarios.a_route_vertex = no_route_vertex
+_paste = bench_scenarios._paste
+
+
+def paste_refused(source, target, count=bench_scenarios.PASTED):
+    from qgis.core import Qgis, QgsProject
+    project = QgsProject.instance()
+    if hasattr(project, "transactionMode"):
+        grouped = project.transactionMode() == Qgis.TransactionMode.AutomaticGroups
+    else:
+        grouped = project.autoTransaction()
+    if target.id() != source.id() or grouped:
+        raise SystemExit("this paste is refused (raised by the test)")
+    return _paste(source, target, count)
+
+
+bench_scenarios._paste = paste_refused
+_slack_click = bench_scenarios.sc_slack_click
+
+
+def fails_after_its_call(ctx):
+    run = _slack_click(ctx)
+
+    def failing():
+        run()
+        raise AssertionError("the post-condition failed (raised by the test)")
+    return failing
+
+
+bench_scenarios.sc_slack_click = fails_after_its_call
+_run_row = bench_smoke.run_row
+commits = []
+
+
+def run_row(session, spec, keep):
+    from qgis.core import QgsProject
+    from fiberq.core.commit_dispatch import CommitDispatch
+    if not commits:
+        slot = CommitDispatch._before_commit
+
+        def counted(self, *args, **kwargs):
+            commits.append(1)
+            return slot(self, *args, **kwargs)
+        CommitDispatch._before_commit = counted
+        commits.append(0)
+    before = len(commits)
+    row = _run_row(session, spec, keep)
+    project = QgsProject.instance()
+    print("ROW", spec.name, row["status"], project.receivers(project.layersAdded), len(commits) - before,
+          "after_traceback" in row, flush=True)
+    return row
+
+
+bench_smoke.run_row = run_row
+bench_smoke.main(sys.argv[1:])
+'''
+
+
+@pytest.mark.slow
+def test_a_hooked_row_that_fails_takes_its_hooks_off_the_project(city_xs_dataset, tmp_path):
+    """The one-process smoke run reports by name a hooked row that cannot be built, or that fails after its call,
+    and the hooks that row attached are gone before the next row: the unhooked row after them runs no hook, and
+    every row's after() runs once. Left attached, the hooks ran in every later row of the process, through the
+    project's layersAdded."""
+    driver = tmp_path / "leak_driver.py"
+    driver.write_text(LEAK_DRIVER.format(bench=str(BENCH)), encoding="utf-8")
+    rows = ["hooked_place_commit", "hooked_paste_commit", "hooked_paste_commit_cross_layer",
+            "hooked_paste_commit_auto_keep", "hooked_manhole_click", "hooked_slack_click", "branch_offset"]
+    arguments = ["--code", str(REPO_ROOT), "--data", os.path.dirname(city_xs_dataset["gpkg"]),
+                 "--out", str(tmp_path / "smoke.json"), "--scratch", str(tmp_path), "--k", str(SMOKE_K),
+                 "--expect-digest", city_xs_dataset["digest"]]
+    for name in rows:
+        arguments += ["--scenario", name]
+    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen", TMPDIR=str(tmp_path), FIBERQ_LOG_FILE="false")
+    done = subprocess.run([sys.executable, str(driver)] + arguments, cwd=str(tmp_path), env=environment,
+                          timeout=TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = done.stdout.decode("utf-8", "replace")
+    seen = [line.split()[1:] for line in output.splitlines() if line.startswith("ROW ")]
+    assert [row[0] for row in seen] == rows, "not every row was reported:\n" + output[-4000:]
+    assert [row[1] for row in seen] == ["failed", "ok", "failed", "failed", "failed", "failed", "ok"], output[-4000:]
+    assert len({row[2] for row in seen}) == 1, "a failed row left its hooks on the project's layersAdded: %s\n%s" % (
+        seen, output[-4000:])
+    assert seen[-1][3] == "0", "the unhooked row after the failed ones ran a commit-time hook\n" + output[-4000:]
+    assert all(row[4] == "False" for row in seen), "a row's after() failed, or ran twice\n" + output[-4000:]
 
 
 def test_the_harness_refuses_a_dataset_whose_digest_does_not_match(city_xs_dataset,
@@ -210,6 +315,43 @@ bench_support.import_fiberq = _noisy
 #: broken by accident -- `mutating` is a hand-written flag on each scenario.
 UNMARK_MUTATING = '''
 bench_scenarios.REGISTRY["slack_generate"].mutating = False
+'''
+
+#: Count the timed calls of a row and the runs of its after(), and print both
+#: on the way out: bom_open opens a dialog per call and closes it in after().
+COUNT_AFTER = '''
+counts = {"timed": 0, "after": 0}
+_timed = bench_worker.timed
+
+
+def timed(run):
+    counts["timed"] += 1
+    return _timed(run)
+
+
+bench_worker.timed = timed
+_factory = bench_scenarios.REGISTRY["bom_open"].factory
+
+
+def counted(ctx):
+    run, after = _factory(ctx)
+
+    def counted_after():
+        counts["after"] += 1
+        return after()
+    return run, counted_after
+
+
+bench_scenarios.REGISTRY["bom_open"].factory = counted
+_exit = bench_worker.common.flush_and_exit
+
+
+def flush_and_exit(code=0):
+    print("CALLS %d %d" % (counts["timed"], counts["after"]), flush=True)
+    return _exit(code)
+
+
+bench_worker.common.flush_and_exit = flush_and_exit
 '''
 
 
@@ -313,6 +455,25 @@ def test_the_same_row_left_as_registered_is_measured_normally(city_xs_dataset,
         "one dataset copy for the cold call, one for the warm-up and one per "
         "repetition")
     assert payload["state"]["layers"] == len(city_xs_dataset["counts"])
+    assert code == 0
+
+
+@pytest.mark.slow
+def test_a_row_s_after_runs_after_each_timed_call(city_xs_dataset, tmp_path):
+    """A row that does not mutate is built once and called many times: cold, once to warm up, then once per
+    repetition. Its ``after()`` closes what each call opened, outside the timed region, so it runs after every
+    timed call; ``bench_smoke.py``'s once per row is that script's own rule. It ran after the cold call alone, and
+    the dialogs of the other calls stayed open."""
+    driver = _driver(tmp_path, COUNT_AFTER)
+    code, payload, output = _row(tmp_path, driver,
+                                 _arguments(city_xs_dataset, tmp_path, "bom_open"))
+    assert payload is not None and payload["status"] == "ok", output[-3000:]
+    calls = [line.split()[1:] for line in output.splitlines() if line.startswith("CALLS ")]
+    assert calls, output[-3000:]
+    timed, after = (int(count) for count in calls[-1])
+    assert timed == payload["timing"]["n"] + 2, (
+        "premise: the cold call, the warm-up and each repetition are timed\n" + output[-3000:])
+    assert after == timed, "the row's after() ran %d time(s) for %d timed call(s)" % (after, timed)
     assert code == 0
 
 

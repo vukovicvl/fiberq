@@ -505,6 +505,10 @@ class InterchangeBundleReader:
         # Per import: each feature's cable_uuid by its identity, the identities
         # this import added, and the slack/break rows with no cable_uuid column.
         self._cable_refs, self._added, self._detached = {}, set(), {}
+        # How often this import added each identity to each layer, and the
+        # identities it added more than once, to one layer or to several
+        # (ambiguous).
+        self._added_per_layer, self._ambiguous = {}, set()
         # Features whose attributes with no FiberQ column could not be kept,
         # and features with no identity at all.
         self._unusable_extras = self._unkeyed_extras = self._unidentified = 0
@@ -515,9 +519,26 @@ class InterchangeBundleReader:
                 gpkg_path, table, storage_crs, passthrough, uuid_index, result)
 
         self._index_project(uuid_index)
+        totals = {}
+        for counts in self._added_per_layer.values():
+            for identity, count in counts.items():
+                totals[identity] = totals.get(identity, 0) + count
+        self._ambiguous = {identity for identity, count in totals.items() if count > 1}
         self._restore_cable_references(gpkg_path, uuid_index, result, passthrough)
         self._restore_relations(gpkg_path, uuid_index, result)
         self._restore_path_stops(gpkg_path, uuid_index, result, passthrough)
+        if self._ambiguous:
+            # Unclaimed, v1.8.0. The features are imported as the bundle has
+            # them (nothing is repaired); what names them is attached to none
+            # of them. It used to be bound to whichever was added last.
+            src = QT_TRANSLATE_NOOP(
+                'FiberQInterchange',
+                "{count} FiberQ ID(s) are each used by more than one feature this import added (Validate "
+                "rule B4 reports them); the relation members and pass-through elements that name them "
+                "were attached to none of those features, and are kept and written out again with the "
+                "next bundle.")
+            result.warnings.append(safe_format(
+                QCoreApplication.translate('FiberQInterchange', src), src, count=len(self._ambiguous)))
         self._keep_unmodelled_sidecar(gpkg_path, passthrough, result)
         self._keep_foreign_metadata(metadata, passthrough, result)
 
@@ -650,11 +671,13 @@ class InterchangeBundleReader:
                 result.errors.append(f"Could not add features to '{canonical}'.")
                 continue
             result.layers[canonical] = result.layers.get(canonical, 0) + len(added)
+            counts = self._added_per_layer.setdefault(target.id(), {})
             for feature in added:
                 identity = feature.attribute(FIBERQ_UUID_FIELD)
                 if identity:
                     uuid_index[str(identity)] = (target.id(), int(feature.id()))
                     self._added.add(str(identity))
+                    counts[str(identity)] = counts.get(str(identity), 0) + 1
 
             for identity, extras in extras_by_uuid.items():
                 passthrough.append({
@@ -984,6 +1007,7 @@ class InterchangeBundleReader:
         unidentified = _unidentified(relations)
 
         differing = kept = 0
+        ambiguous = self._ambiguous
         for row in bundle_relations:
             folded = {str(k).lower(): v for k, v in row.items()}
             # A relation with no uuid gets one derived from what it is, not a new
@@ -1031,11 +1055,13 @@ class InterchangeBundleReader:
                 extra = {k: v for k, v in member.items() if str(k).lower() not in _MEMBER_COLUMNS}
                 if extra:
                     entry["extra"] = extra
-                target = uuid_index.get(str(fields.get("member_uuid")))
+                member_uuid = str(fields.get("member_uuid"))
+                target = None if member_uuid in ambiguous else uuid_index.get(member_uuid)
                 if target is None:
-                    entry["member_uuid"] = str(fields.get("member_uuid"))
+                    entry["member_uuid"] = member_uuid
                     relation["kept_members"].append(entry)
-                    kept += 1
+                    if member_uuid not in ambiguous:
+                        kept += 1    # one this import added twice: read() says so
                 else:
                     entry.update({"layer_id": target[0], "fid": target[1]})
                     relation["cables"].append(entry)
@@ -1087,8 +1113,13 @@ class InterchangeBundleReader:
         if not rows:
             return
         incoming, orphans, by_uuid = {}, [], {}
+        ambiguous = self._ambiguous
+        held_back = []
         for row in rows:
             folded = {str(k).lower(): v for k, v in row.items()}
+            if str(folded.get("cable_uuid")) in ambiguous:
+                held_back.append(row)    # kept as a row, like an orphan; read() says why
+                continue
             cable = uuid_index.get(str(folded.get("cable_uuid")))
             if cable is None:
                 orphans.append(row)
@@ -1098,11 +1129,13 @@ class InterchangeBundleReader:
             extra = {k: v for k, v in row.items() if str(k).lower() not in _PATH_STOP_COLUMNS}
             if extra:
                 entry["extra"] = extra
-            element = uuid_index.get(str(folded.get("element_uuid")))
+            element_uuid = str(folded.get("element_uuid"))
+            element = None if element_uuid in ambiguous else uuid_index.get(element_uuid)
             key = f"{cable[0]}:{cable[1]}"
             if element is None:
-                entry["element_uuid"] = str(folded.get("element_uuid"))
-                by_uuid[key] = by_uuid.get(key, 0) + 1
+                entry["element_uuid"] = element_uuid
+                if element_uuid not in ambiguous:
+                    by_uuid[key] = by_uuid.get(key, 0) + 1
             else:
                 entry.update({"layer_id": element[0], "fid": element[1], "naziv": ""})
             incoming.setdefault(key, []).append(entry)
@@ -1112,6 +1145,8 @@ class InterchangeBundleReader:
         newly_kept = 0
         if orphans:
             newly_kept = self._keep_rows(passthrough, "fq_path_stop", columns, orphans, result)
+        if held_back:
+            self._keep_rows(passthrough, "fq_path_stop", columns, held_back, result)
 
         data = read_json_entry(
             *LATENT_ENTRY, {"cables": {}},

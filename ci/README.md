@@ -55,8 +55,8 @@ catatonit 0.2.1.
 |---|---|---|---|
 | `--hook` | pure, lint, package | the python image, about 0.2 GB | about a minute and a quarter |
 | `--quick` | the hook set, qt6, floor | about 7.4 GB | under two minutes |
-| default | the quick set, test-322, test-344, test-42 | about 28 GB | 43 minutes, one leg at a time |
-| `--release` | the default set, test-340, test-40, app-340, app-42, release-check | about 36 GB | 56 minutes with `--jobs 2` |
+| default | the quick set, test-322, test-344, test-42 | about 28 GB | 58 minutes, one leg at a time |
+| `--release` | the default set, test-340, test-40, app-340, app-42, release-check | about 36 GB | 68 minutes with `--jobs 2` |
 
 The times were measured on one Linux machine with Docker, with the images already pulled. The sizes are
 what the images take on disk, counted one by one; they share some layers. A stage can be skipped: qt6

@@ -74,7 +74,7 @@ _BRANCH_REFUSED = QT_TRANSLATE_NOOP(
     'FiberQCables', "{count} cable(s) would not take their branch index")
 
 # Phase 0.1: UUID support for FiberQ Designer
-from ..utils.uuid_utils import FIBERQ_UUID_FIELD, generate_uuid  # noqa: E402
+from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carriers, generate_uuid  # noqa: E402
 
 
 class CableManager:
@@ -1066,6 +1066,10 @@ class CableManager:
                 if not was_editing:
                     cables_layer.rollBack()
                 return
+            # The cable carries its FiberQ ID from here on (utils/uuid_utils.py):
+            # in the user's session it waits for their save, and a QGIS copy of it
+            # made meanwhile is not vouched for.
+            bind_carriers(cables_layer, [feat])
             # WP5-FU-11: feat comes back carrying the fid it was saved under.
             # In the user's own session it keeps its id there, which names it
             # for the undo record until that session is saved.

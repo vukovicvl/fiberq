@@ -557,6 +557,12 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
                 if not was_editing:
                     layer.rollBack()
                 return False
+        # Each FiberQ ID the features carry is bound to the feature that carries
+        # it (utils/uuid_utils.py): with save_open_session=False they wait in the
+        # user's session, where a QGIS copy of one is not vouched for. Imported
+        # here, because uuid_utils imports this module.
+        from .uuid_utils import bind_carriers
+        bind_carriers(layer, features)
     except (AttributeError, RuntimeError) as exc:
         # Not a vector layer, or one whose C++ object is already gone.
         errors.add(name, exc)

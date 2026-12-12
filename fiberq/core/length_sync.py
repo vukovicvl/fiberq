@@ -16,8 +16,12 @@ Redo brings both forward. It runs only under :func:`_user_edit_command_is_open` 
 only for features that already exist.
 
 **2. The commit sweep** (``beforeCommitChanges``) re-measures every geometry in
-the edit buffer just before it reaches disk. It exists because the live path
-deliberately misses things, and each of them is a real gesture:
+the edit buffer just before it reaches disk. :mod:`fiberq.core.commit_dispatch`
+runs it: the one ``beforeCommitChanges`` slot it gives every layer calls
+:meth:`LengthSync.sweep` with the FiberQ layers the commit may write into, judged
+at the commit, so a layer renamed into a FiberQ name is swept from its next
+save. It exists because the live path deliberately misses things, and each of
+them is a real gesture:
 
 * features added in this session -- see the warning below, nothing may be
   written from ``featureAdded``;
@@ -46,23 +50,43 @@ lost is the sweep, so added features and bare ``changeGeometry()`` edits keep
 their stale value until "Recalculate lengths..." is run. The module says so in
 the log once per layer rather than pretending otherwise.
 
+**Automatic transaction groups** (Project Properties -> Data Sources;
+``autoTransaction`` on QGIS 3.22) write each edit straight into the database
+transaction, through a passthrough edit buffer, and the live path stays out of
+them. A length it wrote there inside the user's edit command did not go back
+with QGIS's Undo after a Redo, so a vertex move undone that way was saved with
+the moved line's length. There the sweep alone keeps lengths right: a stored
+length follows the edit when the layer is saved, not while the vertex moves.
+QGIS saves such a group from the ``beforeCommitChanges`` of the layer whose save
+started it, so the sweep runs from that slot, for every FiberQ layer of the
+transaction; a write from any later slot crashes QGIS
+(:mod:`fiberq.core.commit_dispatch` says why).
+
 **Undo-manager restores.** :mod:`fiberq.core.undo_manager` puts the geometry
 back and then the recorded attributes, with no edit command, so the live path
 skips it and the sweep re-measures at commit. If the recorded length disagreed
 with the recorded geometry, the sweep's value wins. That is intended: the
 sweep's number is the one that matches what is on the map.
 
-Nothing here is user-visible. No dialog, no message bar, no new string: a length
-that quietly stays right is the feature.
+Nothing here is user-visible while it works: no dialog and no message bar, only
+a length that quietly stays right. A feature whose length cannot be refreshed is
+named in the log, and the save goes ahead.
 """
 import functools
 from typing import Dict, Optional, Set
 
+from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
+
+from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.logger import get_logger
 from ..utils.measure import measures_metres
 from .length_manager import length_field_for, length_writes
 
 logger = get_logger(__name__)
+
+#: What a failure of the commit sweep is reported under, should one ever get
+#: past the sweep's own handling of each layer and feature.
+_TITLE = QT_TRANSLATE_NOOP('FiberQLengths', "Stored lengths")
 
 
 def _user_edit_command_is_open(layer) -> bool:
@@ -102,11 +126,12 @@ def _user_edit_command_is_open(layer) -> bool:
 
 
 class LengthSync:
-    """Wires the two paths onto every FiberQ layer that stores a length.
+    """The live path on every FiberQ layer that stores a length, and the sweep.
 
     One instance per plugin load. :meth:`attach` connects, :meth:`detach`
     disconnects, and both are safe to call twice -- a plugin reload that left a
-    live connection behind would write twice per gesture.
+    live connection behind would write twice per gesture. The sweep connects
+    nothing of its own: :mod:`fiberq.core.commit_dispatch` calls :meth:`sweep`.
     """
 
     def __init__(self, project=None):
@@ -117,8 +142,6 @@ class LengthSync:
         #: can no longer disconnect, and a plugin reload would then leave live
         #: wiring behind on a layer it no longer owns.
         self._geometry_slots: Dict[str, object] = {}
-        #: layer id -> the partial connected to beforeCommitChanges.
-        self._commit_slots: Dict[str, object] = {}
         #: Layer ids whose sweep is running, so a commit triggered from inside
         #: one (a slot elsewhere that saves the layer from the signals the
         #: sweep's own writes emit) cannot re-enter it.
@@ -156,7 +179,7 @@ class LengthSync:
 
     def detach(self):
         """Stop following anything. Safe to call twice, and on a dead project."""
-        for layer_id in set(self._geometry_slots) | set(self._commit_slots):
+        for layer_id in set(self._geometry_slots):
             self._disconnect_layer(layer_id)
         if self._attached:
             project = self.project
@@ -213,14 +236,10 @@ class LengthSync:
             return
 
         geometry_slot = functools.partial(self._geometry_changed, layer_id)
-        commit_slot = functools.partial(self._before_commit, layer_id)
-        # Each slot is recorded as it is connected, not once both are: a second
-        # connect that raised would otherwise leave the first connection live
-        # and nameless, and detach() can only disconnect what it can name.
+        # Recorded as soon as it is connected: detach() can only disconnect
+        # what it can name.
         layer.geometryChanged.connect(geometry_slot)
         self._geometry_slots[layer_id] = geometry_slot
-        layer.beforeCommitChanges.connect(commit_slot)
-        self._commit_slots[layer_id] = commit_slot
 
         if self._uses_buffered_groups() and layer_id not in self._warned_buffered:
             self._warned_buffered.add(layer_id)
@@ -234,7 +253,6 @@ class LengthSync:
         # Our own references go first, so one layer that cannot be reached does
         # not strand the rest of them.
         geometry_slot = self._geometry_slots.pop(layer_id, None)
-        commit_slot = self._commit_slots.pop(layer_id, None)
         self._warned_unmeasurable.discard(layer_id)
         self._warned_buffered.discard(layer_id)
         self._sweeping.discard(layer_id)
@@ -247,16 +265,9 @@ class LengthSync:
             return  # already gone; dropping our reference is all there is to do
         if geometry_slot is not None:
             self._disconnect(layer.geometryChanged, geometry_slot, "geometryChanged")
-        if commit_slot is not None:
-            self._disconnect(layer.beforeCommitChanges, commit_slot, "beforeCommitChanges")
 
     def _uses_buffered_groups(self) -> bool:
-        try:
-            from qgis.core import Qgis
-            return self.project.transactionMode() == Qgis.TransactionMode.BufferedGroups
-        except AttributeError:
-            # QGIS < 3.26 has no transaction modes at all, buffered or otherwise.
-            return False
+        return uses_buffered_groups(self.project)
 
     # --- the live path ----------------------------------------------------
 
@@ -268,7 +279,9 @@ class LengthSync:
             # commit sweep writes it from safety instead.
             return
         layer = self.project.mapLayer(layer_id)
-        if layer is None or not _user_edit_command_is_open(layer):
+        if layer is None or is_passthrough(layer) or not _user_edit_command_is_open(layer):
+            # In an automatic transaction group the sweep re-measures at the
+            # save: a write here did not go back with Undo after a Redo.
             return
         try:
             self._write(layer, fid, geom=geom)
@@ -279,12 +292,31 @@ class LengthSync:
 
     # --- the commit sweep -------------------------------------------------
 
-    def _before_commit(self, layer_id, *_signal_extras):
-        """Last chance before the buffer reaches disk: re-measure what changed."""
-        if layer_id in self._sweeping:
+    @staticmethod
+    def title() -> str:
+        """The operation a failed sweep is reported under, in the user's language."""
+        return QCoreApplication.translate('FiberQLengths', _TITLE)
+
+    def sweep(self, layers, errors=None):
+        """Last chance before the buffers reach disk: re-measure what changed in each layer.
+
+        Called by :mod:`fiberq.core.commit_dispatch` from inside the commit,
+        with the FiberQ layers whose buffers may be written now; those that
+        store no length are left alone. Each layer and each feature that cannot
+        be refreshed is named in the log, as before, and ``errors`` is not
+        used: a stale length must not stop the save or put a message in front
+        of the user.
+        """
+        if not self._attached:
             return
-        layer = self.project.mapLayer(layer_id)
-        if layer is None:
+        for layer in layers:
+            if length_field_for(layer) is not None:
+                self._sweep_layer(layer)
+
+    def _sweep_layer(self, layer):
+        """One layer of the sweep: every added feature and every changed geometry."""
+        layer_id = layer.id()
+        if layer_id in self._sweeping:
             return
         buffer = layer.editBuffer()
         if buffer is None:

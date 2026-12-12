@@ -93,7 +93,7 @@ again; the others are yours.
    It runs pure, lint, qt6, floor, package, the five test legs, the app smoke on QGIS 3.40 and 4.2 and
    the release check, and fails on any failure or skip. It refuses a dirty working tree or a shallow clone,
    and then runs nothing. It ends with `run-all.sh: PASS`; its record is `ci-results/<run>/summary.md` and
-   `record.txt` (about 56 minutes on one Linux machine with two legs at a time). The package stage copies
+   `record.txt` (about 68 minutes on one Linux machine with two legs at a time). The package stage copies
    the zip, its `.sha256` and its `.contents.tsv` into `dist/`. If `dist/` already holds another build of
    this version, the run fails: move those files aside by hand (nothing in the pipeline overwrites or
    deletes them) and run it again.

@@ -250,6 +250,42 @@ def test_ticking_the_box_converts_and_reports_success(ui, core, project, tmp_pat
     assert ui._auto_gpkg_connected is True
 
 
+def test_fiberq_undo_follows_a_memory_layer_ticking_the_box_moved_into_the_geopackage(ui, core, project, tmp_path,
+                                                                                      monkeypatch):
+    """FiberQ Undo records a feature saved in a memory layer; the user ticks auto-save, which writes the layer into
+    the GeoPackage and points it there under the same id, and tells FiberQ Undo, so the place it recorded lasts as
+    a place in a GeoPackage layer does. The project is written and read again, and FiberQ Undo removes the feature
+    from the layer read again. The place stayed held to the memory layer object, and FiberQ Undo refused."""
+    from fiberq.core.undo_manager import FiberQUndoManager
+
+    layer = QgsVectorLayer("Point?crs=EPSG:3857&field=naziv:string&field=fiberq_uuid:string", "Poles", "memory")
+    project.addMapLayer(layer)
+    assert layer.startEditing()
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(1, 1)))
+    feature.setAttribute("naziv", "P-1")
+    feature.setAttribute("fiberq_uuid", "u-p1")
+    assert layer.addFeature(feature)
+    assert layer.commitChanges()
+    core.undo_manager = FiberQUndoManager(core)
+    core.undo_manager.record_add(layer, next(layer.getFeatures()))
+    layer_id = layer.id()
+    target = tmp_path / "auto.gpkg"
+    monkeypatch.setattr(RoutingUI, "_project_gpkg_path", lambda self: str(target))
+
+    ui._toggle_auto_gpkg(True)
+
+    assert core.bar.successes == ["Autosave on GeoPackage."] and layer.providerType() == "ogr", \
+        "premise: auto-save moved the layer into the GeoPackage"
+    path = str(tmp_path / "network.qgs")
+    assert project.write(path)
+    assert project.read(path)
+    again = project.mapLayer(layer_id)
+    assert again is not None and again.providerType() == "ogr", "premise: the layer read again reads the file"
+    assert core.undo_manager.undo() is True, "FiberQ Undo refused the feature in the layer read again"
+    assert again.featureCount() == 0
+
+
 def test_ticking_the_box_does_not_claim_success_when_a_layer_failed(ui, core, project, tmp_path, monkeypatch):
     """The regression: green regardless of what happened to the layers.
 

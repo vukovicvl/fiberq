@@ -283,7 +283,7 @@ class RoutingUI:
             if chosen:
                 self._set_project_gpkg_path(gpkg)
 
-            saved = export_planned_layers(in_memory, gpkg, self.core.iface, errors, plan)
+            saved = export_planned_layers(in_memory, gpkg, self.core.iface, errors, plan, plugin=self.core)
             if len(saved) < len(in_memory):
                 logger.warning(f"Auto-save converted {len(saved)} of {len(in_memory)} layers into {gpkg}")
 
@@ -472,7 +472,7 @@ class RoutingUI:
                 self.core.iface.messageBar().pushWarning(self.tr("Auto GPKG"), text)
                 return False
             wanted = flatten_name(lyr.name())
-            saved = export_one_layer_to_gpkg(lyr, gpkg, self.core.iface, errors, table)
+            saved = export_one_layer_to_gpkg(lyr, gpkg, self.core.iface, errors, table, plugin=self.core)
             if saved and table != wanted:
                 #: Shown when auto-save stores a new temporary layer in the
                 #: GeoPackage under another table name, because the file already
