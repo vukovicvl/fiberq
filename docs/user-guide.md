@@ -138,6 +138,12 @@ read from its copy, and stores FiberQ's project information in the same file. Th
 After either one, **save the QGIS project** (**Project → Save**): the project file holds the layers'
 new sources. Neither command can be undone.
 
+From FiberQ 1.8.0, both commands keep each slack loop and fibre break naming its cable. Writing a
+temporary layer, or one read from another kind of file, into the GeoPackage can give its features new
+numbers; FiberQ then writes each cable's new layer and feature number into the loops and breaks on it,
+in the same save. The message bar counts the loops and breaks whose cable FiberQ cannot be sure of
+(section 4.9).
+
 Some FiberQ data lives in the QGIS project file itself: colour catalogues, optical relations,
 latent elements, and picture and drawing links. Save the project to keep them. A project saved in
 QGIS 4 should not be saved again in QGIS 3: FiberQ warns that these settings would be lost.
@@ -596,6 +602,17 @@ From FiberQ 1.8.0:
   reaches that edit, after it has undone the cable's slack and total length, which Place slack
   writes after it. The cable then gets another FiberQ ID when it is saved, and the loop names a
   cable that is gone, which Validate project reports under rule B1, as in 1.7.0.
+- **Save all layers to GeoPackage** and **Auto save to GeoPackage** (section 2.2) can give a cable a
+  new feature number. FiberQ then writes the cable's new layer and feature number into its loops and
+  fibre breaks, and its FiberQ ID into an empty Cable FiberQ UUID when that ID belongs to that cable
+  alone. A slack or fibre break layer that the save itself could not save keeps the old numbers,
+  and the message bar names it. With Auto save, a slack or fibre break layer you are editing at that
+  moment takes the change into your editing session, to be saved with it.
+- When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
+  such a save keeps them naming their own cable, under the number the save gives it, and the
+  message bar counts the loop; Validate project lists it under rule B3. A loop on a cable whose
+  FiberQ ID is empty, or held by another cable of the same layer, keeps its layer and feature
+  number, which may then name another cable, and the message bar counts it too.
 
 ### 4.10 Optical relations and latent elements
 

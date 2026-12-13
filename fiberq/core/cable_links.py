@@ -80,6 +80,32 @@ In an automatic transaction group the edit buffer lists every add and edit of
 the session at each save, so the hook keeps each row as it left it, and a row
 unchanged since then is not looked at again.
 
+**Save all and auto-save** (:func:`keep_links_across_renumber`). QGIS's
+writer numbers the features of a memory layer, or of another file's layer, from
+1 when it writes them into a GeoPackage, and below QGIS 3.36 a layer Save all
+has to build again from the GeoPackage gets another layer id, so a pair can
+name another cable afterwards. Before a cable layer a pair names is written,
+each of its features' FiberQ ID is read by feature number; once every layer has
+moved, each moved layer is found by its id, or by its GeoPackage table when it
+was built again, and the rows whose pair names a moved layer are read and
+rewritten where they disagree:
+
+* the pair names the cable it named before the move, under its number now,
+  and a blank Cable FiberQ UUID gets that cable's ID where the ID names it
+  alone;
+* a pair that named no cable takes the one near cable holding the row's
+  Cable FiberQ UUID;
+* a pair whose cable does not hold the row's Cable FiberQ UUID, while
+  another cable does, still names its own cable: the save counts the row, and
+  Validate's rule B3 lists it;
+* the rows of a cable whose FiberQ ID is blank or held twice in its layer keep
+  their pair, and the save counts them.
+
+FiberQ writes them in a session of its own on each slack and break layer, which
+link keeping leaves alone, or, on a layer the user is editing, in the user's
+session, unsaved. Nothing is read when every cable and FiberQ point layer the
+save writes is already a GeoPackage table: such a move keeps the numbers.
+
 **Slack totals** (:func:`slack_layers_of`, :func:`rows_of_cable`). A cable's
 slack is the sum of the loops that name it in the slack layers of its own data
 source, plus the layer the slack tools write to when it is there, when it is
@@ -94,7 +120,8 @@ Foundation, either version 3 of the License, or (at your option) any later
 version.
 """
 
-from collections import namedtuple
+from collections import Counter, namedtuple
+from contextlib import contextmanager
 
 from qgis.core import QgsExpression, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsWkbTypes
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
@@ -104,9 +131,10 @@ from ..models.schema import canonical_layer_name
 from ..utils import uuid_utils
 from ..utils.commit_window import is_passthrough
 from ..utils.compat import FieldType, new_field
-from ..utils.errors import OperationErrors, add_columns
+from ..utils.errors import OperationErrors, add_columns, check_commit
 from ..utils.logger import get_logger
 from . import interchange_fields as fm
+from .gpkg_target import sqlite_fold, table_in_use
 from .identity_sync import (IdentityHolder, data_source_key, followed_layers, holders_of,
                             namesake_names)
 
@@ -149,6 +177,25 @@ _NOT_A_NUMBER = QT_TRANSLATE_NOOP(
     'FiberQLinks', "feature {fid}: its cable feature number {value} is not a whole number, so it was left as it is")
 _WRITE_REFUSED = QT_TRANSLATE_NOOP(
     'FiberQLinks', "feature {fid} would not take its cable reference")
+#: The heading of what :func:`keep_links_across_renumber` reports when it has no caller's heading, and the name of
+#: its edit in a session the user keeps open.
+_REWRITE = QT_TRANSLATE_NOOP('FiberQLinks', "Cable references")
+_CONFLICTS = QT_TRANSLATE_NOOP(
+    'FiberQLinks',
+    "{count} feature(s) name one cable by their cable reference and another by their Cable FiberQ UUID; each "
+    "reference still names its own cable, and Validate's rule B3 lists them")
+_NOT_FOLLOWED = QT_TRANSLATE_NOOP(
+    'FiberQLinks',
+    "{count} feature(s) name a cable whose FiberQ ID is empty or held by another cable of its layer, so their "
+    "cable reference was left as it was and may now name another cable")
+_LEFT_EDITING = QT_TRANSLATE_NOOP(
+    'FiberQLinks',
+    "it stayed in edit mode after its save failed, so the cable references of {count} feature(s) still use the "
+    "cables' feature numbers from before this save")
+_NO_SESSION = QT_TRANSLATE_NOOP(
+    'FiberQLinks',
+    "it would not start editing, so the cable references of {count} feature(s) still use the cables' feature "
+    "numbers from before this save")
 
 
 # --- values ------------------------------------------------------------------
@@ -858,8 +905,11 @@ def keep_links_in_buffer(layer, project, errors=None, record=None) -> int:
     cable FiberQ ID)}`` of the rows as an earlier save of the same session left
     them (automatic transaction groups): such a row counts as saved, and one
     unchanged since is left alone. It is updated with the rows as this save
-    leaves them.
+    leaves them. The save :func:`keep_links_across_renumber` makes of its own
+    rewrite is left alone: it has already named each row's cable.
     """
+    if layer.id() in _REWRITING:
+        return 0
     fields = link_fields(layer)
     if not fields.layer_id:
         return 0
@@ -910,27 +960,313 @@ def _target(keeper, kind, row):
     return (resolution.holder.layer_id, resolution.holder.fid, value)
 
 
+def _differing(fields, row, target) -> list:
+    """``[(position, column, value)]`` that make ``row`` read as ``target``, each part compared through
+    :func:`same_link`."""
+    names = (fields.layer_id, fields.fid, fields.uuid)
+    values = (_text(target[0]), _fid(target[1]), _text(target[2]) or None)
+    changes = []
+    for position in range(3):
+        only_row = tuple(row[position] if index == position else None for index in range(3))
+        only_target = tuple(target[position] if index == position else None for index in range(3))
+        if not same_link(only_row, only_target):
+            changes.append((position, names[position], values[position]))
+    return changes
+
+
 def _keep_row(keeper, fid, kind, row) -> tuple:
     """Keep one row of :func:`keep_links_in_buffer`; the row as it is left."""
     target = _target(keeper, kind, row)
     if target is None or same_link(row, target):
         return row
     left = list(row)
-    names = (keeper.fields.layer_id, keeper.fields.fid, keeper.fields.uuid)
-    for position in range(3):
-        only_row = tuple(row[position] if index == position else None for index in range(3))
-        only_target = tuple(target[position] if index == position else None for index in range(3))
-        if same_link(only_row, only_target):
-            continue
-        value = (_text(target[0]), _fid(target[1]), _text(target[2]) or None)[position]
-        if not keeper.write(fid, names[position], value):
+    for position, name, value in _differing(keeper.fields, row, target):
+        if not keeper.write(fid, name, value):
             break
         left[position] = value
     return tuple(left)
 
 
+# --- keeping links when a save numbers the cables again -----------------------
+
+#: Ids of the slack and break layers whose save :class:`_Renumbering` makes of its own rewrite: link keeping
+#: (:func:`keep_links_in_buffer`) leaves them alone.
+_REWRITING = set()
+
+#: A layer a save moves into a GeoPackage, as :class:`_Renumbering` holds it: its id, name, the GeoPackage and
+#: table it goes to, whether the move may number its features again (it is no GeoPackage table yet), and, for a
+#: cable layer a pair names that it may number again, ``{fid: FiberQ ID}`` before the move ('' for none) and the
+#: IDs held twice there; never the layer object, which the move may delete.
+_Move = namedtuple("_Move", "layer_id name path table renumbered uuids doubled")
+
+
+def _is_gpkg_table(layer) -> bool:
+    """True for a layer QGIS's OGR provider reads from a GeoPackage table: a move into a GeoPackage keeps its fids."""
+    if layer.providerType() != "ogr":
+        return False
+    provider = layer.dataProvider()
+    return provider is not None and provider.storageType() == "GPKG"
+
+
+def _is_fiberq_point_layer(layer) -> bool:
+    if not (isinstance(layer, QgsVectorLayer) and layer.isValid() and _is_point(layer)):
+        return False
+    return canonical_layer_name(layer.name()) is not None
+
+
+def _reads_table(layer, gpkg_path, folded_table) -> bool:
+    """True for a valid layer QGIS's OGR provider reads from the table ``folded_table`` (see
+    :func:`~fiberq.core.gpkg_target.sqlite_fold`) of the GeoPackage ``gpkg_path``."""
+    if not (isinstance(layer, QgsVectorLayer) and layer.isValid() and layer.providerType() == "ogr"):
+        return False
+    return sqlite_fold(table_in_use(layer.source(), gpkg_path) or "") == folded_table
+
+
+def _may_renumber(layers, kept) -> bool:
+    """True when a cable or FiberQ point layer among ``layers``, but for the positions ``kept`` the save does not
+    write, is not already a GeoPackage table, so the move may give its features other numbers."""
+    for position, layer in enumerate(layers):
+        if position in kept:
+            continue
+        if not (_fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line) or _is_fiberq_point_layer(layer)):
+            continue
+        if not _is_gpkg_table(layer):
+            return True
+    return False
+
+
+def _named_by_link_rows(project) -> set:
+    """The layer ids the pairs of the slack loops and fibre breaks name, read through the edit buffers."""
+    named = set()
+    for layer in link_layers(project):
+        fields = link_fields(layer)
+        if fields.layer_id:
+            named.update(_text(value) for value in layer.uniqueValues(layer.fields().indexOf(fields.layer_id)))
+    named.discard("")
+    return named
+
+
+#: What names the features of a layer by their feature numbers: each ``reader(project)`` gives the ids of the
+#: layers it names, read once before a save moves anything. Only a layer one of them names is read before its move.
+_NAMING_READERS = [_named_by_link_rows]
+
+
+def _uuids_by_fid(layer) -> dict:
+    """``{fid: FiberQ ID}`` of every feature of ``layer``, '' for none: no geometry, one column."""
+    index = layer.fields().indexOf(UUID_FIELD)
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+    request.setSubsetOfAttributes([index] if index >= 0 else [])
+    found = {}
+    for feature in layer.getFeatures(request):
+        found[feature.id()] = _text(feature.attribute(index)) if 0 <= index < feature.attributeCount() else ""
+    return found
+
+
+def _all_rows(layer, fields) -> dict:
+    """``{fid: (cable layer id, cable fid, cable FiberQ ID)}`` of every row of ``layer``, read through the layer."""
+    names = layer.fields()
+    indexes = [names.indexOf(name) for name in (fields.layer_id, fields.fid, fields.uuid) if name]
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes(indexes)
+    rows = {}
+    for feature in layer.getFeatures(request):
+        rows.setdefault(feature.id(), (feature[fields.layer_id], feature[fields.fid],
+                                       feature[fields.uuid] if fields.uuid else None))
+    return rows
+
+
+class _Renumbering:
+    """The keeper :func:`keep_links_across_renumber` yields: the layers a save moved, by id, and what their
+    features held before the move."""
+
+    def __init__(self, project, errors, layers, kept):
+        self.project = project
+        title = getattr(errors, "operation", None) or QCoreApplication.translate('FiberQLinks', _REWRITE)
+        #: Its own collector: whatever the keeping meets, the save's own steps after the loop still run.
+        self.errors = OperationErrors(title, getattr(errors, "iface", None), absorb=True)
+        self.active = False
+        self.committed = set()
+        self.named = set()
+        self.moves = {}
+        try:
+            # The layers the save commits: one of them still in edit mode afterwards is one whose commit failed.
+            self.committed = {layer.id() for layer in layers}
+            self.active = _may_renumber(layers, kept)
+            if self.active:
+                for reader in _NAMING_READERS:
+                    self.named |= reader(project)
+        except Exception as exc:     # whatever it meets, the save goes on, without the keeping
+            self.errors.add(None, exc)
+            self.active = False
+
+    def before_move(self, layer, gpkg_path, table):
+        """``layer``, committed, is about to be written into ``table`` of ``gpkg_path``."""
+        if not self.active:
+            return
+        try:
+            layer_id = layer.id()
+            if layer_id not in self.named:
+                return
+            renumbered = not _is_gpkg_table(layer)
+            uuids = (_uuids_by_fid(layer) if renumbered and _fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line)
+                     else None)
+            doubled = frozenset(value for value, count in Counter((uuids or {}).values()).items()
+                                if value and count > 1)
+            self.moves[layer_id] = _Move(layer_id, layer.name(), gpkg_path, table, renumbered, uuids, doubled)
+        except Exception as exc:     # whatever it meets, the save goes on, without the keeping
+            self.errors.add(None, exc)
+            self.active = False
+
+    def finish(self):
+        """Once every layer has moved: rewrite the rows that name a moved layer (the module docstring)."""
+        with self.errors:
+            if self.active and self.moves:
+                self._rewrite()
+
+    def _found(self, move):
+        """The id ``move``'s layer has after the move, or None when the project does not have it."""
+        layer = self.project.mapLayer(move.layer_id)
+        if isinstance(layer, QgsVectorLayer) and layer.isValid():
+            return move.layer_id
+        # Built again from the GeoPackage, below QGIS 3.36 under another id: the one layer reading its table.
+        wanted = sqlite_fold(move.table)
+        found = [candidate.id() for candidate in self.project.mapLayers().values()
+                 if _reads_table(candidate, move.path, wanted)]
+        if len(found) == 1:
+            return found[0]
+        logger.warning(f"'{move.name}' is not in the project under its id after the save, and {len(found)} "
+                       f"layers read its table {move.table}: the slack loops and fibre breaks that name it rely on "
+                       f"their Cable FiberQ UUID")
+        return None
+
+    def _rewrite(self):
+        found = {layer_id: self._found(move) for layer_id, move in self.moves.items()}
+        index = CableIndex(self.project)
+        for layer in link_layers(self.project):
+            fields = link_fields(layer)
+            if not fields.layer_id:
+                continue
+            writes, counted = {}, Counter()
+            for fid, row in sorted(_all_rows(layer, fields).items()):
+                if _text(row[0]) not in self.moves:
+                    continue
+                target, kind = self._target(layer, fields, row, found, index)
+                counted[kind] += 1
+                if target is not None and not same_link(row, target):
+                    writes[fid] = _differing(fields, row, target)
+            for kind, source in (("conflict", _CONFLICTS), ("not followed", _NOT_FOLLOWED)):
+                if counted[kind]:
+                    self.errors.add(layer.name(), safe_format(QCoreApplication.translate('FiberQLinks', source),
+                                                              source, count=counted[kind]))
+            if writes:
+                self._write(layer, writes)
+
+    def _target(self, link_layer, fields, row, found, index):
+        """``(target, kind)``: what ``row``, whose pair names a moved layer, holds once kept, or None to leave it
+        as it is; ``kind`` is 'conflict', 'not followed' or ''."""
+        layer_id, cable_fid, value = row
+        move = self.moves[_text(layer_id)]
+        new_id = found[move.layer_id]
+        number = _fid(cable_fid)
+        if new_id is None or number is _REFUSED:
+            return None, ""     # a layer not found again: the row relies on its ID; a number no integer: B1's
+        holder = None
+        before = ""
+        if number is not None and move.renumbered and move.uuids is not None and number in move.uuids:
+            before = move.uuids[number]
+            if not before or before in move.doubled:
+                return None, "not followed"
+            holders = [found_holder for found_holder in index.holders(before) if found_holder.layer_id == new_id]
+            if len(holders) != 1:
+                return None, "not followed"
+            holder = holders[0]
+        elif number is not None and not move.renumbered and index.has_feature(new_id, number):
+            holder = IdentityHolder(new_id, move.name, number)
+            before = index.uuid_of(new_id, number)
+        own = _text(value) if fields.uuid else ""
+        if holder is None:
+            return self._from_uuid(link_layer, row, own, index), ""
+        if not fields.uuid:
+            return (holder.layer_id, holder.fid, None), ""
+        if not own:
+            storable = before and index.storable(before, holder.layer_id, holder.fid, link_layer)
+            return (holder.layer_id, holder.fid, before if storable else None), ""
+        conflict = own != before and bool(index.holders(own))
+        return (holder.layer_id, holder.fid, own), ("conflict" if conflict else "")
+
+    @staticmethod
+    def _from_uuid(link_layer, row, own, index):
+        """The target of a row whose pair named no cable: the one near cable holding its ID, saved; or None."""
+        if not own:
+            return None
+        rules = index.rules
+        near_source = rules.own_source(link_layer, row[0])
+        near = [holder for holder in index.holders(own) if rules.is_near(holder.layer_id, near_source)]
+        if len(near) != 1 or near[0].fid < 0:
+            return None
+        return (near[0].layer_id, near[0].fid, own)
+
+    def _write(self, layer, writes):
+        """Write ``writes``, ``{fid: [(position, column, value)]}``, into ``layer``: in a session of FiberQ's own,
+        committed, or in the session the user keeps open, unsaved."""
+        if layer.isEditable():
+            if layer.id() in self.committed:
+                self.errors.add(layer.name(), safe_format(
+                    QCoreApplication.translate('FiberQLinks', _LEFT_EDITING), _LEFT_EDITING, count=len(writes)))
+                return
+            layer.beginEditCommand(QCoreApplication.translate('FiberQLinks', _REWRITE))
+            if self._changed(layer, writes):
+                layer.endEditCommand()
+            else:
+                layer.destroyEditCommand()
+            return
+        if not layer.startEditing():
+            self.errors.add(layer.name(), safe_format(
+                QCoreApplication.translate('FiberQLinks', _NO_SESSION), _NO_SESSION, count=len(writes)))
+            return
+        _REWRITING.add(layer.id())
+        try:
+            saved = self._changed(layer, writes) and check_commit(layer, self.errors)
+        finally:
+            _REWRITING.discard(layer.id())
+        if not saved and not layer.rollBack():
+            logger.warning(f"{layer.name()}: the cable references FiberQ began to rewrite are still in its edit "
+                           f"buffer")
+
+    def _changed(self, layer, writes) -> bool:
+        """Every change of ``writes`` made in ``layer``'s session; False at the first one refused, reported."""
+        for fid, changes in sorted(writes.items()):
+            for _position, name, value in changes:
+                if not layer.changeAttributeValue(fid, layer.fields().indexOf(name), value):
+                    _report(self.errors, layer, safe_format(
+                        QCoreApplication.translate('FiberQLinks', _WRITE_REFUSED), _WRITE_REFUSED, fid=fid))
+                    return False
+        return True
+
+
+@contextmanager
+def keep_links_across_renumber(project, errors, layers, kept=()):
+    """Keep the cable references of the slack loops and fibre breaks while a save moves ``layers`` into a
+    GeoPackage (the module docstring); yields the keeper.
+
+    The save calls the keeper's ``before_move(layer, gpkg_path, table)`` for
+    each layer it writes, after the layer's commit and before the write;
+    ``kept`` are the positions in ``layers`` of those it does not write (a
+    table already living in that file). On leaving the block the rows are
+    rewritten. The keeper holds layer ids, names and the GeoPackage tables,
+    never a layer object, and reports through a collector of its own under
+    the heading of ``errors``, the save's, so the save's own steps after the
+    loop run whatever the keeping meets.
+    """
+    keeper = _Renumbering(project, errors, list(layers), kept)
+    try:
+        yield keeper
+    finally:
+        keeper.finish()
+
+
 __all__ = [
     "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LinkFields", "Resolution",
-    "cable_layers", "ensure_link_field", "ensure_link_fields", "is_link_layer", "keep_links_in_buffer", "link_fields",
-    "link_layers", "link_uuid", "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "write_link",
+    "cable_layers", "ensure_link_field", "ensure_link_fields", "is_link_layer", "keep_links_across_renumber",
+    "keep_links_in_buffer", "link_fields", "link_layers", "link_uuid", "resolve_links", "rows_of_cable", "same_link",
+    "slack_layers_of", "write_link",
 ]

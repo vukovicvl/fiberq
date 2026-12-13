@@ -965,6 +965,102 @@ def sc_save_gpkg(ctx):
     return run
 
 
+def _memory_copy(layer, gap=False):
+    """A memory layer of ``layer``'s name, fields and features, and ``{fid: copy's fid}``.
+
+    Without the GeoPackage's own ``fid`` column, as a layer FiberQ makes in
+    memory has none: the writer would take it for the fids. With ``gap``, a
+    placeholder feature is added first and deleted, so the copy's fids start at
+    2 and QGIS's writer numbers every feature after it again.
+    """
+    from qgis.core import QgsWkbTypes
+    uri = "%s?crs=%s" % (QgsWkbTypes.displayString(layer.wkbType()), layer.crs().authid())
+    copy = QgsVectorLayer(uri, layer.name(), "memory")
+    fields = [field for field in layer.fields() if field.name().lower() != "fid"]
+    assert copy.dataProvider().addAttributes(fields)
+    copy.updateFields()
+    if gap:
+        ok, (placeholder,) = copy.dataProvider().addFeatures([QgsFeature(copy.fields())])
+        assert ok and copy.dataProvider().deleteFeatures([placeholder.id()])
+    originals = sorted(layer.getFeatures(), key=lambda feature: feature.id())
+    clones = []
+    for feature in originals:
+        clone = QgsFeature(copy.fields())
+        clone.setGeometry(feature.geometry())
+        for field in fields:
+            clone.setAttribute(field.name(), feature[field.name()])
+        clones.append(clone)
+    ok, added = copy.dataProvider().addFeatures(clones)
+    assert ok
+    copy.updateExtents()
+    return copy, {original.id(): clone.id() for original, clone in zip(originals, added)}
+
+
+@scenario("save_all_memory", pf="FU-20.8", mutating=True, needs=("underground", "slack"),
+          post="a non-empty GeoPackage is written, with every layer")
+def sc_save_all_memory(ctx):
+    """``save_gpkg`` with the cable, slack and fibre break layers as memory layers, each cable layer with a gap.
+
+    The copies are made in the factory, untimed, and take the place of the
+    dataset's layers: a gap before the first cable, so the writer numbers every
+    cable again, and the loops and breaks naming the copies' cables. v1.8.0
+    keeps their cable references through the save (core/cable_links.py), which
+    is what this row measures; how many references name the cable they named
+    before is reported out of the digest, since v1.7.0 keeps none.
+    """
+    from fiberq.core.interchange_fields import cable_link_fields
+    plugin = ctx["plugin"]
+    target = ctx["save_path"]
+    if os.path.exists(target):          # as in save_gpkg: not part of the save
+        os.remove(target)
+    project = QgsProject.instance()
+    renumbered, cable_of = {}, {}
+    for layer in cable_layers():
+        copy, fids = _memory_copy(layer, gap=True)
+        uuids = {feature.id(): feature["fiberq_uuid"] for feature in copy.getFeatures()} \
+            if copy.fields().indexOf("fiberq_uuid") >= 0 else {}
+        renumbered[layer.id()] = (copy, fids)
+        project.removeMapLayer(layer.id())
+        project.addMapLayer(copy)
+        cable_of[copy.id()] = uuids
+    expected = []
+    for layer in [lyr for lyr in project.mapLayers().values() if lyr.name() in LINK_LAYER_NAMES]:
+        layer_id, fid = cable_link_fields(layer.fields().names())
+        copy, _fids = _memory_copy(layer)
+        if layer_id:
+            changes = {}
+            for feature in copy.getFeatures():
+                moved = renumbered.get(feature[layer_id])
+                if moved is None or feature[fid] not in moved[1]:
+                    continue
+                cable, number = moved[0], moved[1][feature[fid]]
+                changes[feature.id()] = {copy.fields().indexOf(layer_id): cable.id(),
+                                         copy.fields().indexOf(fid): number}
+                expected.append((copy.name(), feature.id(), cable_of[cable.id()].get(number)))
+            assert copy.dataProvider().changeAttributeValues(changes)
+        project.removeMapLayer(layer.id())
+        project.addMapLayer(copy)
+    assert expected, "no slack loop or fibre break names a cable"
+
+    def run():
+        plugin.save_all_layers_to_gpkg()
+        assert os.path.exists(target), "no file at the patched save path"
+        size = os.path.getsize(target)
+        assert size > 0, "the saved GeoPackage is empty"
+        kept = 0
+        for name, row_fid, cable_uuid in expected:
+            row_layer = layer_by_name(name)
+            row_layer_id, row_cable_fid = cable_link_fields(row_layer.fields().names())
+            row = row_layer.getFeature(row_fid)
+            cable = QgsProject.instance().mapLayer(row[row_layer_id])
+            named = cable.getFeature(int(row[row_cable_fid])) if cable is not None else None
+            if named is not None and named.isValid() and named["fiberq_uuid"] == cable_uuid:
+                kept += 1
+        return {"_bytes": size, "layers": len(QgsProject.instance().mapLayers()),
+                "_references": len(expected), "_references_kept": kept}
+    return run
+
+
 @scenario("project_open", control=True, mutating=True,
           post="every layer in the dataset comes back")
 def sc_project_open(ctx):

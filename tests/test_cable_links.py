@@ -767,6 +767,351 @@ def test_no_link_keeping_runs_once_it_is_detached(project, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Save all and auto-save: the writer numbers a memory layer's features again
+# ---------------------------------------------------------------------------
+
+class _Bar:
+    def __init__(self):
+        self.warnings = []
+        self.successes = []
+        self.notes = []
+
+    def pushWarning(self, _title, text):
+        self.warnings.append(text)
+
+    def pushCritical(self, _title, text):
+        self.warnings.append(text)
+
+    def pushSuccess(self, _title, text):
+        self.successes.append(text)
+
+    def pushInfo(self, _title, text):
+        self.notes.append(text)
+
+    def pushMessage(self, _title, text, level=None, duration=-1):
+        self.notes.append(text)
+
+
+class _Iface:
+    """What Save all and auto-save ask of QGIS's iface, and of the plugin's core for auto-save's button."""
+
+    def __init__(self):
+        self.bar = _Bar()
+        self.iface = self
+        self.action_auto_gpkg = None
+
+    def messageBar(self):
+        return self.bar
+
+    def mainWindow(self):
+        return None
+
+
+def _renumbered(project, loop_uuid=None, break_uuid=None, uuids=("u-c1", "u-c2", "u-c3", "u-c4"), break_fid=3):
+    """Memory cables C-1, C-2, ... holding ``uuids``, 100 m each along y = 10, 20, ..., with C-2 deleted, so a
+    save into a GeoPackage writes C-3, feature 3, as feature 2; a slack loop on C-3 and a fibre break on cable
+    ``break_fid``, each with the Cable FiberQ UUID given. The three layers."""
+    cables = _memory(project, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(10.0 * number), {"naziv": "C-%d" % number, "duzina_m": 100.0, "slack_m": 0.0,
+                                              "total_len_m": 100.0, "fiberq_uuid": value})
+                      for number, value in enumerate(uuids, 1)])
+    assert cables.dataProvider().deleteFeatures([2])
+    slack = _memory(project, "Optical slack", "Point", SLACK_FIELDS,
+                    [(_point(0.0, 30.0), _loop(cables.id(), 3, loop_uuid))])
+    breaks = _memory(project, "Fiber break", "Point", BREAK_FIELDS,
+                     [(_point(50.0, 10.0 * break_fid), {"naziv": "Fiber break", "cable_layer_id": cables.id(),
+                                                        "cable_fid": break_fid, "cable_uuid": break_uuid,
+                                                        "distance_m": 50.0, "fiberq_uuid": "b-1"})])
+    return cables, slack, breaks
+
+
+def _save_all(monkeypatch, target):
+    """FiberQ's Save all layers to GeoPackage, the file dialog answered with ``target``; the message bar."""
+    from fiberq.core import export_manager
+
+    monkeypatch.setattr(export_manager.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *args, **kwargs: (str(target), "")))
+    iface = _Iface()
+    export_manager.ExportManager(iface).save_all_layers_to_gpkg()
+    return iface.bar
+
+
+def _auto_save_on(monkeypatch, target):
+    """Auto save to GeoPackage ticked, ``target`` the project's GeoPackage: its memory layers move there."""
+    from fiberq.ui.routing_ui import RoutingUI
+
+    class _Button:
+        def blockSignals(self, _value):
+            return False
+
+        def setChecked(self, _value):
+            pass
+
+    core = _Iface()
+    core.action_auto_gpkg = _Button()
+    ui = RoutingUI.__new__(RoutingUI)
+    ui.core = core
+    ui._auto_gpkg_connected = False
+    monkeypatch.setattr(RoutingUI, "_project_gpkg_path", lambda self: str(target))
+    try:
+        ui._toggle_auto_gpkg(True)
+    finally:
+        with contextlib.suppress(TypeError):
+            QgsProject.instance().layerWasAdded.disconnect(ui._on_layer_added_auto_gpkg)
+    return core.bar
+
+
+def _reference(layer, fid=None):
+    """``(cable layer id, cable fid, Cable FiberQ UUID)`` of the row ``fid`` of ``layer`` (its one row by default),
+    as plain values."""
+    feature = layer.getFeature(fid) if fid is not None else next(layer.getFeatures())
+    return (_value(feature, "cable_layer_id"), _value(feature, "cable_fid"), _value(feature, "cable_uuid"))
+
+
+def _numbered(cables, naziv):
+    (fid,) = [feature.id() for feature in cables.getFeatures() if feature["naziv"] == naziv]
+    return fid
+
+
+def _tables(path):
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def test_save_all_keeps_a_loop_and_a_break_on_a_cable_the_save_numbers_again(hooked, tmp_path, monkeypatch):
+    """Save all writes the memory cables into the GeoPackage, and QGIS's writer numbers them from 1: with C-2
+    deleted, C-3 (feature 3) becomes feature 2 and C-4 takes number 3. A loop and a break on C-3 with no Cable
+    FiberQ UUID name C-3 afterwards, by its new number and by its FiberQ ID, and Validate finds nothing (before,
+    their pair named C-4)."""
+    cables, slack, breaks = _renumbered(hooked)
+
+    bar = _save_all(monkeypatch, tmp_path / "saved.gpkg")
+
+    assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    assert cables.providerType() == "ogr" and _numbered(cables, "C-3") == 2, "premise: C-3 was numbered again"
+    assert _reference(slack) == (cables.id(), 2, "u-c3")
+    assert _reference(breaks) == (cables.id(), 2, "u-c3")
+    assert _validate(hooked) == []
+
+
+@pytest.mark.parametrize("path", ["save_all", "auto_save_on", "one_layer"])
+def test_a_loop_and_a_break_with_their_cable_s_id_keep_naming_it_by_number_through_a_save(path, hooked, tmp_path,
+                                                                                          monkeypatch):
+    """The same with the loop and the break holding C-3's FiberQ ID, through Save all, through ticking Auto save
+    to GeoPackage (its memory layers move into the file) and through auto-save taking one layer, the cables: the
+    stored pair is rewritten to C-3's new number, so the two references agree and Validate finds nothing (before,
+    the pair named C-4, which B3 reported as a conflict)."""
+    from fiberq.core.export_manager import export_one_layer_to_gpkg
+
+    cables, slack, breaks = _renumbered(hooked, loop_uuid="u-c3", break_uuid="u-c3")
+    target = tmp_path / "saved.gpkg"
+
+    if path == "save_all":
+        bar = _save_all(monkeypatch, target)
+        assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    elif path == "auto_save_on":
+        bar = _auto_save_on(monkeypatch, target)
+        assert bar.successes == ["Autosave on GeoPackage."], (bar.successes, bar.warnings)
+    else:
+        iface = _Iface()
+        assert export_one_layer_to_gpkg(cables, str(target), iface) is True
+        bar = iface.bar
+        assert slack.providerType() == "memory", "premise: auto-save took the cables alone"
+    assert bar.warnings == []
+    assert cables.providerType() == "ogr" and _numbered(cables, "C-3") == 2, "premise: C-3 was numbered again"
+    assert _reference(slack) == (cables.id(), 2, "u-c3")
+    assert _reference(breaks) == (cables.id(), 2, "u-c3")
+    assert _validate(hooked) == []
+
+
+def test_a_break_whose_pair_named_no_cable_takes_the_one_its_fiberq_id_names_through_a_save(hooked, tmp_path,
+                                                                                            monkeypatch):
+    """A break whose pair names feature 2, deleted (C-2), and whose Cable FiberQ UUID is C-4's: the pair named
+    nothing before the save, so the save sets it from the one cable holding that ID, C-4 under its new number 3
+    (before, it was left naming feature 2, which the save gave C-3)."""
+    cables, slack, breaks = _renumbered(hooked, break_uuid="u-c4", break_fid=2)
+
+    bar = _save_all(monkeypatch, tmp_path / "saved.gpkg")
+
+    assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    assert (_numbered(cables, "C-3"), _numbered(cables, "C-4")) == (2, 3), "premise: the cables were numbered again"
+    assert _reference(breaks) == (cables.id(), 3, "u-c4")
+    assert _reference(slack) == (cables.id(), 2, "u-c3")
+
+
+def test_save_all_keeps_the_references_when_it_builds_the_cable_layer_again(hooked, tmp_path, monkeypatch):
+    """Save all builds a layer again from the GeoPackage when pointing it there leaves it invalid: the layer
+    object is deleted, and below QGIS 3.36 the new one has another layer id. The cable layer's setDataSource is
+    made to name a table the file does not have, which takes that path. The loop (no Cable FiberQ UUID) and the
+    break (with one) on C-3 name C-3 afterwards, under the cable layer's id now and its new number, and by its
+    FiberQ ID; Save all goes on to mark the project changed, write its metadata table and say what it did (before,
+    it stopped at a RuntimeError about the deleted layer, and the pair named C-4)."""
+    cables, slack, breaks = _renumbered(hooked, break_uuid="u-c3")
+    old_id = cables.id()
+    real = cables.setDataSource
+
+    def missing_table(uri, name, provider, *rest):
+        return real(uri.split("|")[0] + "|layername=no_such_table", name, provider, *rest)
+    cables.setDataSource = missing_table
+    hooked.setDirty(False)
+    target = tmp_path / "saved.gpkg"
+
+    with _warnings("fiberq.core.export_manager", "fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+        bar = _save_all(monkeypatch, target)
+
+    (cables,) = [layer for layer in hooked.mapLayers().values() if layer.name() == "Underground cables"]
+    assert cables.providerType() == "ogr" and cables.isValid(), "premise: the cable layer was built again"
+    keeps_id = hasattr(cables, "setId")
+    assert (cables.id() == old_id) is keeps_id, (cables.id(), old_id)
+    assert not [line for line in bar.warnings + lines if "deleted" in line], (bar.warnings, lines)
+    if keeps_id:
+        assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    else:
+        assert bar.successes == [] and len(bar.warnings) == 1, (bar.successes, bar.warnings)
+        assert "could not keep its id" in bar.warnings[0], bar.warnings
+    assert hooked.isDirty() and "_fiberq_metadata" in _tables(str(target))
+    assert _numbered(cables, "C-3") == 2, "premise: C-3 was numbered again"
+    assert _reference(slack) == (cables.id(), 2, "u-c3")
+    assert _reference(breaks) == (cables.id(), 2, "u-c3")
+    assert _validate(hooked) == []
+
+
+def test_save_all_of_a_geopackage_project_reads_nothing_to_keep_the_references(hooked, tmp_path, monkeypatch):
+    """GeoPackage to GeoPackage, QGIS's writer keeps the feature numbers, so Save all of a project whose cable and
+    point layers are GeoPackage tables reads nothing for the cable references: not the pairs of the slack and break
+    layers before the loop, not a cable layer before its move, not the rows or the cables after it (a guard: before
+    1.8.0 nothing was read; mutant: the check that a layer is no GeoPackage table yet left out)."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(hooked, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1"))])
+    _table(a, "Fiber_break", "Point", BREAK_FIELDS,
+           [(_point(50.0), {"naziv": "Fiber break", "cable_layer_id": cables.id(), "cable_fid": 2,
+                            "cable_uuid": None, "distance_m": 50.0, "fiberq_uuid": "b-1"})])
+    slack = _open(hooked, a, "Optical_slack", "Optical slack")
+    breaks = _open(hooked, a, "Fiber_break", "Fiber break")
+    read = []
+    index = cable_links.CableIndex
+
+    def counted(*args, **kwargs):
+        read.append("CableIndex")
+        return index(*args, **kwargs)
+    monkeypatch.setattr(cable_links, "CableIndex", counted)
+    monkeypatch.setattr(cable_links, "_NAMING_READERS", [lambda project: read.append("pairs") or set()],
+                        raising=False)
+    for name in ("_uuids_by_fid", "_all_rows"):
+        monkeypatch.setattr(cable_links, name, lambda *args, _name=name: read.append(_name) or {}, raising=False)
+
+    bar = _save_all(monkeypatch, tmp_path / "b.gpkg")
+
+    assert bar.successes == ["All layers saved to b.gpkg."], (bar.successes, bar.warnings)
+    assert cables.source().startswith(str(tmp_path / "b.gpkg")), "premise: the layers moved into b.gpkg"
+    assert read == []
+    assert _reference(slack) == (cables.id(), 1, "u-c1")
+    assert _reference(breaks) == (cables.id(), 2, None)
+
+
+def test_the_loops_of_a_cable_with_a_blank_or_shared_fiberq_id_keep_their_pair_and_are_counted(hooked, tmp_path,
+                                                                                               monkeypatch):
+    """A cable whose FiberQ ID is blank, or held by another cable of its layer, cannot be followed through the save
+    by its ID: the loop on C-3 (no ID) and the break on C-4 (an ID C-5 holds too) keep their pair as it was, and
+    the save counts them, one line per layer in the log and one warning beside Save all's own message (before, they
+    kept it without a word)."""
+    cables, slack, breaks = _renumbered(hooked, uuids=("u-c1", "u-c2", "", "u-twice", "u-twice"), break_fid=4)
+
+    with _warnings("fiberq.utils.errors") as lines:
+        bar = _save_all(monkeypatch, tmp_path / "saved.gpkg")
+
+    assert _numbered(cables, "C-3") == 2, "premise: the cables were numbered again"
+    assert _reference(slack) == (cables.id(), 3, None)
+    assert _reference(breaks) == (cables.id(), 4, None)
+    counted = ("1 feature(s) name a cable whose FiberQ ID is empty or held by another cable of its layer, so their "
+               "cable reference was left as it was and may now name another cable")
+    assert sorted(lines) == ["GPKG export: Fiber break: " + counted, "GPKG export: Optical slack: " + counted], lines
+    assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    assert len(bar.warnings) == 1 and bar.warnings[0].startswith("Fiber break: " + counted), bar.warnings
+
+
+def test_a_link_layer_whose_save_all_commit_failed_is_left_and_named(hooked, tmp_path, monkeypatch):
+    """A slack layer whose commit Save all could not make (a UNIQUE index refuses the user's add) stays in edit
+    mode with the user's edits, and is not written: the loop saved in it keeps its pair, and the save says so
+    under the layer's name, while the memory cables it names are numbered again (before, nothing was said of its
+    references)."""
+    a = str(tmp_path / "a.gpkg")
+    cables, _slack, breaks = _renumbered(hooked, break_uuid="u-c3")
+    hooked.removeMapLayer(_slack.id())
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0, 30.0), _loop(cables.id(), 3, "u-c3"))])
+    with contextlib.closing(sqlite3.connect(a)) as db:
+        db.execute('CREATE UNIQUE INDEX one_place ON "Optical_slack" (lokacija)')
+        db.commit()
+    slack = _open(hooked, a, "Optical_slack", "Optical slack")
+    assert slack.startEditing()
+    _add(slack, _point(5.0, 30.0), **_loop(cables.id(), 3, "u-c3", own="s-2"))     # lokacija Objekat again
+
+    with _warnings("fiberq.utils.errors") as lines:
+        bar = _save_all(monkeypatch, tmp_path / "saved.gpkg")
+
+    try:
+        assert slack.isEditable() and slack.editBuffer().addedFeatures(), "premise: the commit failed"
+        assert _numbered(cables, "C-3") == 2, "premise: the cables were numbered again"
+        (saved,) = [feature.id() for feature in slack.dataProvider().getFeatures()]
+        assert _reference(slack, saved) == (cables.id(), 3, "u-c3")
+        assert _reference(breaks) == (cables.id(), 2, "u-c3")
+        left = [line for line in lines if line.startswith("GPKG export: Optical slack: it stayed in edit mode after "
+                                                          "its save failed, so the cable references of 2 feature(s)")]
+        assert len(left) == 1, (lines, bar.warnings)
+    finally:
+        slack.rollBack()
+
+
+def test_a_link_layer_that_will_not_start_editing_keeps_its_pair_and_is_named(hooked, tmp_path, monkeypatch):
+    """The break layer is read-only, so the save can open no session in it: the break keeps its pair, now naming
+    C-4, and the save says so under the layer's name, while the loop on C-3 follows it (before, nothing was said
+    and the loop's pair named C-4 too)."""
+    cables, slack, breaks = _renumbered(hooked, break_uuid="u-c3")
+    breaks.setReadOnly(True)
+
+    with _warnings("fiberq.utils.errors") as lines:
+        bar = _save_all(monkeypatch, tmp_path / "saved.gpkg")
+
+    assert _numbered(cables, "C-3") == 2, "premise: the cables were numbered again"
+    assert breaks.readOnly() and breaks.providerType() == "ogr", "premise: the break layer moved, read-only"
+    assert _reference(slack) == (cables.id(), 2, "u-c3")
+    assert _reference(breaks) == (cables.id(), 3, "u-c3")
+    assert lines == ["GPKG export: Fiber break: it would not start editing, so the cable references of 1 "
+                     "feature(s) still use the cables' feature numbers from before this save"], lines
+    assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+
+
+def test_auto_save_writes_the_references_into_a_slack_layer_the_user_is_editing_unsaved(hooked, tmp_path,
+                                                                                        monkeypatch):
+    """Auto-save takes the memory cables into its GeoPackage while the user edits the slack layer: the rewritten
+    reference goes into the user's open session, as one edit QGIS's Undo takes back, and nothing is saved for
+    them; the break layer, not being edited, is rewritten in a session of FiberQ's own and saved (before, the
+    loop's pair named C-4)."""
+    from fiberq.core.export_manager import export_one_layer_to_gpkg
+
+    cables, slack, breaks = _renumbered(hooked, loop_uuid="u-c3")
+    assert slack.startEditing()
+    (loop,) = [feature.id() for feature in slack.getFeatures()]
+    try:
+        assert export_one_layer_to_gpkg(cables, str(tmp_path / "auto.gpkg"), _Iface()) is True
+        assert _numbered(cables, "C-3") == 2, "premise: C-3 was numbered again"
+        assert slack.isEditable() and slack.isModified()
+        assert _reference(slack) == (cables.id(), 2, "u-c3")
+        provider = next(slack.dataProvider().getFeatures())
+        assert (provider["cable_fid"], provider["cable_uuid"]) == (3, "u-c3"), "the user's session was saved"
+        stack = slack.undoStack()
+        assert [stack.text(index) for index in range(stack.count())] == ["Cable references"]
+        stack.undo()
+        assert _reference(slack, loop) == (cables.id(), 3, "u-c3")
+        assert _reference(breaks) == (cables.id(), 2, "u-c3"), "the break layer, not being edited, was not saved"
+    finally:
+        slack.rollBack()
+
+
+# ---------------------------------------------------------------------------
 # In a child process: the plugin as QGIS starts it, transaction groups and undo
 # ---------------------------------------------------------------------------
 
@@ -1149,6 +1494,53 @@ elif SCENARIO == "matrix":
     say("save started from", cables.name(), cables.commitChanges(), cables.commitErrors())
     save_all()
 
+elif SCENARIO == "saveall":
+    # Memory cables C-0, C-1 and C-2 with C-0 deleted, so Save all numbers C-1 and C-2 again, and a loop naming C-1
+    # by both keys whose cable_fid is then set to C-2's: with QGIS in a buffered transaction group, where nothing
+    # keeps the references at the save, or straight through the provider outside groups. Then Save all.
+    for layer in (cables, breaks, slack):
+        project.removeMapLayer(layer.id())
+    cables = QgsVectorLayer("LineString?crs=EPSG:3857&" + CABLE_FIELDS, "Underground cables", "memory")
+    slack = QgsVectorLayer("Point?crs=EPSG:3857&" + SLACK_FIELDS, "Optical slack", "memory")
+    breaks = QgsVectorLayer("Point?crs=EPSG:3857&" + BREAK_FIELDS, "Fiber break", "memory")
+    gone = QgsFeature(cables.fields())
+    gone.setGeometry(line(-100.0))
+    gone.setAttribute("naziv", "C-0")
+    gone.setAttribute("fiberq_uuid", "u-c0")
+    rows = [gone]
+    for geom, attrs in CABLES:
+        feat = QgsFeature(cables.fields())
+        feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        rows.append(feat)
+    ok, rows = cables.dataProvider().addFeatures(rows)
+    assert ok and cables.dataProvider().deleteFeatures([rows[0].id()])
+    for layer in (cables, slack, breaks):
+        project.addMapLayer(layer)
+    loop = QgsFeature(slack.fields())
+    loop.setGeometry(point(0.0, 10.0))
+    for key, value in loop_attrs(cables.id(), fid_of(cables, "C-1"), fiberq_uuid="s-1", cable_uuid="u-c1").items():
+        loop.setAttribute(key, value)
+    ok, (loop,) = slack.dataProvider().addFeatures([loop])
+    assert ok
+    if MODE == "buffered":
+        assert slack.startEditing()
+        change(slack, loop.id(), "cable_fid", fid_of(cables, "C-2"))
+        say("save", slack.commitChanges(), slack.commitErrors())
+    else:
+        assert slack.dataProvider().changeAttributeValues(
+            {loop.id(): {slack.fields().indexOf("cable_fid"): fid_of(cables, "C-2")}})
+    RESULT["before"] = link_rows(slack)
+    from fiberq.core import export_manager
+    export_manager.QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (os.path.join(os.getcwd(), "saved.gpkg"), ""))
+    export_manager.ExportManager(plugin.iface, plugin).save_all_layers_to_gpkg()
+    bar = plugin.iface.messageBar()
+    RESULT["bar"] = {kind: [[str(part) for part in call.args] for call in getattr(bar, kind).call_args_list]
+                     for kind in ("pushWarning", "pushSuccess")}
+    RESULT["cable_layer_id"] = cables.id()
+
 RESULT["cables"] = cable_rows()
 RESULT["slacks"] = link_rows(slack)
 RESULT["breaks"] = link_rows(breaks)
@@ -1323,3 +1715,27 @@ def test_saving_with_link_keeping_attached_does_not_crash_and_keeps_both_referen
     else:
         assert (added["cable_uuid"], edited["cable_uuid"]) == ("u-c1", "u-c2"), output
         assert told == [] and _named(result) == [], output
+
+
+@pytest.mark.parametrize("mode", ["buffered", "plain"])
+def test_save_all_keeps_a_conflict_row_on_the_cable_its_pair_names_and_counts_it(mode, tmp_path):
+    """A loop whose cable_fid was set to C-2 while its Cable FiberQ UUID names C-1: edited with QGIS in a buffered
+    transaction group, where nothing keeps the references at the save, or written outside FiberQ. Save all then
+    numbers the memory cables again. The loop's pair still names C-2, under its new number, and its Cable FiberQ
+    UUID still C-1: B3 names the conflict, and the save counts the row in its report (new API: before 1.8.0
+    nothing kept the references through Save all; mutants: the stored ID taken first, which points the pair at
+    C-1, and, outside groups, link keeping run on the keeper's own save, which gives the loop C-2's ID)."""
+    _grouped(mode)
+    result, output = _run(tmp_path, "saveall_" + mode)
+    (before,) = result["before"]
+    assert (before["cable_fid"], before["cable_uuid"]) == (3, "u-c1"), "premise: the conflict row\n" + output
+    c1, c2 = _cable(result, "C-1")["fid"], _cable(result, "C-2")["fid"]
+    assert (c1, c2) == (1, 2), "premise: Save all numbered the cables again\n" + output
+    (loop,) = result["slacks"]
+    assert (loop["cable_layer_id"], loop["cable_fid"], loop["cable_uuid"]) == (result["cable_layer_id"], c2, "u-c1"), \
+        output
+    assert _named(result) == [("B3", loop["fid"])], output
+    counted = ("Optical slack: 1 feature(s) name one cable by their cable reference and another by their Cable "
+               "FiberQ UUID; each reference still names its own cable, and Validate's rule B3 lists them")
+    assert [line for line in result["warnings"] if counted in line] == ["GPKG export: " + counted], output
+    assert [text for _title, text in result["bar"]["pushSuccess"]] == ["All layers saved to saved.gpkg."], output

@@ -535,6 +535,15 @@ CRITICAL = {
         "_Keeper.write",
         "_stamp_target",
         "write_link",
+        # The keeping through Save all and auto-save: it rewrites the rows a
+        # move into a GeoPackage would leave naming another cable.
+        "keep_links_across_renumber",
+        "_Renumbering.__init__",
+        "_Renumbering.before_move",
+        "_Renumbering.finish",
+        "_Renumbering._rewrite",
+        "_Renumbering._write",
+        "_Renumbering._changed",
     }),
 }
 
@@ -977,8 +986,12 @@ def test_d_package_wide_silence_does_not_grow():
 #: adds, the keeping of a saved session's rows and of one row, its write, the
 #: FiberQ ID it gives a waiting cable, and the link a tool writes), and the
 #: slack manager's refusal of a slack layer it cannot sum, moved out of
-#: _total_slack_onto_cable into _can_total. No R-row moved.
-HARDENED_FUNCTIONS = 255
+#: _total_slack_onto_cable into _can_total. No R-row moved. Then seven,
+#: unclaimed (v1.8.0, WP5-FU-20.8), in core/cable_links.py: the keeping of the
+#: cable references through Save all and auto-save (keep_links_across_renumber,
+#: and its keeper's set-up, its step before each move, its finish, its rewrite,
+#: its write and its changes). No R-row moved.
+HARDENED_FUNCTIONS = 262
 HARDENED_FILES = 30
 
 
