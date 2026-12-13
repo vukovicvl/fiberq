@@ -232,6 +232,20 @@ def data_source_key(layer) -> tuple:
     return (provider, source)
 
 
+def namesake_names(layers, source_of) -> set:
+    """The FiberQ names that layers of more than one data source hold, among ``layers``.
+
+    ``source_of(layer)`` tells the data sources apart (:func:`data_source_key`).
+    A layer whose name is one of them is a namesake: the Preview Map sends a
+    copy of the layers kept in a database into the project under the same
+    names, and such a copy holds every ID of the layer it copies.
+    """
+    sources = {}
+    for layer in layers:
+        sources.setdefault(canonical_layer_name(layer.name()), set()).add(source_of(layer))
+    return {name for name, held in sources.items() if len(held) > 1}
+
+
 def _read_holders(layer, index, values):
     """``(fid, value)`` of each feature of ``layer`` holding one of ``values``, once each."""
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([index])
@@ -376,10 +390,7 @@ class _Save:
     def is_copy(self, layer) -> bool:
         """True when ``layer``'s FiberQ name is held by layers of more than one data source of the project."""
         if self._namesakes is None:
-            sources = {}
-            for other in self.followed():
-                sources.setdefault(canonical_layer_name(other.name()), set()).add(self.source(other))
-            self._namesakes = {name for name, held in sources.items() if len(held) > 1}
+            self._namesakes = namesake_names(self.followed(), self.source)
         return canonical_layer_name(layer.name()) in self._namesakes
 
     def maps(self, layer):

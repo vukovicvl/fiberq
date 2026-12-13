@@ -522,9 +522,11 @@ def _check_orphan_elements(ctx):
 # ---------------------------------------------------------------------------
 
 def _fk_rows(ctx, canonical):
-    """Yield ``(layer, feat, cable_layer_id, cable_fid)`` for features carrying a
-    populated cable reference. Rows with no reference at all are skipped -- an
-    unlinked slack is incomplete (C1's concern), not a broken link."""
+    """Yield ``(layer, feat, cable_layer_id, cable_fid, cable_uuid)`` for features
+    carrying a populated cable reference: the pair, or (on a layer with the
+    ``cable_uuid`` column) the cable's FiberQ ID. Rows with no reference at all
+    are skipped -- an unlinked slack is incomplete (C1's concern), not a broken
+    link."""
     from qgis.core import NULL
 
     for layer in ctx.layers_for(canonical):
@@ -533,12 +535,16 @@ def _fk_rows(ctx, canonical):
         fid_field = _actual_field(names, "cable_fid")
         if not (layer_id_field and fid_field):
             continue
+        uuid_field = fm.CABLE_REFERENCE_FIELD if fm.CABLE_REFERENCE_FIELD in names else ""
         for feat in layer.getFeatures():
             raw_layer_id = feat.attribute(layer_id_field)
             raw_fid = feat.attribute(fid_field)
-            if _is_blank(raw_layer_id, NULL) and _is_blank(raw_fid, NULL):
+            raw_uuid = feat.attribute(uuid_field) if uuid_field else None
+            if _is_blank(raw_uuid, NULL):
+                raw_uuid = None
+            if _is_blank(raw_layer_id, NULL) and _is_blank(raw_fid, NULL) and raw_uuid is None:
                 continue
-            yield layer, feat, raw_layer_id, raw_fid
+            yield layer, feat, raw_layer_id, raw_fid, raw_uuid
 
 
 def _resolve_cable(ctx, raw_layer_id, raw_fid):
@@ -559,56 +565,147 @@ def _resolve_cable(ctx, raw_layer_id, raw_fid):
     return layer, (feat if feat.isValid() else None)
 
 
+def _cable_index(ctx):
+    """Every cable of the project by its FiberQ ID, built once per run when a row carries one."""
+    cached = ctx.cache.get("cable_index")
+    if cached is None:
+        from .cable_links import CableIndex
+        cached = ctx.cache["cable_index"] = CableIndex(ctx.project)
+    return cached
+
+
+def _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid):
+    """The cable a row with a Cable FiberQ UUID names (:mod:`fiberq.core.cable_links`)."""
+    return _cable_index(ctx).resolve(raw_uuid, raw_layer_id, raw_fid, layer)
+
+
 def _fk_checker(canonical, rule_id):
-    """Build the B1/B2 check for one layer -- both carry the identical FK shape."""
+    """Build the B1/B2 check for one layer -- both carry the identical FK shape.
+
+    A row with a Cable FiberQ UUID is checked by that ID first: no cable holds
+    it, or more than one does. A row without one by its pair, as before 1.8.0.
+    """
     def check(ctx):
-        for layer, feat, raw_layer_id, raw_fid in _fk_rows(ctx, canonical):
-            cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
-            if cable_layer is None:
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced cable layer {layer_id} is not in the project")
+        from .cable_links import AMBIGUOUS, GONE
+
+        for layer, feat, raw_layer_id, raw_fid, raw_uuid in _fk_rows(ctx, canonical):
+            details = {"cable_layer_id": str(raw_layer_id), "cable_fid": raw_fid}
+            if raw_uuid is not None:
+                status = _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid).status
+                if status == GONE:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "The referenced cable (FiberQ ID {uuid}) is not in the project")
+                elif status == AMBIGUOUS:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules',
+                        "The referenced cable's FiberQ ID {uuid} belongs to more than one feature (see B4)")
+                else:
+                    continue
                 message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src, layer_id=raw_layer_id)
-            elif cable_feat is None:
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced cable feature {fid} does not exist in layer {layer}")
-                message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src,
-                    fid=raw_fid, layer=cable_layer.name())
-            elif schema.canonical_layer_name(cable_layer.name()) not in _CABLE_LAYERS:
-                # Resolving is not enough: the reference must point at a *cable*.
-                # Found in the field -- a fiber break recorded against the Route
-                # layer, because the break tool searched every line layer. A
-                # break on a trench, or slack on a duct, is not a thing.
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced layer {layer} is not a cable layer")
-                message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src,
-                    layer=cable_layer.name())
+                    QCoreApplication.translate('ValidationRules', src), src, uuid=str(raw_uuid).strip())
+                details["cable_uuid"] = str(raw_uuid).strip()
             else:
-                continue
+                cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+                if cable_layer is None:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced cable layer {layer_id} is not in the project")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src, layer_id=raw_layer_id)
+                elif cable_feat is None:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced cable feature {fid} does not exist in layer {layer}")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src,
+                        fid=raw_fid, layer=cable_layer.name())
+                elif schema.canonical_layer_name(cable_layer.name()) not in _CABLE_LAYERS:
+                    # Resolving is not enough: the reference must point at a *cable*.
+                    # Found in the field -- a fiber break recorded against the Route
+                    # layer, because the break tool searched every line layer. A
+                    # break on a trench, or slack on a duct, is not a thing.
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced layer {layer} is not a cable layer")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src,
+                        layer=cable_layer.name())
+                else:
+                    continue
             yield ValidationIssue(
                 rule_id=rule_id, severity=Severity.ERROR, category=_CAT_REFERENTIAL,
                 message=message,
                 layer_name=layer.name(), layer_id=layer.id(),
                 feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
                 where=_feature_xy(feat),
-                details={"cable_layer_id": str(raw_layer_id), "cable_fid": raw_fid},
+                details=details,
             )
     return check
 
 
+def _feature_named(layer_name, fid):
+    """A feature as a user reads it: "'Aerial cables' feature 4"."""
+    from .identity_sync import IdentityHolder, describe_holders
+    return describe_holders([IdentityHolder("", layer_name, fid)])
+
+
+def _other_cable(ctx, raw_layer_id, raw_fid, raw_uuid):
+    """``(layer, feature)`` of the cable a row's pair names, when that cable does not hold the row's Cable FiberQ
+    UUID; else None."""
+    pair_layer, pair_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+    if pair_feat is None or schema.canonical_layer_name(pair_layer.name()) not in _CABLE_LAYERS:
+        return None
+    if _cable_index(ctx).uuid_of(pair_layer.id(), pair_feat.id()) == str(raw_uuid).strip():
+        return None
+    return pair_layer, pair_feat
+
+
 def _check_fk_spatial(ctx):
     """A resolvable cable reference whose point sits far from that cable usually
-    means the cable was re-routed after the slack/break was placed."""
+    means the cable was re-routed after the slack/break was placed.
+
+    A row with a Cable FiberQ UUID is measured against the cable that ID names.
+    One whose pair names another existing cable, which does not hold that ID,
+    is reported as a conflict instead: FiberQ follows the Cable FiberQ UUID.
+    """
     from qgis.core import QgsGeometry
+
+    from .cable_links import OK
 
     tol = ctx.config.tol
     for canonical in _FK_LAYERS:
-        for layer, feat, raw_layer_id, raw_fid in _fk_rows(ctx, canonical):
-            _cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
-            if cable_feat is None:
-                continue  # broken links are B1/B2's finding, not this one
+        for layer, feat, raw_layer_id, raw_fid, raw_uuid in _fk_rows(ctx, canonical):
+            if raw_uuid is not None:
+                resolution = _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid)
+                if resolution.status != OK:
+                    continue  # B1/B2's finding, not this one
+                holder = resolution.holder
+                other = _other_cable(ctx, raw_layer_id, raw_fid, raw_uuid)
+                if other is not None:
+                    pair_layer, pair_feat = other
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules',
+                        "{feature}: its cable reference names {pair_cable} and its Cable FiberQ UUID names "
+                        "{uuid_cable}; FiberQ follows the Cable FiberQ UUID")
+                    yield ValidationIssue(
+                        rule_id="B3", severity=Severity.WARNING, category=_CAT_REFERENTIAL,
+                        message=_safe_format(
+                            QCoreApplication.translate('ValidationRules', src), src,
+                            feature=_feature_named(layer.name(), feat.id()),
+                            pair_cable=_feature_named(pair_layer.name(), pair_feat.id()),
+                            uuid_cable=_feature_named(holder.layer_name, holder.fid)),
+                        layer_name=layer.name(), layer_id=layer.id(),
+                        feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
+                        where=_feature_xy(feat),
+                        details={"cable_uuid": str(raw_uuid).strip(), "cable_layer_id": str(raw_layer_id),
+                                 "cable_fid": raw_fid},
+                    )
+                    continue
+                cable_layer = ctx.project.mapLayer(holder.layer_id)
+                cable_feat = cable_layer.getFeature(holder.fid) if cable_layer is not None else None
+                if cable_feat is None or not cable_feat.isValid():
+                    continue
+            else:
+                _cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+                if cable_feat is None:
+                    continue  # broken links are B1/B2's finding, not this one
             point = _first_point(feat.geometry())
             cable_geom = cable_feat.geometry()
             if point is None or cable_geom is None or cable_geom.isNull():

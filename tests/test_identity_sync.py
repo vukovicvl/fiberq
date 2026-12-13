@@ -3401,6 +3401,28 @@ def test_a_fiberq_add_that_can_wait_in_a_session_binds_its_id(module, qualname):
     assert "bind_carrier" in source[add:], "%s adds a feature and does not bind its FiberQ ID to it" % qualname
 
 
+#: Every FiberQ write that gives a feature waiting in an open edit session a FiberQ ID of its own, by module and
+#: function: each binds the ID it made to that feature, after making it.
+STAMPING = [
+    ("fiberq.core.cable_links", "_stamp_target"),
+]
+
+
+@pytest.mark.parametrize("module, qualname", STAMPING)
+def test_a_fiberq_id_given_to_a_waiting_feature_is_bound_to_it(module, qualname):
+    """Read from the source, as for the adds above: the ID Place slack gives a cable waiting in a session must stay
+    with that cable at its save. The behaviour is what tests/test_cable_links.py checks."""
+    import importlib
+
+    target = importlib.import_module(module)
+    for part in qualname.split("."):
+        target = getattr(target, part)
+    source = inspect.getsource(target)
+    made = source.find("generate_uuid")
+    assert made >= 0, "premise: %s makes a FiberQ ID" % qualname
+    assert "bind_carrier" in source[made:], "%s gives a feature a FiberQ ID and does not bind it" % qualname
+
+
 def test_fiberq_undo_puts_a_feature_back_with_its_id_beside_a_copy(instance, tmp_path):
     """An old duplicate holds the ID too: the feature FiberQ Undo puts back keeps it, so the undo record still
     names that feature."""
@@ -3744,7 +3766,7 @@ def test_the_plugin_installs_it_first_in_the_dispatcher_and_takes_it_down():
 
     initgui = inspect.getsource(mp.FiberQPlugin.initGui)
     assert "install_identity_sync(" in initgui
-    assert "hooks=[self._identity_sync, self._length_sync]" in initgui
+    assert "hooks=[self._identity_sync, self._link_sync, self._length_sync]" in initgui
     assert initgui.index("install_identity_sync(") < initgui.index("install_commit_dispatch(")
     unload = inspect.getsource(mp.FiberQPlugin.unload)
     assert "identity.detach()" in unload and "self._identity_sync = None" in unload

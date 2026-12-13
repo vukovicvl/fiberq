@@ -18,7 +18,7 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapTool, QgsVertexMarker
 
-from ..core import interchange_fields as fm
+from ..core.cable_links import link_fields, write_link
 from ..i18n import safe_format
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import get_logger
@@ -64,6 +64,7 @@ class FiberBreakTool(QgsMapTool):
                 "naziv": "Name",
                 "cable_layer_id": "Cable layer ID",
                 "cable_fid": "Cable feature ID",
+                "cable_uuid": "Cable FiberQ UUID",
                 "distance_m": "Distance (m)",
                 "segments_hit": "Segments hit",
                 "vreme": "Time",
@@ -187,6 +188,7 @@ class FiberBreakTool(QgsMapTool):
                 new_field("naziv", FieldType.String),
                 new_field("cable_layer_id", FieldType.String),
                 new_field("cable_fid", FieldType.Int),
+                new_field("cable_uuid", FieldType.String),
                 new_field("distance_m", FieldType.Double),
                 new_field("segments_hit", FieldType.Int),
                 new_field("vreme", FieldType.String),
@@ -369,8 +371,8 @@ class FiberBreakTool(QgsMapTool):
         # and writing the modern name into it raises KeyError rather than
         # missing quietly. No such layer has been found in the wild, which is
         # exactly why it is worth resolving here instead of waiting for one.
-        layer_id_field, fid_field = fm.cable_link_fields(ev_layer.fields().names())
-        if not layer_id_field:
+        fields = link_fields(ev_layer)
+        if not fields.layer_id:
             src = QT_TRANSLATE_NOOP(
                 'FiberQBreak',
                 "'{layer}' has no cable reference columns, so the break was not recorded")
@@ -381,14 +383,16 @@ class FiberBreakTool(QgsMapTool):
         ev = QgsFeature(ev_layer.fields())
         ev.setGeometry(QgsGeometry.fromPointXY(snapped_pt if snapped_pt else map_pt))
         ev["naziv"] = "Fiber break"
-        ev[layer_id_field] = lyr.id()
 
         try:
-            ev[fid_field] = int(feat.id())
+            # The pair, and the cable's FiberQ ID where the layer has the
+            # column and the ID names that cable (core/cable_links.py).
+            write_link(ev, fields, lyr, feat, link_layer=ev_layer, errors=errors)
         except (TypeError, ValueError) as exc:
             # -1 is this layer's "the feature id did not survive", and a break
             # that cannot name its cable is worth saying out loud.
-            ev[fid_field] = -1
+            ev[fields.layer_id] = lyr.id()
+            ev[fields.fid] = -1
             errors.add(lyr.name(), f"could not record which cable broke: {describe(exc)}")
 
         ev["distance_m"] = round(distance_m, 3)

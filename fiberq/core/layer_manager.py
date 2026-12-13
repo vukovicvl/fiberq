@@ -791,6 +791,36 @@ def _stylize_objects_layer(layer):
 
 
 # =============================================================================
+# THE SLACK LAYER
+# =============================================================================
+
+#: The names the slack tools find their layer by. Issue #2: all three are in use.
+SLACK_LAYER_NAMES = ("Opticke_rezerve", "Optical slacks", "Optical slack")
+
+
+def find_slack_layer(project=None):
+    """The layer the slack tools write to, or None: found only, never created.
+
+    The first point layer named Opticke_rezerve, Optical slacks or Optical
+    slack, in the order ``project.mapLayers()`` gives, as
+    :meth:`LayerManager.ensure_slack_layer` looks for it. Nothing is changed:
+    no aliases, no column, no new layer, so a reader (a slack total) can ask
+    without adding a layer to the project.
+    """
+    project = project if project is not None else QgsProject.instance()
+    for layer in project.mapLayers().values():
+        try:
+            if not isinstance(layer, QgsVectorLayer) or layer.name() not in SLACK_LAYER_NAMES:
+                continue
+            if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry:
+                return layer
+        except RuntimeError as e:
+            # A layer whose C++ object is already gone.
+            logger.warning(f"Could not look at a layer for the optical slacks: {e}")
+    return None
+
+
+# =============================================================================
 # LAYER MANAGER CLASS
 # =============================================================================
 
@@ -895,20 +925,13 @@ class LayerManager:
 
         # Check if layer exists
         # Issue #2: Check for all possible slack layer names
-        for lyr in project.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry  # noqa: W503
-                    and lyr.name() in ("Opticke_rezerve", "Optical slacks", "Optical slack")  # noqa: W503
-                ):
-                    self._apply_slack_aliases(lyr)
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Error in ensure_slack_layer: {e}")
+        lyr = find_slack_layer(project)
+        if lyr is not None:
+            self._apply_slack_aliases(lyr)
+            ensure_uuid_field(lyr)
+            return lyr
 
-        # Create new layer
+        # Create new layer, with the column its loops keep their cable's FiberQ ID in
         crs = self.get_crs()
         vl = QgsVectorLayer(f"Point?crs={crs}", "Optical slacks", "memory")  # Issue #2: Use plural name
         pr = vl.dataProvider()
@@ -918,6 +941,7 @@ class LayerManager:
             new_field("lokacija", FieldType.String),
             new_field("cable_layer_id", FieldType.String),
             new_field("cable_fid", FieldType.Int),
+            new_field("cable_uuid", FieldType.String),
             new_field("strana", FieldType.String),
             new_field("napomena", FieldType.String),
             new_field(FIBERQ_UUID_FIELD, FieldType.String),

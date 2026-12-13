@@ -593,20 +593,18 @@ def _install_hooks():
 
     The worker builds the plugin without ``initGui``, so no other row runs a
     commit-time hook. v1.7.0 has LengthSync alone, connected to the layers'
-    own commit signals; v1.8.0 runs the FiberQ ID sweep and LengthSync from one
-    commit dispatcher, in that order.
+    own commit signals; v1.8.0 runs the FiberQ ID sweep, the cable reference
+    keeping and LengthSync from one commit dispatcher, in that order.
     """
     project = QgsProject.instance()
     length = _module("fiberq.core.length_sync").install(project)
     installed = [length]
     dispatch = _module("fiberq.core.commit_dispatch")
     if dispatch is not None:
-        identity = _module("fiberq.core.identity_sync")
-        hooks = [length]
-        if identity is not None:
-            hooks.insert(0, identity.install(project))
-            installed.append(hooks[0])
-        installed.append(dispatch.install(project, hooks=hooks))
+        first = [module.install(project) for module in (_module("fiberq.core.identity_sync"),
+                                                        _module("fiberq.core.link_sync")) if module is not None]
+        installed += first
+        installed.append(dispatch.install(project, hooks=first + [length]))
 
     def detach():
         for hook in reversed(installed):
@@ -676,34 +674,66 @@ def _paste_commit(ctx, target, source=None):
     return run, after
 
 
-@scenario("hooked_place_commit", pf="FU-2", mutating=True, needs=("poles",),
-          post="the placed pole is saved with the FiberQ ID it was placed with")
-def sc_hooked_place_commit(ctx):
-    """The commit of one pole that FiberQ placed, with a FiberQ ID it generated, into an open edit session."""
+def _placed(layer, origin, offset):
+    """A new feature of ``layer`` at ``offset`` metres from ``origin``, with a FiberQ ID FiberQ generated."""
     from fiberq.utils.uuid_utils import set_feature_uuid
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(origin.x() + offset, origin.y() + offset)))
+    set_feature_uuid(feature)
+    return feature
+
+
+def _place_commit(ctx, other=None):
+    """Time the commit of one pole FiberQ placed into an open edit session; ``other`` holds an unsaved add meanwhile."""
     layer = role("poles")
     detach = _install_hooks()
     try:
         origin = a_route_vertex()
-        feature = QgsFeature(layer.fields())
-        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(origin.x() + 3.0, origin.y() + 3.0)))
-        set_feature_uuid(feature)
+        if other is not None:
+            assert other.startEditing() and other.addFeature(_placed(other, origin, 6.0))
+        feature = _placed(layer, origin, 3.0)
         placed = str(feature["fiberq_uuid"])
         assert layer.startEditing() and layer.addFeature(feature)
         saved, disconnect = _committed(layer)
     except BaseException:
+        if other is not None and other.isEditable():
+            other.rollBack()
         detach()        # a row that cannot be built leaves no hook on the project
         raise
 
     def run():
         assert layer.commitChanges(), layer.commitErrors()
         assert [str(f["fiberq_uuid"]) for f in saved] == [placed], [f.attributes() for f in saved]
-        return {"saved": len(saved), "kept_its_id": True}
+        facts = {"saved": len(saved), "kept_its_id": True}
+        if other is not None:
+            assert other.isEditable() and len(other.editBuffer().addedFeatures()) == 1
+            facts["other_unsaved_adds"] = 1
+        return facts
 
     def after():
         disconnect()
+        if other is not None and other.isEditable():
+            other.rollBack()
         detach()
     return run, after
+
+
+@scenario("hooked_place_commit", pf="FU-2", mutating=True, needs=("poles",),
+          post="the placed pole is saved with the FiberQ ID it was placed with")
+def sc_hooked_place_commit(ctx):
+    """The commit of one pole that FiberQ placed, with a FiberQ ID it generated, into an open edit session."""
+    return _place_commit(ctx)
+
+
+@scenario("hooked_place_commit_other_open", pf="FU-20.8", mutating=True, needs=("poles", "manholes"),
+          post="the placed pole is saved with the FiberQ ID it was placed with; the manhole add stays unsaved")
+def sc_hooked_place_commit_other_open(ctx):
+    """``hooked_place_commit`` while the Manholes layer holds an unsaved add of its own.
+
+    The FiberQ ID sweep reads the other FiberQ layers through their edit
+    buffers, so an edit session open elsewhere is on the path being timed.
+    """
+    return _place_commit(ctx, other=role("manholes"))
 
 
 @scenario("hooked_paste_commit", pf="FU-2", mutating=True, needs=("poles",),
@@ -804,7 +834,8 @@ def _hooked(ctx, factory, ctx_k=None):
     ``after()``, or at once when the setup raises (a factory raises SystemExit
     on a dataset that cannot support its row). Which hooks ran is reported
     under ``_hooks``, left out of the digest: v1.7.0 runs LengthSync alone,
-    v1.8.0 the FiberQ ID sweep and LengthSync from one commit dispatcher.
+    v1.8.0 the FiberQ ID sweep, the cable reference keeping and LengthSync
+    from one commit dispatcher.
     """
     detach = _install_hooks()
     if ctx_k is not None:
@@ -964,6 +995,42 @@ def sc_project_open(ctx):
     return run
 
 
+@scenario("project_open_twice", pf="FU-20.8", mutating=True,
+          post="every layer in the dataset comes back on the second open")
+def sc_project_open_twice(ctx):
+    """``project_open`` of a copy already opened once, the open a user makes after the first.
+
+    The first open happens in the factory: v1.8.0 adds the ``cable_uuid``
+    column to the slack and fibre break layers there, once. The timed region
+    is the second read and migration pass, which has nothing left to add.
+    """
+    from bench_support import copy_dataset, disable_project_snapping
+    plugin = ctx["plugin"]
+    project = QgsProject.instance()
+    work, files = copy_dataset(ctx["data"], ctx["scratch"])
+    ctx["temp_dirs"].append(work)              # cleaned up with the session's copy
+    expected = ctx["layer_count"]
+
+    def open_once():
+        project.clear()
+        project.layersAdded.connect(plugin._on_layers_added)
+        try:
+            assert project.read(os.path.join(work, files["qgz"]))
+            plugin._run_schema_migrations()
+        finally:
+            project.layersAdded.disconnect(plugin._on_layers_added)
+        disable_project_snapping(project)
+        return len(project.mapLayers())
+
+    open_once()
+
+    def run():
+        count = open_once()
+        assert count == expected, (count, expected)
+        return {"layers": count, "_with_cable_uuid": len(_link_layers_with_cable_uuid())}
+    return run
+
+
 @scenario("bom_open", control=True, needs=("route",),
           post="the layer table is populated")
 def sc_bom_open(ctx):
@@ -995,6 +1062,57 @@ def sc_branch_offset(ctx):
         groups, updated = counted
         return {"groups": int(groups), "updated": int(updated)}
     return run
+
+
+# --- v1.8.0: the dataset variant with a blank cable_uuid column ------------
+#: The layers a slack loop or a fibre break is kept in, by every name the dataset may use.
+LINK_LAYER_NAMES = LAYER_ALIASES["slack"] + ("Opticke_rezerve", "Fiber break", "Prekid vlakna")
+
+#: The rows run again on the variant. The column is blank, so v1.8.0's readers
+#: still name each cable by its pair, while its writers look the cable's FiberQ
+#: ID up among the cables before storing it; v1.7.0 ignores the column.
+CABLE_UUID_ROWS = (
+    "slack_click", "slack_generate", "run_validation", "latent_open",
+    "hooked_place_commit", "hooked_paste_commit", "hooked_paste_commit_memory",
+    "hooked_paste_commit_cross_layer", "hooked_paste_commit_auto_keep", "hooked_manhole_click",
+    "hooked_slack_click", "hooked_lay_cable", "hooked_slack_generate", "hooked_slack_generate_auto",
+)
+
+
+def _link_layers_with_cable_uuid():
+    """The slack and fibre break layers of the project that have a ``cable_uuid`` column."""
+    found = []
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.name() in LINK_LAYER_NAMES and hasattr(layer, "fields") and layer.fields().indexOf("cable_uuid") >= 0:
+            found.append(layer)
+    return found
+
+
+def _add_blank_cable_uuid():
+    """Add a blank ``cable_uuid`` column to the slack and fibre break layers, through their data source."""
+    from fiberq.utils.compat import FieldType, new_field
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.name() not in LINK_LAYER_NAMES or not hasattr(layer, "fields"):
+            continue
+        if layer.fields().indexOf("cable_uuid") < 0:
+            assert layer.dataProvider().addAttributes([new_field("cable_uuid", FieldType.String)])
+            layer.updateFields()
+    assert _link_layers_with_cable_uuid(), "the dataset has no slack or fibre break layer"
+
+
+def _on_cable_uuid_dataset(factory):
+    """``factory``'s row on the dataset variant: the blank column is added before the row is built, untimed."""
+    def variant(ctx):
+        _add_blank_cable_uuid()
+        return factory(ctx)
+    variant.__doc__ = factory.__doc__
+    return variant
+
+
+for _base in CABLE_UUID_ROWS:
+    _spec = REGISTRY[_base]
+    scenario(_base + "_cable_uuid", pf=_spec.pf, control=_spec.control, mutating=True,
+             post=_spec.post, needs=_spec.needs)(_on_cable_uuid_dataset(_spec.factory))
 
 
 def names(include_controls=True):

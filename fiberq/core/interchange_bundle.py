@@ -808,15 +808,15 @@ class InterchangeBundleWriter:
         # That merge is for two of FiberQ's own columns. Unclaimed (WP3 code,
         # found in the v1.6.0 review): a column of the user's own with the name
         # of one this writer fills -- a `Name` or a `name` beside FiberQ's
-        # `naziv`, a `cable_uuid` on a slack layer, an `FQ_TYPE` -- failed the
-        # whole export when the names differed only in case, because a
-        # GeoPackage compares column names as SQLite does, regardless of case;
-        # and when they matched exactly it was merged into FiberQ's column, or
-        # overwritten by it, and lost a value. Measured on 3.22, 3.44 and 4.2.
-        # So FiberQ's names are claimed first, in a pass of their own, and a
-        # column of the user's that wants one keeps its values in fq_extra_json
-        # under its own name: what a reader does with an attribute it has no
-        # column for.
+        # `naziv`, an `FQ_TYPE` -- failed the whole export when the names
+        # differed only in case, because a GeoPackage compares column names as
+        # SQLite does, regardless of case; and when they matched exactly it was
+        # merged into FiberQ's column, or overwritten by it, and lost a value.
+        # Measured on 3.22, 3.44 and 4.2. So FiberQ's names are claimed first,
+        # in a pass of their own, and a column of the user's that wants one
+        # keeps its values in fq_extra_json under its own name: what a reader
+        # does with an attribute it has no column for. (A slack or fibre break
+        # layer's `cable_uuid` is FiberQ's own column from 1.8.0, and written.)
         claimed = {name.lower() for name in wanted} | {"geom"}
         for source in source_fields:
             canonical_name = fm.canonical_field(roster, source.name()) if roster else None
@@ -951,9 +951,16 @@ class InterchangeBundleWriter:
                 payload = _parsed(payload)
 
             if cable_index >= 0 and cable_layer_index >= 0 and cable_fid_index >= 0:
-                resolved = self._resolve(
-                    index, source_feature.attribute(cable_layer_index),
-                    source_feature.attribute(cable_fid_index))
+                # From 1.8.0 a slack loop or fibre break keeps its cable's
+                # FiberQ ID in a column of its own, copied above: that ID is
+                # preferred, and the pair is resolved only for a row without one.
+                stored = feature.attribute(cable_index)
+                if not self._is_blank(stored):
+                    resolved = str(stored).strip()
+                else:
+                    resolved = self._resolve(
+                        index, source_feature.attribute(cable_layer_index),
+                        source_feature.attribute(cable_fid_index))
                 if resolved is not None:
                     feature.setAttribute(cable_index, resolved)
                     if isinstance(payload, dict) and fm.CABLE_REFERENCE_FIELD in payload:

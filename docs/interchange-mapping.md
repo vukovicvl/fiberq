@@ -218,6 +218,7 @@ Element types: `slack`
 | `location` | `lokacija` | text | — | controlled vocabulary — see below |
 | `side` | `strana` | text | — | controlled vocabulary — see below |
 | `note` | `napomena` | text | — | — |
+| `cable_uuid` | `cable_uuid` | text | — | the cable's `fiberq_uuid`, stored from FiberQ 1.8.0: added when a project is opened (GeoPackage and memory layers) and created on the layers FiberQ makes, so an older layer may not carry this column; the export prefers it to `cable_layer_id` + `cable_fid`; same name on both sides |
 | `fiberq_uuid` | `fiberq_uuid` | text | — | identity, never renamed |
 
 ### Fibre breaks
@@ -230,6 +231,7 @@ Element types: `fiber_break`
 | `distance_m` | `distance_m` | real | m | same name on both sides |
 | `segments_hit` | `segments_hit` | integer | — | same name on both sides |
 | `recorded_at` | `vreme` | text | — | — |
+| `cable_uuid` | `cable_uuid` | text | — | the cable's `fiberq_uuid`, stored from FiberQ 1.8.0: added when a project is opened (GeoPackage and memory layers) and created on the layers FiberQ makes, so an older layer may not carry this column; the export prefers it to `cable_layer_id` + `cable_fid`; same name on both sides |
 | `fiberq_uuid` | `fiberq_uuid` | text | — | identity, never renamed |
 
 ### Service areas

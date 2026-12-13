@@ -2260,18 +2260,33 @@ class FiberQPlugin:
             logger.warning(f"Copies and new features will not get their own FiberQ ID this session: {e}")
             self._identity_sync = None
 
+        # --- Slack loops and fibre breaks keep naming their cable (core/link_sync.py) ---
+        # The dispatcher below runs it after the identity sweep, so a cable
+        # added in the same transaction has its FiberQ ID by then. Idempotent
+        # re-init, as above.
+        try:
+            previous = getattr(self, "_link_sync", None)
+            if previous is not None:
+                previous.detach()
+            from .core.link_sync import install as install_link_sync
+            self._link_sync = install_link_sync(QgsProject.instance())
+        except Exception as e:
+            logger.warning(f"Slack loops and fibre breaks will not keep their cable references this session: {e}")
+            self._link_sync = None
+
         # --- One commit-time slot for every layer (core/commit_dispatch.py) ---
-        # It runs the identity and length sweeps above, in that order, when a
-        # layer is saved. In "Automatic transaction groups" a hook writing from
-        # any layer's slot but the one whose save started the group's commit
-        # crashes QGIS; that module says why. Idempotent re-init, as above.
+        # It runs the identity sweep, the cable reference keeping and the
+        # length sweep above, in that order, when a layer is saved. In
+        # "Automatic transaction groups" a hook writing from any layer's slot
+        # but the one whose save started the group's commit crashes QGIS; that
+        # module says why. Idempotent re-init, as above.
         try:
             previous = getattr(self, "_commit_dispatch", None)
             if previous is not None:
                 previous.detach()
             from .core.commit_dispatch import install as install_commit_dispatch
             self._commit_dispatch = install_commit_dispatch(
-                QgsProject.instance(), hooks=[self._identity_sync, self._length_sync])
+                QgsProject.instance(), hooks=[self._identity_sync, self._link_sync, self._length_sync])
         except Exception as e:
             logger.warning(f"FiberQ's commit-time hooks will not run this session: {e}")
             self._commit_dispatch = None
@@ -2852,6 +2867,18 @@ class FiberQPlugin:
            always-on healing behaviour that the version gate would otherwise drop.
         """
         prj = QgsProject.instance()
+
+        # Standing step, at every open: the column a slack loop or fibre break
+        # keeps its cable's FiberQ ID in (core/cable_links.py), added to
+        # GeoPackage and memory layers only, and never to a layer being edited.
+        # A refusal is one WARNING in the log, never a message: the layer then
+        # names its cables by the pair alone, as before 1.8.0.
+        try:
+            from .core.cable_links import ensure_link_fields
+            ensure_link_fields(prj)
+        except Exception as e:
+            logger.warning(f"The Cable FiberQ UUID column could not be checked: {e}")
+
         steps_done = []
         failed_step = ""
         try:
@@ -2922,6 +2949,15 @@ class FiberQPlugin:
             self._identity_sync = None
         except Exception as e:
             logger.warning(f"Could not stop the FiberQ ID sweep: {e}")
+
+        # And the cable reference keeping, with the per-layer slots it connected.
+        try:
+            links = getattr(self, "_link_sync", None)
+            if links is not None:
+                links.detach()
+            self._link_sync = None
+        except Exception as e:
+            logger.warning(f"Could not stop the cable reference keeping: {e}")
 
         # The same for the commit-time slot every layer has: one surviving a
         # reload would run every hook twice per save, on a dead plugin's hooks.
@@ -3301,7 +3337,16 @@ class FiberQPlugin:
         at the default level writes nothing. Deleting a 30 m loop therefore
         left the cable still claiming 30 m of slack: the one number the user
         deleted the loop in order to change.
+
+        From 1.8.0 a loop with a Cable FiberQ UUID names the cable that ID
+        names (core/cable_links.py), whatever its pair says: after Save all or
+        a re-added layer the pair can name another cable. One whose ID no cable
+        holds, or more than one does, re-totals none, and says so. A loop with
+        no Cable FiberQ UUID is read by its pair, as before.
         """
+        from .core.cable_links import AMBIGUOUS, GONE, OK, link_fields, resolve_links
+        from .utils.uuid_utils import is_blank
+
         layer_id_field, fid_field = fm.cable_link_fields(layer.fields().names())
         if not layer_id_field:
             src = QT_TRANSLATE_NOOP(
@@ -3310,16 +3355,37 @@ class FiberQPlugin:
             errors.add(layer.name(), safe_format(self.tr(src), src, layer=layer.name()))
             return set()
 
+        uuid_field = link_fields(layer).uuid
         found = set()
+        by_uuid = {}
         for f in feats:
             raw_layer_id = f[layer_id_field]
             raw_fid = f[fid_field]
+            if uuid_field and not is_blank(f[uuid_field]):
+                by_uuid[f.id()] = (f[uuid_field], raw_layer_id, raw_fid)
+                continue
             if not raw_layer_id or raw_fid is None or str(raw_fid).strip() in ("", "NULL"):
                 continue  # an unlinked slack: there is no cable to re-total
             try:
                 found.add((str(raw_layer_id), int(raw_fid)))
             except (TypeError, ValueError) as exc:
                 errors.add(layer.name(), f"slack feature {f.id()}: {describe(exc)}")
+        for fid, resolution in sorted(resolve_links(QgsProject.instance(), by_uuid, layer).items()):
+            if resolution.status == OK:
+                found.add((resolution.holder.layer_id, resolution.holder.fid))
+                continue
+            if resolution.status == GONE:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQPlugin',
+                    "slack feature {fid}: no cable holds its Cable FiberQ UUID {uuid}, so no cable total was updated")
+            elif resolution.status == AMBIGUOUS:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQPlugin',
+                    "slack feature {fid}: its Cable FiberQ UUID {uuid} belongs to more than one cable, so no cable "
+                    "total was updated")
+            else:
+                continue
+            errors.add(layer.name(), safe_format(self.tr(src), src, fid=fid, uuid=str(by_uuid[fid][0]).strip()))
         return found
 
     def delete_selected(self):

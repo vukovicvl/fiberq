@@ -507,8 +507,10 @@ class InterchangeBundleReader:
         self._cable_refs, self._added, self._detached = {}, set(), {}
         # How often this import added each identity to each layer, and the
         # identities it added more than once, to one layer or to several
-        # (ambiguous).
+        # (ambiguous); the slack and break rows naming one of those, held back
+        # in a layer with the cable_uuid column and in one without it.
         self._added_per_layer, self._ambiguous = {}, set()
+        self._held_back = self._held_back_kept = 0
         # Features whose attributes with no FiberQ column could not be kept,
         # and features with no identity at all.
         self._unusable_extras = self._unkeyed_extras = self._unidentified = 0
@@ -537,8 +539,24 @@ class InterchangeBundleReader:
                 "rule B4 reports them); the relation members and pass-through elements that name them "
                 "were attached to none of those features, and are kept and written out again with the "
                 "next bundle.")
-            result.warnings.append(safe_format(
-                QCoreApplication.translate('FiberQInterchange', src), src, count=len(self._ambiguous)))
+            warning = safe_format(
+                QCoreApplication.translate('FiberQInterchange', src), src, count=len(self._ambiguous))
+            if self._held_back:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQInterchange',
+                    "{rows} slack loop(s) and fibre break(s) that name them keep that FiberQ ID as their Cable "
+                    "FiberQ UUID and no cable layer or feature number; Validate's rules B1 and B2 report them.")
+                warning += " " + safe_format(
+                    QCoreApplication.translate('FiberQInterchange', src), src, rows=self._held_back)
+            if self._held_back_kept:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQInterchange',
+                    "{rows} slack loop(s) and fibre break(s) that name them are in a layer with no Cable FiberQ "
+                    "UUID column: they were attached to no cable, and that FiberQ ID is kept and written out "
+                    "again with the next bundle.")
+                warning += " " + safe_format(
+                    QCoreApplication.translate('FiberQInterchange', src), src, rows=self._held_back_kept)
+            result.warnings.append(warning)
         self._keep_unmodelled_sidecar(gpkg_path, passthrough, result)
         self._keep_foreign_metadata(metadata, passthrough, result)
 
@@ -827,6 +845,15 @@ class InterchangeBundleReader:
         loop the user had moved since, and to re-attach one the user had
         detached. A reference to a cable the project does not have is kept, not
         dropped, and written out again.
+
+        From 1.8.0 the row also gets the cable's FiberQ ID in its own
+        ``cable_uuid`` column, where the layer has one, when no other cable
+        holds that ID (:meth:`~fiberq.core.cable_links.CableIndex.storable`).
+        A reference to an ID this import added more than once names no cable:
+        the row keeps that ID in its ``cable_uuid`` and no pair, where it used
+        to be bound to the feature added last, and Validate's B1 and B2 name
+        it. Without the column it is kept as an unresolved reference is, and
+        the warning counts it apart: B1 and B2 cannot see it there.
         """
         for canonical in ("Optical slack", "Fiber break"):
             layer = self._find_layer(canonical)
@@ -874,6 +901,8 @@ class InterchangeBundleReader:
                 continue
             changes = {}
             unresolved = 0
+            cable_uuid_idx = layer.fields().indexFromName(fm.CABLE_REFERENCE_FIELD)
+            cables = None
             for feature, identity, cable_uuid in referenced:
                 # Only a feature this import added. One already in the project is
                 # as the project has it: a loop the user detached stays detached,
@@ -881,12 +910,26 @@ class InterchangeBundleReader:
                 # reference, which the next bundle writes out again.
                 if identity not in self._added:
                     continue
+                if cable_uuid in self._ambiguous:
+                    if cable_uuid_idx >= 0:
+                        self._held_back += 1
+                        changes[feature.id()] = {cable_uuid_idx: cable_uuid}
+                    else:
+                        self._held_back_kept += 1
+                        self._keep_extra(passthrough, identity, {fm.CABLE_REFERENCE_FIELD: cable_uuid}, result)
+                    continue
                 target = uuid_index.get(cable_uuid)
                 if target is None:
                     unresolved += 1
                     self._keep_extra(passthrough, identity, {fm.CABLE_REFERENCE_FIELD: cable_uuid}, result)
                     continue
                 changes[feature.id()] = {layer_idx: target[0], fid_idx: target[1]}
+                if cable_uuid_idx >= 0:
+                    if cables is None:
+                        from .cable_links import CableIndex
+                        cables = CableIndex(self.project)
+                    if cables.storable(cable_uuid, target[0], target[1], layer):
+                        changes[feature.id()][cable_uuid_idx] = cable_uuid
             if changes:
                 layer.dataProvider().changeAttributeValues(changes)
             if unresolved:

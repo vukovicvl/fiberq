@@ -576,6 +576,27 @@ per click. **Optical Slack** on FiberQ Quick is the terminal version.
   or changing its length with QGIS's own tools, or removing it with Undo (FiberQ), leaves the cable's
   total out of date until you place another loop on that cable.
 
+From FiberQ 1.8.0:
+
+- A slack loop, like a fibre break, also keeps its cable's FiberQ ID, in the column **Cable FiberQ
+  UUID**, when that ID belongs to that cable alone. Opening a project adds the column to the slack
+  and fibre break layers kept in a GeoPackage or another file, or in temporary layers; a layer that
+  is being edited then gets it at the next open. A layer in a database such as PostgreSQL, or one
+  that cannot be changed, keeps naming its cable by the cable's layer and feature number only, as in
+  1.7.0.
+- The cable's slack total, Validate project and the interchange bundle follow that FiberQ ID first.
+  A loop keeps naming its cable when the cable layer is removed and added again, and when the cable
+  was drawn with QGIS's own tools and saved after the loop was placed on it.
+- When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
+  Validate project warns under rule B3, for example "'Optical slacks' feature 7: its cable reference
+  names 'Underground cables' feature 2 and its Cable FiberQ UUID names 'Underground cables' feature
+  1; FiberQ follows the Cable FiberQ UUID".
+- A cable drawn with QGIS's own tools and not saved yet gets its FiberQ ID when you place a loop on
+  it, as an edit of the cable layer. QGIS's **Edit → Undo** on that layer takes the ID back when it
+  reaches that edit, after it has undone the cable's slack and total length, which Place slack
+  writes after it. The cable then gets another FiberQ ID when it is saved, and the loop names a
+  cable that is gone, which Validate project reports under rule B1, as in 1.7.0.
+
 ### 4.10 Optical relations and latent elements
 
 **Relations** manages optical relations: named end-to-end links, such as a main link between two

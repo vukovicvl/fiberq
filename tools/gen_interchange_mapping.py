@@ -54,6 +54,17 @@ FIELD_NOTES = {
         "left at 0)"),
 }
 
+#: The note an on-demand field gets in place of "created only when a feature
+#: needs it", where the plugin creates it at another moment.
+_CABLE_UUID_NOTE = (
+    "the cable's `fiberq_uuid`, stored from FiberQ 1.8.0: added when a project is opened (GeoPackage "
+    "and memory layers) and created on the layers FiberQ makes, so an older layer may not carry this "
+    "column; the export prefers it to `cable_layer_id` + `cable_fid`")
+ON_DEMAND_NOTES = {
+    ("slack", "cable_uuid"): _CABLE_UUID_NOTE,
+    ("fiber_break", "cable_uuid"): _CABLE_UUID_NOTE,
+}
+
 
 def roster_of(layer_name):
     fq_type, _p = ic.type_for_layer(layer_name)
@@ -175,8 +186,8 @@ for roster, title in ROSTER_TITLES:
             (roster, stored), ("text", "", False, (), False))
         notes = []
         if on_demand:
-            notes.append("**on demand** — created only when a feature needs it, "
-                         "so a layer may not carry this column")
+            notes.append(ON_DEMAND_NOTES.get((roster, stored), "**on demand** — created only when a feature "
+                                             "needs it, so a layer may not carry this column"))
         if has_map:
             notes.append("controlled vocabulary — see below")
         elif options:

@@ -1,0 +1,1325 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Slack loops and fibre breaks name their cable by its FiberQ ID (WP5-FU-20.8).
+
+A slack loop (Optical slack) and a fibre break (Fiber break) used to name their cable only by its layer id and
+feature number, ``cable_layer_id`` and ``cable_fid``. Both are local to one project and one edit session: a cable
+digitised with QGIS and saved after the loop was placed on it, the new part of a QGIS Split, and a cable layer
+removed and added again all leave the pair naming a feature that is not there, and Validate's rule B1 reports the
+loop. From FiberQ 1.8.0 a loop and a break also keep the cable's FiberQ ID, in the column ``cable_uuid`` ("Cable
+FiberQ UUID") that a project open adds to GeoPackage and memory layers (``core/cable_links.py``). Place slack,
+Generate and the fibre break tool write it where it names the cable alone; the save keeps a row's two references
+together (``core/link_sync.py``, a hook of the commit dispatcher); and the slack totals, Validate's B1-B3 and the
+bundle export and import follow the ID first.
+
+Nothing is guessed. An ID no cable holds, or more than one does, leaves the row as it is, for B1 and B2 to report;
+and a copy of the cables in another data source, such as the Preview Map's, does not count against the cables of
+the row's own data source.
+
+The edits run as QGIS's tools make them, each inside an edit command. The cases with the plugin started as QGIS
+starts it (``initGui`` with ``FakeIface``), in a transaction group or with an undo, run in a child process each: a
+crash there takes the process with it. The others run in a local project, or in QgsProject.instance(), emptied
+around the test, where Place slack and the slack totals read it. QGIS's own Split runs outside transaction groups
+only: headless, in an automatic group, it hangs on QGIS 3.40, 4.2 and 4.4 with no plugin code involved.
+"""
+import contextlib
+import inspect
+import logging
+import os
+import sqlite3
+
+import pytest
+from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+from support.child import run_driver
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+CABLE_FIELDS = ("field=naziv:string&field=duzina_m:double&field=slack_m:double&field=total_len_m:double"
+                "&field=fiberq_uuid:string")
+#: A slack and a break layer as 1.7.0 made them, and with the column a 1.8.0 project open adds.
+OLD_SLACK_FIELDS = ("field=tip:string&field=duzina_m:double&field=lokacija:string&field=strana:string"
+                    "&field=cable_layer_id:string&field=cable_fid:integer&field=fiberq_uuid:string")
+SLACK_FIELDS = OLD_SLACK_FIELDS + "&field=cable_uuid:string"
+OLD_BREAK_FIELDS = ("field=naziv:string&field=cable_layer_id:string&field=cable_fid:integer"
+                    "&field=distance_m:double&field=fiberq_uuid:string")
+BREAK_FIELDS = OLD_BREAK_FIELDS + "&field=cable_uuid:string"
+
+#: B1's two messages for a row with a Cable FiberQ UUID.
+GONE = "The referenced cable (FiberQ ID {uuid}) is not in the project"
+SHARED = "The referenced cable's FiberQ ID {uuid} belongs to more than one feature (see B4)"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures, layers and QGIS's gestures
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def empty_registry(monkeypatch):
+    """Every test starts with an empty trust registry: an ID another test left trusted, or bound to a feature,
+    would change what a write here vouches for."""
+    from collections import OrderedDict
+
+    from fiberq.utils import uuid_utils
+    monkeypatch.setattr(uuid_utils, "_trusted", OrderedDict(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_sourced", set(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_bound", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def canvas_not_rendering(qgis_canvas):
+    """pytest-qgis's canvas draws the layers of QgsProject.instance() in a worker thread, as
+    tests/test_cable_type_migration.py says. A draw of a GeoPackage a test has just written, while the test edits
+    it, leaves the test's own connection unable to read the file: on QGIS 4.4 the namesake slack total below failed
+    in 6 of 19 runs during a draw, and in none of 20 with the canvas not drawing. No test here needs the canvas."""
+    qgis_canvas.setRenderFlag(False)
+    yield
+    qgis_canvas.setRenderFlag(True)
+
+
+@pytest.fixture
+def project(qgis_app):
+    """A local project, never QgsProject.instance()."""
+    prj = QgsProject()
+    prj.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    yield prj
+    prj.removeAllMapLayers()
+
+
+@pytest.fixture
+def instance(qgis_app):
+    """QgsProject.instance(), which Place slack, the slack totals and a project open read, emptied around the
+    test."""
+    prj = QgsProject.instance()
+    prj.clear()
+    yield prj
+    prj.clear()
+
+
+@pytest.fixture
+def hooked(instance):
+    """The FiberQ ID sweep, the cable reference keeping and the dispatcher that runs them at every save, attached
+    as initGui wires them. On a tree before 1.8.0, which has no cable reference keeping, the sweep alone."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+    from fiberq.core.identity_sync import IdentitySync
+
+    hooks = [IdentitySync(instance)]
+    with contextlib.suppress(ImportError):
+        from fiberq.core.link_sync import LinkSync
+        hooks.append(LinkSync(instance))
+    for hook in hooks:
+        hook.attach()
+    dispatch = CommitDispatch(instance, hooks)
+    dispatch.attach()
+    yield instance
+    dispatch.detach()
+    for hook in hooks:
+        hook.detach()
+
+
+def _feature(layer, geometry, **attrs):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(geometry)
+    for name, value in attrs.items():
+        feature.setAttribute(name, value)
+    return feature
+
+
+def _point(x, y=0.0):
+    return QgsGeometry.fromPointXY(QgsPointXY(x, y))
+
+
+def _line(y=0.0, x0=0.0, x1=100.0):
+    return QgsGeometry.fromPolylineXY([QgsPointXY(x0, y), QgsPointXY((x0 + x1) / 2.0, y), QgsPointXY(x1, y)])
+
+
+def _table(path, table, geometry, fields, rows):
+    """Write one table of the GeoPackage at ``path`` as QGIS writes one: ``rows`` = [(geometry, attributes)]."""
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), table, "memory")
+    if rows:
+        assert mem.dataProvider().addFeatures([_feature(mem, geom, **attrs) for geom, attrs in rows])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = table
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+
+
+def _open(project, path, table, name):
+    layer = QgsVectorLayer("%s|layername=%s" % (path, table), name, "ogr")
+    assert layer.isValid(), name
+    project.addMapLayer(layer)
+    return layer
+
+
+def _memory(project, name, geometry, fields, rows=()):
+    layer = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    if rows:
+        assert layer.dataProvider().addFeatures([_feature(layer, geom, **attrs) for geom, attrs in rows])[0]
+    project.addMapLayer(layer)
+    return layer
+
+
+def _cables(project, path, name="Underground cables", rows=(("C-1", "u-c1", 0.0), ("C-2", "u-c2", 100.0))):
+    """A cable table of the GeoPackage at ``path``, opened in ``project``: ``rows`` = [(naziv, FiberQ ID, y)], a
+    100 m cable each along y, with fids 1, 2, ... in that order."""
+    table = name.replace(" ", "_")
+    _table(path, table, "LineString", CABLE_FIELDS,
+           [(_line(y), {"naziv": naziv, "duzina_m": 100.0, "slack_m": 0.0, "total_len_m": 100.0,
+                        "fiberq_uuid": uuid}) for naziv, uuid, y in rows])
+    return _open(project, path, table, name)
+
+
+def _loop(cable_layer_id, cable_fid, cable_uuid, metres=20.0, own="s-1"):
+    """A slack loop's attributes: the pair, the Cable FiberQ UUID and the loop's own FiberQ ID."""
+    return {"tip": "Terminal", "duzina_m": metres, "lokacija": "Objekat", "strana": "od",
+            "cable_layer_id": cable_layer_id, "cable_fid": cable_fid, "cable_uuid": cable_uuid, "fiberq_uuid": own}
+
+
+def _write_rows(layer, rows):
+    """Rows written straight through the provider, as a save made elsewhere leaves them; their fids."""
+    ok, features = layer.dataProvider().addFeatures([_feature(layer, geom, **attrs) for geom, attrs in rows])
+    assert ok
+    return [feature.id() for feature in features]
+
+
+def _add(layer, geometry, **attrs):
+    """QGIS's Add Feature: one edit command around addFeature."""
+    feature = _feature(layer, geometry, **attrs)
+    layer.beginEditCommand("Feature added")
+    assert layer.addFeature(feature)
+    layer.endEditCommand()
+    return feature
+
+
+def _save(layer):
+    assert layer.commitChanges(), layer.commitErrors()
+
+
+def _blank(value):
+    """None, NULL (a NULL QVariant on QGIS 3) or empty text. The test's own, so it runs on any tree."""
+    return value is None or (hasattr(value, "isNull") and value.isNull()) or not str(value).strip()
+
+
+def _value(feature, name):
+    """``feature[name]`` as plain data: None for a blank value or a column the layer does not have."""
+    index = feature.fields().indexOf(name)
+    if index < 0 or _blank(feature.attribute(index)):
+        return None
+    return feature.attribute(index)
+
+
+def _columns(path, table):
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return [row[1] for row in db.execute('PRAGMA table_info("%s")' % table)]
+
+
+def _schema_version(path):
+    """SQLite's count of the changes to the file's tables, one more for each column added."""
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return db.execute("PRAGMA schema_version").fetchone()[0]
+
+
+def _place_slack(cable_layer, fid, side="od", manager=None):
+    """FiberQ's Place slack on one end of cable ``fid``, as its map tool does on a click there. With no
+    ``manager`` the slack goes to the project's Optical slack layer and no cable total is updated."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.tools.slack_tool import SlackPlaceTool
+    from fiberq.utils.errors import OperationErrors
+
+    tool = SlackPlaceTool.__new__(SlackPlaceTool)
+    tool.iface = FakeIface()
+    tool.plugin = manager
+    tool.canvas = None
+    tool.params = {"tip": "Terminal", "duzina_m": 20, "lokacija": "Objekat"}
+    cable = cable_layer.getFeature(fid)
+    polyline = cable.geometry().asPolyline()
+    at = QgsPointXY(polyline[0] if side == "od" else polyline[-1])
+    tool._resolve = lambda point: (cable_layer, cable, side, at)
+    tool._nearest_node = lambda point: (None, None, None)
+    with OperationErrors("Place slack", tool.iface) as errors:
+        tool._place_slack(at, errors)
+    assert not errors.problems, errors.problems
+
+
+def _recompute(cable_layer, fid):
+    """FiberQ's slack total of one cable, as every slack edit asks for it: ``(slack_m, problems)``."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.slack_manager import SlackManager
+    from fiberq.utils.errors import OperationErrors
+
+    errors = OperationErrors("Recompute slack", FakeIface())
+    SlackManager(FakeIface()).recompute_slack_for_cable(cable_layer.id(), fid, errors)
+    return float(cable_layer.getFeature(fid)["slack_m"]), errors.problems
+
+
+def _validate(project):
+    """Validate's rules B1, B2 and B3: ``[(rule, layer, fid, message)]``."""
+    from fiberq.core import validation_manager as vm
+    from fiberq.core import validation_rules as vr
+
+    result = vm.run_validation(project, rules=[rule for rule in vr.RULES if rule.id in ("B1", "B2", "B3")])
+    assert not result.rule_errors, result.rule_errors
+    return [(issue.rule_id, issue.layer_name, issue.feature_id, issue.message) for issue in result.issues]
+
+
+class _Lines(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _warnings(*names):
+    """The WARNING lines the loggers ``names`` write inside the block."""
+    handler = _Lines()
+    loggers = [logging.getLogger(name) for name in names]
+    for logger in loggers:
+        logger.addHandler(handler)
+    try:
+        yield handler.lines
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
+
+
+# ---------------------------------------------------------------------------
+# Two references, compared as values
+# ---------------------------------------------------------------------------
+
+def test_two_cable_references_compare_as_values_not_as_types(qgis_app):
+    """QGIS 3 reads an empty value as NULL, a null QVariant, and QGIS 4 as None; a REAL column reads the feature
+    number 3 as 3.0 and a text column as '3'. Link keeping compares the three parts of a reference through one
+    comparator, so none of those is a change to write; a feature number that is no whole number equals nothing,
+    and its row is reported, not rewritten (new API; mutant: the parts compared as they are read)."""
+    from qgis.core import NULL
+
+    from fiberq.core.cable_links import same_link
+
+    assert same_link(("L1", 3, "u-1"), (" L1 ", 3.0, "u-1 "))
+    assert same_link(("L1", "3", NULL), ("L1", 3, ""))
+    assert same_link((NULL, NULL, NULL), (None, "", "  "))
+    assert not same_link(("L1", 3, "u-1"), ("L1", 4, "u-1"))
+    assert not same_link(("L1", 3, "u-1"), ("L2", 3, "u-1"))
+    assert not same_link(("L1", 3, "u-1"), ("L1", 3, "u-2"))
+    assert not same_link(("L1", "3.5", None), ("L1", "3.5", None)), "a number that is no whole number equals nothing"
+
+
+# ---------------------------------------------------------------------------
+# Which cable an ID names: the row's own data source first
+# ---------------------------------------------------------------------------
+
+def test_a_namesake_copy_in_another_data_source_does_not_make_a_cable_s_id_ambiguous(project, tmp_path):
+    """The Preview Map sends a copy of the cables into the project under the same names, holding every ID. A loop
+    stored beside the GeoPackage cables names the GeoPackage cable; a cable of another FiberQ name holding the
+    same ID is a real duplicate, and the ID names no cable (new API; mutant: holders in a namesake copy counted
+    like near ones)."""
+    from fiberq.core.cable_links import AMBIGUOUS, OK, CableIndex, resolve_links
+
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(project, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [])
+    slack = _open(project, a, "Optical_slack", "Optical slack")
+    _cables(project, str(tmp_path / "copy.gpkg"))
+    for found in (CableIndex(project).resolve("u-c1", None, None, slack),
+                  resolve_links(project, {1: ("u-c1", None, None)}, slack)[1]):
+        assert found.status == OK, found
+        assert (found.holder.layer_id, found.holder.fid) == (cables.id(), 1), found
+
+    _cables(project, str(tmp_path / "aerial.gpkg"), name="Aerial cables", rows=(("A-1", "u-c1", 200.0),))
+    for found in (CableIndex(project).resolve("u-c1", None, None, slack),
+                  resolve_links(project, {1: ("u-c1", None, None)}, slack)[1]):
+        assert found.status == AMBIGUOUS, found
+
+
+def test_a_loop_in_a_memory_layer_resolves_through_the_data_source_its_pair_names(project, tmp_path):
+    """A memory slack layer beside GeoPackage cables is stored where no cable is, so the row's own data source is
+    the one of the cable layer its pair names: there the ID has one holder, and the namesake copy elsewhere does
+    not count. The pair holds a feature number of the edit buffer, as Place slack writes it on a cable not saved
+    yet (new API; mutant: no data source taken from the pair, which counts the copy and leaves the ID
+    ambiguous)."""
+    from fiberq.core.cable_links import OK, CableIndex
+
+    cables = _cables(project, str(tmp_path / "a.gpkg"))
+    _cables(project, str(tmp_path / "copy.gpkg"))
+    slack = _memory(project, "Optical slack", "Point", SLACK_FIELDS)
+    found = CableIndex(project).resolve("u-c1", cables.id(), -3, slack)
+    assert found.status == OK, found
+    assert (found.holder.layer_id, found.holder.fid) == (cables.id(), 1), found
+
+
+def test_a_memory_loop_whose_cable_layer_was_added_again_beside_a_namesake_copy_is_left_for_b1(hooked, tmp_path):
+    """The limit of that rule: once the cable layer was removed and added again, the pair names a layer that is
+    gone and a memory slack layer has no data source of its own, so the GeoPackage cable and its namesake copy
+    both hold the ID. The loop is left as it was, and B1 says why (before 1.8.0, B1 said the pair's layer is not
+    in the project)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(hooked, a)
+    _cables(hooked, str(tmp_path / "copy.gpkg"))
+    slack = _memory(hooked, "Optical slack", "Point", SLACK_FIELDS)
+    old_id = cables.id()
+    hooked.removeMapLayer(old_id)
+    _open(hooked, a, "Underground_cables", "Underground cables")
+    assert slack.startEditing()
+    _add(slack, _point(10.0), **_loop(old_id, 1, "u-c1"))
+    _save(slack)
+
+    (row,) = list(slack.getFeatures())
+    assert (row["cable_layer_id"], row["cable_fid"], row["cable_uuid"]) == (old_id, 1, "u-c1"), "the row was changed"
+    named = [(rule, message) for rule, layer, _fid, message in _validate(hooked) if layer == "Optical slack"]
+    assert named == [("B1", SHARED.format(uuid="u-c1"))], named
+
+
+# ---------------------------------------------------------------------------
+# Writing a link: an ID only where it names the cable alone
+# ---------------------------------------------------------------------------
+
+def test_a_loop_on_one_of_two_cables_sharing_an_id_is_left_for_b1_when_that_cable_is_deleted(instance, tmp_path):
+    """Two cables in two GeoPackages hold one FiberQ ID: a duplicate an old Split or Paste left, which rule B4
+    reports. A loop placed on one of them stores only the pair, since the ID does not name its cable alone. When
+    the user then deletes that cable as the copy, the loop names a feature that is gone, and B1 reports it, as
+    before 1.8.0: it is not moved to the other cable (new API; mutant: write_link stores the cable's ID whoever
+    else holds it, which moves the loop)."""
+    a = str(tmp_path / "a.gpkg")
+    underground = _cables(instance, a, rows=(("C-1", "u-dup", 0.0),))
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    aerial = _cables(instance, str(tmp_path / "b.gpkg"), name="Aerial cables", rows=(("C-2", "u-dup", 100.0),))
+    _place_slack(aerial, 1)
+    (loop,) = list(slack.getFeatures())
+    assert _value(loop, "cable_uuid") is None, "the loop stored an ID two cables hold"
+
+    assert aerial.startEditing() and aerial.deleteFeature(1)
+    _save(aerial)
+    named = [(rule, fid) for rule, layer, fid, _message in _validate(instance) if layer == "Optical slack"]
+    assert named == [("B1", loop.id())], named
+    assert _recompute(underground, 1)[0] == 0.0, "the loop was counted for the other cable"
+
+
+# ---------------------------------------------------------------------------
+# Readers: the ID first
+# ---------------------------------------------------------------------------
+
+def test_a_loop_whose_pair_and_id_name_two_cables_is_warned_by_b3_and_counted_by_its_id(instance, tmp_path):
+    """A loop whose pair names cable 2 and whose Cable FiberQ UUID names cable 1, as an edit of the pair saved
+    where link keeping does not run leaves it (a buffered transaction group, FiberQ 1.7.0): B3 names both cables,
+    and the slack totals follow the ID (before 1.8.0, B3 measured the loop against cable 2 and its total counted
+    it)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    (fid,) = _write_rows(slack, [(_point(0.0), _loop(cables.id(), 2, "u-c1"))])
+
+    b3 = [message for rule, _layer, _fid, message in _validate(instance) if rule == "B3"]
+    assert b3 == ["'Optical slack' feature %d: its cable reference names 'Underground cables' feature 2 and its "
+                  "Cable FiberQ UUID names 'Underground cables' feature 1; FiberQ follows the Cable FiberQ UUID"
+                  % fid], b3
+    assert _recompute(cables, 1)[0] == 20.0
+    assert _recompute(cables, 2)[0] == 0.0
+
+
+def test_loops_and_breaks_follow_their_cable_through_a_remove_and_re_add_of_its_layer(instance, tmp_path):
+    """A cable layer removed and added again has another layer id, so every pair names a layer that is gone; the
+    loops and breaks still name their cables by the ID, and nothing is reported (before 1.8.0, B1 and B2 named
+    each row and the totals counted none)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [])
+    _table(a, "Fiber_break", "Point", BREAK_FIELDS, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    breaks = _open(instance, a, "Fiber_break", "Fiber break")
+    _write_rows(slack, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+                        (_point(100.0), _loop(cables.id(), 1, "u-c1", 30.0, "s-2")),
+                        (_point(0.0, 100.0), _loop(cables.id(), 2, "u-c2", 15.0, "s-3"))])
+    _write_rows(breaks, [(_point(50.0), {"naziv": "Fiber break", "cable_layer_id": cables.id(), "cable_fid": 1,
+                                         "cable_uuid": "u-c1", "distance_m": 50.0, "fiberq_uuid": "b-1"})])
+    instance.removeMapLayer(cables.id())
+    cables = _open(instance, a, "Underground_cables", "Underground cables")
+
+    assert _validate(instance) == []
+    assert _recompute(cables, 1)[0] == 50.0
+    assert _recompute(cables, 2)[0] == 15.0
+
+
+def _shared_id_bundle(tmp_path):
+    """A bundle in which two cables hold the FiberQ ID u-cable-1 and a slack loop, u-slack-1, names it; its path."""
+    from fiberq.core.interchange_bundle import InterchangeBundleWriter
+
+    source = QgsProject()
+    source.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    lon, lat = 21.90, 43.32
+    cables = QgsVectorLayer("LineString?crs=EPSG:4326&field=fiberq_uuid:string(64)", "Underground cables",
+                            "memory")
+    ok, (first, _second) = cables.dataProvider().addFeatures([
+        _feature(cables, QgsGeometry.fromPolylineXY([QgsPointXY(lon, lat + dy), QgsPointXY(lon + 0.01, lat + dy)]),
+                 fiberq_uuid="u-cable-1") for dy in (0.0, 0.001)])
+    assert ok
+    source.addMapLayer(cables)
+    slack = QgsVectorLayer("Point?crs=EPSG:4326&field=fiberq_uuid:string(64)&field=duzina_m:double"
+                           "&field=cable_layer_id:string&field=cable_fid:integer", "Optical slack", "memory")
+    _write_rows(slack, [(QgsGeometry.fromPointXY(QgsPointXY(lon, lat)),
+                         {"fiberq_uuid": "u-slack-1", "duzina_m": 20.0, "cable_layer_id": cables.id(),
+                          "cable_fid": first.id()})])
+    source.addMapLayer(slack)
+    bundle = str(tmp_path / "b.gpkg")
+    assert InterchangeBundleWriter(source).write(bundle, layers=[cables, slack]).ok
+    source.clear()
+    return bundle
+
+
+def test_an_imported_loop_naming_an_id_two_imported_cables_share_is_held_back_for_b1(project, tmp_path):
+    """A bundle in which two cables hold the FiberQ ID a slack loop names: the import cannot tell which cable the
+    loop belongs to. It keeps the ID as the loop's Cable FiberQ UUID and gives it no pair, so the ID travels on in
+    the next bundle and B1 names the loop, and its warning counts the loop (before 1.8.0 the loop was bound to the
+    cable added last)."""
+    from fiberq.core.interchange_import import InterchangeBundleReader
+
+    result = InterchangeBundleReader(project).read(_shared_id_bundle(tmp_path))
+    assert result.ok, result.errors
+    (layer,) = [lyr for lyr in project.mapLayers().values() if lyr.name() == "Optical slack"]
+    (loop,) = list(layer.getFeatures())
+    assert (_value(loop, "cable_layer_id"), _value(loop, "cable_fid")) == (None, None), (
+        "the loop was bound to one of the two cables")
+    assert _value(loop, "cable_uuid") == "u-cable-1"
+    named = [(rule, message) for rule, lyr, _fid, message in _validate(project) if lyr == "Optical slack"]
+    assert named == [("B1", SHARED.format(uuid="u-cable-1"))], named
+    assert [warning for warning in result.warnings
+            if "1 slack loop(s) and fibre break(s) that name them keep that FiberQ ID" in warning], result.warnings
+
+
+def test_an_imported_loop_held_back_in_a_layer_with_no_cable_uuid_column_is_kept_and_counted_apart(project,
+                                                                                                   tmp_path):
+    """The same bundle imported into a project whose slack layer has no Cable FiberQ UUID column, as a layer in a
+    database can be: the loop gets no pair, the ID is kept as a reference the import could not resolve, and the
+    warning counts the loop apart, since B1 and B2 cannot see it there (before 1.8.0 the loop was bound to the
+    cable added last)."""
+    import json
+
+    from fiberq.core import interchange as ic
+    from fiberq.core.interchange_import import InterchangeBundleReader
+
+    slack = _memory(project, "Optical slack", "Point", "field=fiberq_uuid:string(64)&field=duzina_m:double"
+                    "&field=cable_layer_id:string&field=cable_fid:integer")
+    result = InterchangeBundleReader(project).read(_shared_id_bundle(tmp_path))
+    assert result.ok, result.errors
+    assert slack.fields().indexOf("cable_uuid") < 0, "premise: the slack layer has no Cable FiberQ UUID column"
+    (loop,) = list(slack.getFeatures())
+    assert (_value(loop, "cable_layer_id"), _value(loop, "cable_fid")) == (None, None), (
+        "the loop was bound to one of the two cables")
+    stored = json.loads(project.readEntry(*ic.PASSTHROUGH_ENTRY, "")[0] or "[]")
+    kept = [json.loads(row["payload_json"]) for row in stored
+            if row.get("owner_uuid") == "u-slack-1" and row.get("kind") == ic.EXTENSION_KIND_ATTRIBUTES]
+    assert [payload.get("cable_uuid") for payload in kept] == ["u-cable-1"], stored
+    assert [rule for rule, lyr, _fid, _message in _validate(project) if lyr == "Optical slack"] == [], (
+        "premise: B1 and B2 cannot see the loop there")
+    assert [warning for warning in result.warnings
+            if "1 slack loop(s) and fibre break(s) that name them are in a layer with no Cable FiberQ UUID column"
+            in warning], result.warnings
+    assert not [warning for warning in result.warnings if "keep that FiberQ ID as their Cable" in warning], (
+        result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Slack totals: the slack layers of the cable's own data source
+# ---------------------------------------------------------------------------
+
+def test_a_namesake_copy_of_the_slack_layer_first_in_the_project_is_not_counted_twice(instance, tmp_path):
+    """A copy of the slack layer in another data source, the first slack layer in the project's order, holding the
+    same loops: each loop counts once, from the cable's own data source (a guard: before 1.8.0 the total read the
+    first slack layer only; mutant: every slack layer of the project summed, which counts each loop twice)."""
+    a, b = str(tmp_path / "a.gpkg"), str(tmp_path / "copy.gpkg")
+    cables = _cables(instance, a)
+    rows = [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+            (_point(100.0), _loop(cables.id(), 1, "u-c1", 30.0, "s-2"))]
+    _table(a, "Opticke_rezerve", "Point", SLACK_FIELDS, rows)
+    _table(b, "Optical_slacks", "Point", SLACK_FIELDS, rows)
+    _open(instance, a, "Opticke_rezerve", "Opticke_rezerve")
+    _open(instance, b, "Optical_slacks", "Optical slacks")
+    first = next(layer.name() for layer in instance.mapLayers().values()
+                 if layer.name() in ("Opticke_rezerve", "Optical slacks"))
+    assert first == "Optical slacks", "premise: the copy is the first slack layer in the project's order"
+
+    assert _recompute(cables, 1) == (50.0, [])
+
+
+def test_a_slack_total_with_no_slack_layer_adds_none_and_says_so(instance, tmp_path):
+    """A total asked for where there is no slack layer at all: refused, and no layer is made for it (before
+    1.8.0 the total made FiberQ's memory "Optical slacks" and added it to the project)."""
+    cables = _cables(instance, str(tmp_path / "a.gpkg"))
+    slack_m, problems = _recompute(cables, 1)
+    assert list(instance.mapLayers()) == [cables.id()], "the slack total added a layer"
+    assert problems == [(None, "there is no optical slack layer to total")], problems
+    assert slack_m == 0.0
+
+
+def test_a_loop_in_fiberq_s_memory_slack_layer_beside_geopackage_cables_is_counted(instance, tmp_path):
+    """GeoPackage cables and no slack layer: Place slack makes FiberQ's memory "Optical slacks", stored where no
+    cable is. Its loops count toward their cable, and the total adds no layer (a guard; mutant: the slack layers
+    of the cable's own data source only, which counts none)."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.slack_manager import SlackManager
+
+    cables = _cables(instance, str(tmp_path / "a.gpkg"))
+    _place_slack(cables, 1, manager=SlackManager(FakeIface()))
+    made = [layer for layer in instance.mapLayers().values() if layer.id() != cables.id()]
+    assert [(layer.name(), layer.providerType()) for layer in made] == [("Optical slacks", "memory")]
+    assert _recompute(cables, 1) == (20.0, [])
+    assert len(instance.mapLayers()) == 2, "the slack total added a layer"
+
+
+def test_loops_in_a_slack_layer_of_another_geopackage_are_counted(instance, tmp_path):
+    """The slack layer in a GeoPackage of its own, the only one in the project (a guard; mutant: the slack layers
+    of the cable's own data source only)."""
+    cables = _cables(instance, str(tmp_path / "a.gpkg"))
+    b = str(tmp_path / "b.gpkg")
+    _table(b, "Optical_slack", "Point", SLACK_FIELDS,
+           [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+            (_point(100.0), _loop(cables.id(), 1, None, 30.0, "s-2"))])
+    _open(instance, b, "Optical_slack", "Optical slack")
+    assert _recompute(cables, 1) == (50.0, [])
+
+
+# ---------------------------------------------------------------------------
+# The column, added when a project is opened
+# ---------------------------------------------------------------------------
+
+def _open_project(monkeypatch):
+    """What QGIS runs a second after it reads a project (main_plugin.py, ``_run_schema_migrations``): the plugin's
+    message bar, where nothing about the column may appear."""
+    from support.core_env import CoreIface, wired_plugin
+
+    iface = CoreIface(units_per_pixel=1.0)
+    # FiberQ reports to QGIS's global iface when it is given none (utils/errors.py), so this one stands in for it.
+    monkeypatch.setattr("qgis.utils.iface", iface)
+    plugin = wired_plugin(iface)
+    plugin._run_schema_migrations()
+    return iface.messageBar().messages
+
+
+def test_a_project_open_gives_geopackage_and_memory_link_layers_the_column_once(instance, tmp_path, monkeypatch):
+    """The slack and fibre break layers of a GeoPackage, and a memory slack layer, get the Cable FiberQ UUID column
+    at the open, with its alias; the cable layers do not. The next open changes nothing in the file (before 1.8.0
+    no layer got the column)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    _table(a, "Fiber_break", "Point", OLD_BREAK_FIELDS, [])
+    layers = [_open(instance, a, "Optical_slack", "Optical slack"), _open(instance, a, "Fiber_break", "Fiber break"),
+              _memory(instance, "Optical slacks", "Point", OLD_SLACK_FIELDS)]
+
+    _open_project(monkeypatch)
+    for layer in layers:
+        index = layer.fields().indexOf("cable_uuid")
+        assert index >= 0, "%s has no Cable FiberQ UUID column" % layer.name()
+        assert layer.attributeAlias(index) == "Cable FiberQ UUID"
+    assert "cable_uuid" in _columns(a, "Optical_slack") and "cable_uuid" in _columns(a, "Fiber_break")
+    assert cables.fields().indexOf("cable_uuid") < 0
+
+    before = _schema_version(a)
+    _open_project(monkeypatch)
+    assert _schema_version(a) == before, "the next open changed the file's tables"
+    assert [name for name in layers[0].fields().names() if name.startswith("cable_u")] == ["cable_uuid"]
+
+
+def test_a_read_only_layer_keeps_naming_its_cables_by_the_pair_and_the_log_says_why_once(instance, tmp_path,
+                                                                                         monkeypatch):
+    """A slack layer set read-only gets no column: one WARNING in the log, no message, and the layer keeps naming
+    its cables by the pair (before 1.8.0 the open said nothing, as no column was asked for)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    _write_rows(slack, [(_point(0.0), {"tip": "Terminal", "duzina_m": 20.0, "cable_layer_id": cables.id(),
+                                       "cable_fid": 1, "fiberq_uuid": "s-1"})])
+    slack.setReadOnly(True)
+
+    with _warnings("fiberq.core.cable_links", "fiberq.utils.errors", "fiberq.main_plugin") as lines:
+        pushed = _open_project(monkeypatch)
+    about = [line for line in lines if "cable_uuid" in line]
+    assert len(about) == 1 and "read-only" in about[0], lines
+    assert not [text for _method, text in pushed if "cable_uuid" in text or "Cable FiberQ UUID" in text], pushed
+    assert slack.fields().indexOf("cable_uuid") < 0 and "cable_uuid" not in _columns(a, "Optical_slack")
+    assert _validate(instance) == []
+    assert _recompute(cables, 1) == (20.0, [])
+
+
+def test_no_column_is_added_to_a_database_table_at_the_open(project, tmp_path):
+    """Only a file or a memory layer gets the column: a table in a database is never altered when a project is
+    opened (new API; mutant: the provider not asked, which adds the column to the layer that only says it is
+    PostgreSQL's)."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    slack = _open(project, a, "Optical_slack", "Optical slack")
+    slack.providerType = lambda: "postgres"
+
+    with _warnings("fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+        assert cable_links.ensure_link_fields(project) == 0
+    assert slack.fields().indexOf("cable_uuid") < 0 and "cable_uuid" not in _columns(a, "Optical_slack")
+    assert lines == []
+
+
+# ---------------------------------------------------------------------------
+# The hook's life cycle
+# ---------------------------------------------------------------------------
+
+def test_the_plugin_runs_link_keeping_between_the_id_sweep_and_the_lengths():
+    """FiberQPlugin needs a live iface, so the wiring is read from the source, as test_identity_sync does: the
+    keeping is installed after the FiberQ ID sweep and before the dispatcher, which runs the three hooks in that
+    order, and unload() takes it down after the sweep and before the dispatcher."""
+    import fiberq.main_plugin as mp
+
+    initgui = inspect.getsource(mp.FiberQPlugin.initGui)
+    assert "hooks=[self._identity_sync, self._link_sync, self._length_sync]" in initgui
+    calls = ("install_identity_sync(", "install_link_sync(", "install_commit_dispatch(")
+    order = [initgui.index(call) for call in calls]
+    assert order == sorted(order), order
+    unload = inspect.getsource(mp.FiberQPlugin.unload)
+    assert "links.detach()" in unload and "self._link_sync = None" in unload
+    order = [unload.index(call) for call in ("identity.detach()", "links.detach()", "dispatch.detach()")]
+    assert order == sorted(order), order
+
+
+def test_link_keeping_watches_each_recorded_layer_once_and_lets_go_at_detach(project, monkeypatch):
+    """In an automatic transaction group link keeping records the rows of a layer at its save and forgets them
+    when the layer's next edit session starts: one editingStarted slot per recorded layer, made once whatever the
+    number of saves, and gone at detach with the project's three slots (new API; mutant: the slot made at every
+    save)."""
+    from fiberq.core import link_sync
+    from fiberq.utils.errors import OperationErrors
+
+    monkeypatch.setattr(link_sync, "is_passthrough", lambda layer: True)    # an automatic group's save
+    cables = _memory(project, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(0.0), {"naziv": "C-1", "fiberq_uuid": "u-c1"})])
+    slack = _memory(project, "Optical slack", "Point", SLACK_FIELDS)
+    breaks = _memory(project, "Fiber break", "Point", BREAK_FIELDS)
+
+    def receivers():
+        return (project.receivers(project.layersAdded), project.receivers(project.layersWillBeRemoved),
+                project.receivers(project.cleared))
+    before = receivers()
+    sync = link_sync.LinkSync(project)
+    sync.attach()
+    sync.attach()
+    assert receivers() == tuple(count + 1 for count in before)
+    for layer in (slack, breaks):
+        assert layer.startEditing()
+        _add(layer, _point(5.0), cable_layer_id=cables.id(), cable_fid=1)
+    for _save_number in range(3):
+        sync.sweep([slack, breaks], OperationErrors("Save"))
+    assert (slack.receivers(slack.editingStarted), breaks.receivers(breaks.editingStarted)) == (1, 1)
+    assert sorted(sync._records) == sorted([slack.id(), breaks.id()])
+
+    sync.detach()
+    sync.detach()
+    assert (slack.receivers(slack.editingStarted), breaks.receivers(breaks.editingStarted)) == (0, 0)
+    assert receivers() == before
+    assert sync._records == {} and sync._record_slots == {}
+    slack.rollBack()
+    breaks.rollBack()
+
+
+def test_no_link_keeping_runs_once_it_is_detached(project, monkeypatch):
+    """A save dispatched after LinkSync.detach() runs none of its code, even if the dispatcher still lists it (new
+    API; mutant: sweep without its attached check)."""
+    from fiberq.core import cable_links
+    from fiberq.core.commit_dispatch import CommitDispatch
+    from fiberq.core.link_sync import LinkSync
+
+    kept = []
+    real = cable_links.keep_links_in_buffer
+
+    def spy(layer, *args, **kwargs):
+        kept.append(layer.name())
+        return real(layer, *args, **kwargs)
+    monkeypatch.setattr(cable_links, "keep_links_in_buffer", spy)
+    cables = _memory(project, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(0.0), {"naziv": "C-1", "fiberq_uuid": "u-c1"})])
+    slack = _memory(project, "Optical slack", "Point", SLACK_FIELDS)
+    sync = LinkSync(project)
+    sync.attach()
+    dispatch = CommitDispatch(project, [sync])
+    dispatch.attach()
+    try:
+        assert slack.startEditing()
+        _add(slack, _point(5.0), cable_layer_id=cables.id(), cable_fid=1)
+        _save(slack)
+        assert kept == ["Optical slack"], "premise: a save runs link keeping"
+        (row,) = list(slack.getFeatures())
+        assert row["cable_uuid"] == "u-c1", "premise: link keeping gave the loop its cable's FiberQ ID"
+        sync.detach()
+        assert slack.startEditing()
+        _add(slack, _point(50.0), cable_layer_id=cables.id(), cable_fid=1)
+        _save(slack)
+        assert kept == ["Optical slack"], "link keeping ran after detach"
+    finally:
+        dispatch.detach()
+
+
+# ---------------------------------------------------------------------------
+# In a child process: the plugin as QGIS starts it, transaction groups and undo
+# ---------------------------------------------------------------------------
+
+DRIVER = r'''
+import contextlib
+import json
+import logging
+import os
+import sqlite3
+import sys
+
+REPO = @@REPO@@
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsLineString, QgsPoint, QgsPointXY, QgsProject, QgsVectorFileWriter,
+                       QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt.QtWidgets import QMessageBox
+
+# No window is expected; one would wait for a click until the time limit.
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+from fiberq.main_plugin import FiberQPlugin
+from fiberq.utils.errors import OperationErrors
+
+CASE = @@CASE@@
+SCENARIO, MODE = CASE.rsplit("_", 1)
+PATH = os.path.join(os.getcwd(), "network.gpkg")
+COPY = os.path.join(os.getcwd(), "copy.gpkg")
+X, Y = 2437000.0, 5365000.0
+LINES = []
+WARNINGS = []
+RESULT = {}
+
+
+def say(*a):
+    LINES.append(" ".join(str(x) for x in a))
+    print(*a, flush=True)
+
+
+class Warnings(logging.Handler):
+    def emit(self, record):
+        WARNINGS.append(record.getMessage())
+
+
+for _name in ("fiberq.core.cable_links", "fiberq.core.link_sync", "fiberq.utils.errors", "fiberq.main_plugin"):
+    with contextlib.suppress(ImportError):
+        __import__(_name)
+    logging.getLogger(_name).addHandler(Warnings(logging.WARNING))
+
+
+def blank(value):
+    return value is None or (hasattr(value, "isNull") and value.isNull()) or not str(value).strip()
+
+
+def plain(value):
+    if blank(value):
+        return None
+    return value if isinstance(value, (int, float)) else str(value)
+
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+project.setEllipsoid("EPSG:7030")
+if MODE in ("auto", "mixed"):
+    if hasattr(project, "setTransactionMode"):
+        project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+elif MODE == "buffered":
+    project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
+
+
+def line(y, x0=0.0, length=400.0):
+    return QgsGeometry.fromPolylineXY([QgsPointXY(X + x0, Y + y), QgsPointXY(X + x0 + length / 2.0, Y + y),
+                                       QgsPointXY(X + x0 + length, Y + y)])
+
+
+def point(x, y):
+    return QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + y))
+
+
+def table(path, name, geometry, fields, rows):
+    """One table of a GeoPackage, written as QGIS writes one."""
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    feats = []
+    for geom, attrs in rows:
+        feat = QgsFeature(mem.fields())
+        feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        feats.append(feat)
+    if feats:
+        assert mem.dataProvider().addFeatures(feats)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+
+
+CABLE_FIELDS = ("field=naziv:string&field=duzina_m:double&field=slack_m:double&field=total_len_m:double"
+                "&field=fiberq_uuid:string")
+# The comparator case stores the slack's cable feature number in a REAL column and the break's in a text one.
+SLACK_FID, BREAK_FID = ("double", "string") if SCENARIO == "spy" else ("integer", "integer")
+SLACK_FIELDS = ("field=tip:string&field=duzina_m:double&field=lokacija:string&field=strana:string"
+                "&field=cable_layer_id:string&field=cable_fid:%s&field=fiberq_uuid:string" % SLACK_FID)
+BREAK_FIELDS = ("field=naziv:string&field=cable_layer_id:string&field=cable_fid:%s&field=distance_m:double"
+                "&field=fiberq_uuid:string" % BREAK_FID)
+if SCENARIO != "open":
+    # The column a 1.8.0 project open adds; the open case starts without it.
+    SLACK_FIELDS += "&field=cable_uuid:string"
+    BREAK_FIELDS += "&field=cable_uuid:string"
+CABLES = [(line(0.0), {"naziv": "C-1", "duzina_m": 400.0, "slack_m": 0.0, "total_len_m": 400.0, "fiberq_uuid": "u-c1"}),
+          (line(100.0), {"naziv": "C-2", "duzina_m": 400.0, "slack_m": 0.0, "total_len_m": 400.0,
+                         "fiberq_uuid": "u-c2"})]
+table(PATH, "Underground_cables", "LineString", CABLE_FIELDS, CABLES)
+table(PATH, "Fiber_break", "Point", BREAK_FIELDS, [])
+if MODE != "mixed":
+    table(PATH, "Optical_slack", "Point", SLACK_FIELDS, [])
+if SCENARIO == "cutpaste-copy":
+    # The Preview Map's copy of the cables: another data source, the same layer name, every ID.
+    table(COPY, "Underground_cables", "LineString", CABLE_FIELDS, CABLES[:1])
+
+# The plugin as QGIS starts it. Its schema migration runs from a timer a second or two later, which never fires
+# here; the open case runs it by hand, where QGIS would.
+OPEN_PROJECT = FiberQPlugin._run_schema_migrations
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = None
+
+
+def start_plugin():
+    global plugin
+    plugin = FiberQPlugin(FakeIface())
+    plugin.initGui()
+
+
+if SCENARIO != "open":
+    start_plugin()
+
+
+def load(path, table_name, name):
+    layer = QgsVectorLayer("%s|layername=%s" % (path, table_name), name, "ogr")
+    assert layer.isValid(), name
+    project.addMapLayer(layer)
+    return layer
+
+
+cables = load(PATH, "Underground_cables", "Underground cables")
+breaks = load(PATH, "Fiber_break", "Fiber break")
+if MODE == "mixed":
+    slack = QgsVectorLayer("Point?crs=EPSG:3857&" + SLACK_FIELDS, "Optical slack", "memory")
+    project.addMapLayer(slack)
+else:
+    slack = load(PATH, "Optical_slack", "Optical slack")
+copy = load(COPY, "Underground_cables", "Underground cables") if SCENARIO == "cutpaste-copy" else None
+RESULT["cable_layer_id"] = cables.id()
+
+
+def fid_of(layer, name):
+    return next(f.id() for f in layer.getFeatures() if f["naziv"] == name)
+
+
+def add(layer, geom, **attrs):
+    """QGIS's Add Feature: one edit command around addFeature. Returns the new feature's fid."""
+    feat = QgsFeature(layer.fields())
+    feat.setGeometry(geom)
+    for key, value in attrs.items():
+        feat.setAttribute(key, value)
+    layer.beginEditCommand("Feature added")
+    assert layer.addFeature(feat)
+    layer.endEditCommand()
+    return feat.id()
+
+
+def change(layer, fid, field, value):
+    """The attribute table's edit of one cell: one edit command."""
+    layer.beginEditCommand("Attribute changed")
+    assert layer.changeAttributeValue(fid, layer.fields().indexOf(field), value)
+    layer.endEditCommand()
+
+
+def loop_attrs(cable_layer_id=None, cable_fid=None, **more):
+    attrs = {"tip": "Terminal", "duzina_m": 20.0, "lokacija": "Objekat", "strana": "od",
+             "cable_layer_id": cable_layer_id, "cable_fid": cable_fid}
+    attrs.update(more)
+    return attrs
+
+
+def place_slack(cable_fid, side="od"):
+    """FiberQ's Place slack on one end of a cable, as its map tool does on a click there."""
+    from fiberq.tools.slack_tool import SlackPlaceTool
+    tool = SlackPlaceTool.__new__(SlackPlaceTool)
+    tool.iface = plugin.iface
+    tool.plugin = plugin
+    tool.canvas = None
+    tool.params = {"tip": "Terminal", "duzina_m": 20, "lokacija": "Objekat"}
+    cable = cables.getFeature(cable_fid)
+    polyline = cable.geometry().asPolyline()
+    at = QgsPointXY(polyline[0] if side == "od" else polyline[-1])
+    tool._resolve = lambda p: (cables, cable, side, at)
+    tool._nearest_node = lambda p: (None, None, None)
+    with OperationErrors("Place slack", plugin.iface) as errors:
+        tool._place_slack(at, errors)
+    say("place slack on", cable_fid, side, "problems", errors.problems)
+
+
+def save_all():
+    for layer in (cables, slack, breaks):
+        if layer.isEditable():
+            say("save", layer.name(), layer.commitChanges(), layer.commitErrors())
+
+
+def cable_rows():
+    return [{"fid": f.id(), "naziv": plain(f["naziv"]), "fiberq_uuid": plain(f["fiberq_uuid"]),
+             "slack_m": plain(f["slack_m"])} for f in cables.dataProvider().getFeatures()]
+
+
+def link_rows(layer):
+    names = [name for name in ("cable_layer_id", "cable_fid", "cable_uuid", "fiberq_uuid", "duzina_m")
+             if name in layer.fields().names()]
+    rows = []
+    for f in layer.dataProvider().getFeatures():
+        row = {name: plain(f[name]) for name in names}
+        row["fid"] = f.id()
+        rows.append(row)
+    return rows
+
+
+def disk_columns(table_name):
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % PATH, uri=True)) as db:
+        return [row[1] for row in db.execute('PRAGMA table_info("%s")' % table_name)]
+
+
+if SCENARIO == "place":
+    # QGIS's Add Feature of a cable, its FiberQ ID blank, then FiberQ's Place slack on it before the cable is saved.
+    assert cables.startEditing()
+    new = add(cables, line(200.0, length=250.0), naziv="C-new", slack_m=0.0)
+    say("cable added", new, "waiting", cables.editBuffer().isFeatureAdded(new))
+    place_slack(new)
+    save_all()
+    saved = fid_of(cables, "C-new")
+    with OperationErrors("Recompute slack", plugin.iface) as errors:
+        plugin._recompute_slack_for_cable(cables.id(), saved, errors)
+    say("recompute after the save", errors.problems)
+    save_all()
+
+elif SCENARIO == "split":
+    # QGIS's Split Features of C-1, then Place slack on the new part before the cable layer is saved.
+    assert cables.startEditing()
+    cables.beginEditCommand("Features split")
+    result = cables.splitFeatures(QgsLineString([QgsPoint(X + 100.0, Y - 50.0), QgsPoint(X + 100.0, Y + 50.0)]),
+                                  False, False)
+    cables.endEditCommand()
+    parts = sorted(cables.editBuffer().addedFeatures())
+    say("split", result, "new parts", parts)
+    place_slack(parts[0])
+    save_all()
+
+elif SCENARIO == "record":
+    # One session of an automatic group: a QGIS add of a loop naming C-1 by its pair, saved; its pair then edited
+    # to C-2, saved again.
+    assert slack.startEditing()
+    loop = add(slack, point(0.0, 10.0), **loop_attrs(cables.id(), fid_of(cables, "C-1")))
+    say("save 1", slack.commitChanges(False), slack.commitErrors())
+    RESULT["after save 1"] = link_rows(slack)
+    change(slack, loop, "cable_fid", fid_of(cables, "C-2"))
+    say("save 2", slack.commitChanges(False), slack.commitErrors())
+    RESULT["after save 2"] = link_rows(slack)
+    save_all()
+
+elif SCENARIO == "spy":
+    # One session of an automatic group: a loop with no pair whose ID no cable holds (left as it is, its pair
+    # NULL), a loop naming C-1 by 1.0 in a REAL column and by its ID, a break naming it by '1' in a text column and
+    # by its ID, and a loop with the pair only, which the first save gives C-1's ID. The second save, after an
+    # edit that leaves every reference alone, must write no reference.
+    assert slack.startEditing()
+    loops = [add(slack, point(0.0, 10.0), **loop_attrs(fiberq_uuid="s-null", cable_uuid="u-gone")),
+             add(slack, point(10.0, 10.0), **loop_attrs(cables.id(), 1.0, fiberq_uuid="s-real", cable_uuid="u-c1")),
+             add(slack, point(20.0, 10.0), **loop_attrs(cables.id(), 1.0, fiberq_uuid="s-pair"))]
+    add(breaks, point(30.0, 0.0), naziv="Fiber break", cable_layer_id=cables.id(), cable_fid="1", distance_m=30.0,
+        fiberq_uuid="b-text", cable_uuid="u-c1")
+    say("save 1", slack.commitChanges(False), slack.commitErrors())
+    RESULT["after save 1"] = link_rows(slack) + link_rows(breaks)
+    change(slack, loops[1], "duzina_m", 25.0)
+    WRITES = []
+    for layer in (slack, breaks):
+        def spy(fid, index, value, *rest, _layer=layer, _real=layer.changeAttributeValue):
+            name = _layer.fields().at(index).name()
+            if name in ("cable_layer_id", "cable_fid", "cable_uuid"):
+                WRITES.append([_layer.name(), fid, name, str(value)])
+            return _real(fid, index, value, *rest)
+        layer.changeAttributeValue = spy
+    say("save 2", slack.commitChanges(False), slack.commitErrors())
+    RESULT["writes at save 2"] = WRITES
+    save_all()
+
+elif SCENARIO.startswith("cutpaste"):
+    # QGIS's Cut of C-1 and Paste of it into the same layer, then Place slack on both ends of the paste.
+    assert cables.startEditing()
+    clipboard = QgsFeature(cables.getFeature(fid_of(cables, "C-1")))
+    cables.beginEditCommand("Features cut")
+    assert cables.deleteFeature(clipboard.id())
+    cables.endEditCommand()
+    paste = QgsFeature(cables.fields())
+    paste.setGeometry(QgsGeometry(clipboard.geometry()))
+    for name in cables.fields().names():
+        if name != "fid":
+            paste.setAttribute(name, clipboard[name])
+    cables.beginEditCommand("Features pasted")
+    assert cables.addFeature(paste)
+    cables.endEditCommand()
+    place_slack(paste.id(), "od")
+    place_slack(paste.id(), "do")
+    save_all()
+    with contextlib.suppress(ImportError):
+        from fiberq.core.cable_links import CableIndex
+        index = CableIndex(project)
+        RESULT["resolved"] = [[resolution.status, resolution.holder.layer_id if resolution.holder else None]
+                              for resolution in (index.resolve(row["cable_uuid"], row["cable_layer_id"],
+                                                               row["cable_fid"], slack)
+                                                 for row in link_rows(slack))]
+    RESULT["copy_layer_id"] = copy.id() if copy is not None else None
+
+elif SCENARIO == "undo":
+    # QGIS's Add Feature of a cable, Place slack on it, then QGIS's Undo on the cable layer, step by step, until
+    # the FiberQ ID Place slack gave the cable is taken back; then the save.
+    assert cables.startEditing()
+    new = add(cables, line(200.0, length=250.0), naziv="C-new", slack_m=0.0)
+    place_slack(new)
+    stack = cables.undoStack()
+    RESULT["stack"] = [stack.text(i) for i in range(stack.count())]
+    given = plain(cables.getFeature(new)["fiberq_uuid"])
+    undone = 0
+    while stack.canUndo() and not blank(cables.getFeature(new)["fiberq_uuid"]):
+        stack.undo()
+        undone += 1
+    RESULT["undo"] = {"given": given, "steps": undone, "cable still there": cables.getFeature(new).isValid()}
+    save_all()
+
+elif SCENARIO == "open":
+    # The slack layer has an edit session open, with a QGIS add in it, when the plugin starts and the project
+    # open runs; the column is added at the next open, once the session is saved.
+    assert slack.startEditing()
+    add(slack, point(0.0, 10.0), **loop_attrs(cables.id(), fid_of(cables, "C-1"), fiberq_uuid="s-1"))
+    start_plugin()
+    OPEN_PROJECT(plugin)
+    RESULT["while editing"] = {"column": slack.dataProvider().fields().indexOf("cable_uuid") >= 0,
+                               "on disk": "cable_uuid" in disk_columns("Optical_slack"),
+                               "added": len(slack.editBuffer().addedFeatures()), "modified": slack.isModified()}
+    save_all()
+    OPEN_PROJECT(plugin)
+    RESULT["next open"] = {"column": slack.fields().indexOf("cable_uuid") >= 0,
+                           "on disk": disk_columns("Optical_slack")}
+
+elif SCENARIO == "matrix":
+    # A loop beside C-2 saved naming C-1 by both keys; then a QGIS add of a loop beside C-1 naming it by its pair,
+    # the saved loop's pair edited from C-1 to C-2, and a QGIS add of a cable, then a save started from the cable
+    # layer.
+    assert slack.startEditing()
+    add(slack, point(0.0, 98.0), **loop_attrs(cables.id(), fid_of(cables, "C-1"), fiberq_uuid="s-saved",
+                                              cable_uuid="u-c1"))
+    say("loop saved", slack.commitChanges(), slack.commitErrors())
+    saved = next(f.id() for f in slack.getFeatures() if f["fiberq_uuid"] == "s-saved")
+    assert cables.startEditing()
+    if not slack.isEditable():
+        assert slack.startEditing()
+    add(cables, line(200.0, length=250.0), naziv="C-new", slack_m=0.0)
+    add(slack, point(0.0, 2.0), **loop_attrs(cables.id(), fid_of(cables, "C-1")))
+    change(slack, saved, "cable_fid", fid_of(cables, "C-2"))
+    say("save started from", cables.name(), cables.commitChanges(), cables.commitErrors())
+    save_all()
+
+RESULT["cables"] = cable_rows()
+RESULT["slacks"] = link_rows(slack)
+RESULT["breaks"] = link_rows(breaks)
+from fiberq.core import validation_manager as vm
+from fiberq.core import validation_rules as vr
+checked = vm.run_validation(project, rules=[rule for rule in vr.RULES if rule.id in ("B1", "B2", "B3")])
+RESULT["issues"] = [[issue.rule_id, issue.layer_name, issue.feature_id, issue.message] for issue in checked.issues]
+RESULT["rule_errors"] = [str(error) for error in checked.rule_errors]
+RESULT["warnings"] = WARNINGS
+RESULT["lines"] = LINES
+print("RESULT " + json.dumps(RESULT), flush=True)
+plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _run(tmp_path, case):
+    """Run one case in a child: its result, once it exited 0 and printed DONE after unload()."""
+    script = tmp_path / ("links_%s.py" % case)
+    script.write_text(DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CASE@@", repr(case)), encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "%s exited %s (-11 is SIGSEGV):\n%s" % (case, code, output)
+    assert "DONE" in output, output
+    assert result["rule_errors"] == [], output
+    return result, output
+
+
+def _cable(result, naziv):
+    (row,) = [row for row in result["cables"] if row["naziv"] == naziv]
+    return row
+
+
+def _named(result, layer="Optical slack"):
+    """``[(rule, fid)]`` of the B1-B3 issues on ``layer``."""
+    return [(rule, fid) for rule, name, fid, _message in result["issues"] if name == layer]
+
+
+def _grouped(mode):
+    if mode == "buffered" and not hasattr(QgsProject, "setTransactionMode"):
+        pytest.skip("transaction modes arrived in QGIS 3.26")
+
+
+@pytest.mark.parametrize("mode", ["plain", "auto", "mixed"])
+def test_a_loop_placed_on_a_cable_added_with_qgis_names_it_by_its_fiberq_id(mode, tmp_path):
+    """QGIS's Add Feature leaves a new cable's FiberQ ID blank, and outside a transaction group its feature number
+    is a temporary one until the cable layer is saved, after the loop. Place slack gives the waiting cable an ID of
+    its own and stores it with the loop, which then names the cable once it is saved and counts in its total: in
+    plain mode, in an automatic transaction group with the loops in the cables' GeoPackage, and with the loops in a
+    memory layer beside the GeoPackage cables, which Place slack saves on its own (before 1.8.0 the loop held the
+    pair only, in plain mode the temporary number)."""
+    result, output = _run(tmp_path, "place_" + mode)
+    new = _cable(result, "C-new")
+    (loop,) = result["slacks"]
+    assert new["fiberq_uuid"] is not None, output
+    assert loop["cable_uuid"] == new["fiberq_uuid"], "the loop does not name its cable by its FiberQ ID\n" + output
+    if mode != "plain":
+        assert (loop["cable_layer_id"], loop["cable_fid"]) == (result["cable_layer_id"], new["fid"]), output
+    assert _named(result) == [], output
+    assert new["slack_m"] == 20.0, output
+
+
+def test_a_loop_placed_on_the_new_part_of_a_split_names_that_part(tmp_path):
+    """QGIS's Split Features gives the new part a copy of the original's FiberQ ID and a temporary feature number.
+    Place slack on the part gives it an ID of its own, as the save would, and the loop names it; the original
+    keeps its ID (before 1.8.0 the loop held the temporary number only, which B1 reports)."""
+    result, output = _run(tmp_path, "split_plain")
+    parts = [row for row in result["cables"] if row["naziv"] == "C-1"]
+    (original,) = [row for row in parts if row["fid"] == 1]
+    (part,) = [row for row in parts if row["fid"] != 1]
+    (loop,) = result["slacks"]
+    assert original["fiberq_uuid"] == "u-c1", output
+    assert part["fiberq_uuid"] not in (None, "u-c1"), output
+    assert loop["cable_uuid"] == part["fiberq_uuid"], "the loop does not name the part it was placed on\n" + output
+    assert _named(result) == [], output
+
+
+def test_in_an_automatic_group_a_loop_s_pair_edited_after_a_save_wins_at_the_next(tmp_path):
+    """In an automatic transaction group every save of a session lists every add of the session again. A loop
+    added with C-1's pair is saved, which gives it C-1's ID; its pair is then edited to C-2 and saved again: the
+    edited pair wins and the loop gets C-2's ID, instead of C-1's ID taking the pair back (new API; mutant: no
+    record of the rows the first save left)."""
+    result, output = _run(tmp_path, "record_auto")
+    (first,) = result["after save 1"]
+    assert (first["cable_fid"], first["cable_uuid"]) == (_cable(result, "C-1")["fid"], "u-c1"), output
+    (loop,) = result["after save 2"]
+    expected = (result["cable_layer_id"], _cable(result, "C-2")["fid"], "u-c2")
+    assert (loop["cable_layer_id"], loop["cable_fid"], loop["cable_uuid"]) == expected, output
+
+
+def test_in_an_automatic_group_a_second_save_writes_no_reference_that_only_reads_differently(tmp_path):
+    """The second save of an automatic group's session looks at the session's rows again, read as QGIS reads them:
+    NULL for an empty pair (a NULL QVariant on QGIS 3), 1.0 from a REAL column, '1' from a text one. None of that
+    is a change, so nothing is written; the first save gave the loop with the pair only its cable's ID (new API
+    for the second save; mutant: the references compared as they are read, which blanks the ID of the loop with
+    no pair)."""
+    result, output = _run(tmp_path, "spy_auto")
+    after = {row["fiberq_uuid"]: row for row in result["after save 1"]}
+    assert after["s-pair"]["cable_uuid"] == "u-c1", "the loop with the pair only did not get its cable's ID\n" + output
+    assert after["s-null"]["cable_uuid"] == "u-gone" and after["s-null"]["cable_fid"] is None, output
+    assert result["writes at save 2"] == [], output
+
+
+@pytest.mark.parametrize("copy", ["with_copy", "alone"])
+def test_a_cable_moved_with_cut_and_paste_keeps_its_id_and_its_loops_name_it(copy, tmp_path):
+    """QGIS's Cut and Paste of a saved cable into its own layer, then Place slack on both ends of the paste: the
+    paste is the cable, so it keeps its FiberQ ID, and both loops name it, with the Preview Map's copy of the
+    cables in the project or without it; neither loop names the copy (mutant: a holder in a namesake copy counted
+    like a near one, which gives the paste another ID)."""
+    result, output = _run(tmp_path, ("cutpaste-copy_plain" if copy == "with_copy" else "cutpaste-alone_plain"))
+    assert _cable(result, "C-1")["fiberq_uuid"] == "u-c1", output
+    assert [loop["cable_uuid"] for loop in result["slacks"]] == ["u-c1", "u-c1"], output
+    assert result["resolved"] == [["ok", result["cable_layer_id"]]] * 2, output
+    assert _named(result) == [], output
+
+
+def test_qgis_undo_on_the_cable_layer_back_past_place_slack_s_id_leaves_the_loop_for_b1(tmp_path):
+    """The stated limit of the ID Place slack gives a cable waiting in an edit session: it is an edit of that
+    session, on the cable layer's undo stack, while the loop is already saved. QGIS's Undo on the cable layer back
+    past it (Place slack's writes of the cable's slack total come after it, so the Undo that takes the ID back is
+    not the first) takes the ID back, the save gives the cable another one, and the loop names a cable that is gone,
+    which B1 reports, as before 1.8.0 (a pin of the limit; on the tree before 1.8.0 no ID is given, and the undo
+    takes the cable itself away)."""
+    result, output = _run(tmp_path, "undo_plain")
+    undo = result["undo"]
+    assert undo["given"] is not None and undo["cable still there"], output
+    # The ID is the edit after the add; Place slack's writes of the cable's slack total come after it.
+    assert result["stack"][:2] == ["Feature added", "FiberQ ID"], output
+    assert undo["steps"] == len(result["stack"]) - 1, output
+    new = _cable(result, "C-new")
+    (loop,) = result["slacks"]
+    assert loop["cable_uuid"] == undo["given"] and new["fiberq_uuid"] not in (None, undo["given"]), output
+    assert [(rule, message) for rule, layer, _fid, message in result["issues"] if layer == "Optical slack"] == [
+        ("B1", GONE.format(uuid=undo["given"]))], output
+
+
+@pytest.mark.parametrize("mode", ["plain", "auto"])
+def test_a_link_layer_being_edited_at_the_open_gets_the_column_at_the_next_open(mode, tmp_path):
+    """The plugin starts, and the project open runs, while the slack layer has an edit session open with an add in
+    it: the column is not added there, where it would join the user's session (in an automatic group, its open
+    transaction), and the add stays in the session. After the save, the next open adds it (before 1.8.0 no open
+    added it)."""
+    result, output = _run(tmp_path, "open_" + mode)
+    assert result["while editing"] == {"column": False, "on disk": False, "added": 1, "modified": True}, output
+    assert [line for line in result["warnings"] if "is being edited" in line], output
+    assert result["next open"]["column"] and "cable_uuid" in result["next open"]["on disk"], output
+    (loop,) = result["slacks"]
+    assert (loop["cable_layer_id"], loop["cable_fid"]) == (result["cable_layer_id"], _cable(result, "C-1")["fid"])
+
+
+@pytest.mark.parametrize("mode", ["plain", "auto", "buffered"])
+def test_saving_with_link_keeping_attached_does_not_crash_and_keeps_both_references(mode, tmp_path):
+    """The commit dispatcher's three save modes with the cable reference keeping attached: a save started from the
+    cable layer while the slack layer holds a QGIS add of a loop with C-1's pair and a saved loop whose pair was
+    edited to C-2. Outside transaction groups and in an automatic one the added loop gets C-1's ID and the edited
+    one C-2's. A buffered transaction group emits no pre-commit signal, so nothing is kept there, which the log
+    says once for the slack layer, and the edited loop is the conflict B3 reports (before 1.8.0 no ID was kept, and
+    nothing was said)."""
+    _grouped(mode)
+    result, output = _run(tmp_path, "matrix_" + mode)
+    rows = {row["fiberq_uuid"]: row for row in result["slacks"]}
+    edited = rows.pop("s-saved")
+    (added,) = rows.values()
+    c1, c2 = _cable(result, "C-1")["fid"], _cable(result, "C-2")["fid"]
+    assert (added["cable_fid"], edited["cable_fid"]) == (c1, c2), output
+    told = [line for line in result["warnings"] if "buffered transaction groups" in line]
+    if mode == "buffered":
+        assert (added["cable_uuid"], edited["cable_uuid"]) == (None, "u-c1"), output
+        assert len([line for line in told if line.startswith("Optical slack:")]) == 1, output
+        assert _named(result) == [("B3", edited["fid"])], output
+    else:
+        assert (added["cable_uuid"], edited["cable_uuid"]) == ("u-c1", "u-c2"), output
+        assert told == [] and _named(result) == [], output

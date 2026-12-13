@@ -105,13 +105,26 @@ Every slack loop records which cable it belongs to (`cable_layer_id` +
 `cable_fid`). This checks the reference resolves *and points at a cable*: the
 layer is in the project, it is a cable layer, and the feature is in it.
 
+From FiberQ 1.8.0 a loop also records the cable's FiberQ ID, in the column
+`cable_uuid` (Cable FiberQ UUID). A loop that has one is checked by that ID first,
+and its `cable_layer_id` + `cable_fid` then only pick one cable when several hold
+it. When no cable holds the ID the message is "The referenced cable (FiberQ ID …)
+is not in the project". When more than one does and `cable_layer_id` +
+`cable_fid` name none of them, it is "The referenced cable's FiberQ ID … belongs
+to more than one feature (see B4)". Cables in a copy of the cable layer kept in
+another data source under the same name, as the Preview Map's database copy is,
+count only when no other cable holds the ID. A loop with no Cable FiberQ UUID is
+checked by `cable_layer_id` + `cable_fid` alone.
+
 The layer check is not pedantry. A reference to a route or a duct resolves
 perfectly well, so without it a slack loop recorded against a trench reads as a
 valid link and the whole bill of materials inherits the error.
 
 **Typical causes:** the cable was deleted; the layer was removed or replaced; the
 project was rebuilt from parts; the feature was placed by clicking near a trench
-rather than the cable.
+rather than the cable. From FiberQ 1.8.0 a replaced layer is a cause only for a
+loop with no Cable FiberQ UUID: a loop that has one follows its cable into the
+layer added back. Two cables holding one FiberQ ID (B4) cause the second message.
 
 **What to do:** re-link the slack, or delete it. A slack whose cable is gone
 inflates the bill of materials for a cable that no longer exists.
@@ -119,7 +132,8 @@ inflates the bill of materials for a cable that no longer exists.
 ### B2 — Fiber break references an existing cable
 **Error · Fiber break**
 
-The same check for fibre-break records. A break recorded against the Route layer
+The same check for fibre-break records, from FiberQ 1.8.0 by the Cable FiberQ
+UUID first, as for B1. A break recorded against the Route layer
 is reported here: a fibre break is a break in a fibre, and before v1.4.0 the
 break tool would accept a click near any line — including a trench or a duct.
 
@@ -130,8 +144,17 @@ The reference resolves, but the feature sits far from the cable it names — bey
 tolerance. Usually the cable was re-routed after the slack or break was placed, so
 the link is stale even though it still points somewhere.
 
+From FiberQ 1.8.0 a feature with a Cable FiberQ UUID is measured against the
+cable that ID names. When its `cable_layer_id` + `cable_fid` name another cable,
+one that does not hold that ID, this rule reports the conflict instead, for
+example "'Optical slacks' feature 7: its cable reference names 'Underground
+cables' feature 2 and its Cable FiberQ UUID names 'Underground cables' feature 1;
+FiberQ follows the Cable FiberQ UUID". The slack totals follow the Cable FiberQ
+UUID too.
+
 **What to do:** move the feature onto its cable, or re-link it to the cable it is
-actually on now.
+actually on now. For a conflict, correct the reference that is wrong in the
+attribute table and save the layer.
 
 ### B4 — Feature identity present and unique
 **Error · every FiberQ layer**

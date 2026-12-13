@@ -141,7 +141,12 @@ that name a feature holding one, since a reader could not tell which feature the
 Two exported features holding one identity count wherever each was stored: the bundle
 is one data source. The import attaches no relation member or path stop to an identity
 it adds more than once, to one layer or to several: it says so, and keeps them as
-references it could not resolve, written out again with the next bundle.
+references it could not resolve, written out again with the next bundle. From FiberQ
+1.8.0 the import also attaches no slack loop or fibre break to such an identity: it
+keeps the cable FiberQ ID the bundle gave and no layer or feature number, and its
+message counts them. Validate's B1 and B2 report them where their layer has the Cable
+FiberQ UUID column; in a layer without it, the ID is kept as a reference the import
+could not resolve.
 
 ## 5. Coordinates and measurement
 

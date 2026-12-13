@@ -639,7 +639,7 @@ def test_the_plugin_installs_it_with_the_length_sync_and_takes_it_down():
 
     initgui = inspect.getsource(mp.FiberQPlugin.initGui)
     assert "install_commit_dispatch(" in initgui
-    assert "hooks=[self._identity_sync, self._length_sync]" in initgui
+    assert "hooks=[self._identity_sync, self._link_sync, self._length_sync]" in initgui
     assert initgui.index("install_length_sync(") < initgui.index("install_commit_dispatch(")
     unload = inspect.getsource(mp.FiberQPlugin.unload)
     assert "dispatch.detach()" in unload and "self._commit_dispatch = None" in unload

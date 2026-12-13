@@ -313,6 +313,9 @@ CRITICAL = {
     "fiberq/core/slack_manager.py": frozenset({
         "SlackManager._add_one_terminal_slack",
         "SlackManager._batch_allowed",
+        # v1.8.0, unclaimed (WP5-FU-20.8): the refusal of a slack layer that
+        # cannot be summed, moved here from _total_slack_onto_cable.
+        "SlackManager._can_total",
         "SlackManager._endpoints_of",
         "SlackManager._generate_in_one_session",
         "SlackManager._generate_terminal_slacks",
@@ -515,6 +518,24 @@ CRITICAL = {
         "IdentitySync._stamp",
         "IdentitySync._project_cleared",
     }),
+    # v1.8.0, unclaimed (WP5-FU-20.8): the commit-time hook that keeps the cable
+    # references of slack loops and fibre breaks, and what it and the slack and
+    # break tools write: a row's references, a waiting cable's own FiberQ ID,
+    # and the column a project open adds. They write into the user's edit
+    # buffers, or the data source at open, so nothing in them may go quiet.
+    "fiberq/core/link_sync.py": frozenset({
+        "LinkSync.sweep",
+        "LinkSync._project_cleared",
+        "LinkSync._editing_started",
+    }),
+    "fiberq/core/cable_links.py": frozenset({
+        "ensure_link_field",
+        "keep_links_in_buffer",
+        "_keep_row",
+        "_Keeper.write",
+        "_stamp_target",
+        "write_link",
+    }),
 }
 
 #: Silent handlers still standing on a hardened path, with the branch that
@@ -603,7 +624,11 @@ ALLOWED_WRITES = {
 #: for a layer by exact name (the element, region and objects lookups of
 #: layer_manager, and legacy_bridge's region and objects copies), which went
 #: with the loops when legacy_bridge.find_layer_like replaced them.
-SILENCE_CEILING = 656
+#: WP5-FU-20.8 took two: the per-layer handlers of the two loops that looked
+#: for the slack layer (layer_manager's and slack_manager's
+#: ``ensure_slack_layer``), which went when layer_manager.find_slack_layer
+#: replaced them.
+SILENCE_CEILING = 654
 
 
 # ---------------------------------------------------------------------------
@@ -945,9 +970,16 @@ def test_d_package_wide_silence_does_not_grow():
 #: unless FiberQ moved that layer into a GeoPackage (mark_of, names,
 #: moved_into_geopackage, and export_manager's _written_as_read), its re-add
 #: that does not vouch for an ID beside an add of it still waiting
-#: (_waits_holding), and its refusal (_refuse). No R-row moved.
-HARDENED_FUNCTIONS = 245
-HARDENED_FILES = 28
+#: (_waits_holding), and its refusal (_refuse). No R-row moved. Then ten,
+#: unclaimed (v1.8.0, WP5-FU-20.8): three in core/link_sync.py, a file of its
+#: own (the cable reference keeping's sweep, and its slots that empty its
+#: records), six in core/cable_links.py, another (the column a project open
+#: adds, the keeping of a saved session's rows and of one row, its write, the
+#: FiberQ ID it gives a waiting cable, and the link a tool writes), and the
+#: slack manager's refusal of a slack layer it cannot sum, moved out of
+#: _total_slack_onto_cable into _can_total. No R-row moved.
+HARDENED_FUNCTIONS = 255
+HARDENED_FILES = 30
 
 
 def test_the_hardened_set_is_not_quietly_narrowed():

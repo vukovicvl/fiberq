@@ -16,7 +16,7 @@ from .base import (
 
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
-from ..core import interchange_fields as fm
+from ..core.cable_links import link_fields, write_link
 from ..core.slack_manager import slack_operation
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
@@ -400,8 +400,8 @@ class SlackPlaceTool(QgsMapTool):
         # R9: on a pre-1.0 project the pair is kabl_layer_id / kabl_fid.
         # Writing the modern name into such a layer raises KeyError, which is
         # how clicking a cable in an old project used to end the operation.
-        layer_id_field, fid_field = fm.cable_link_fields(vl.fields().names())
-        if not layer_id_field:
+        fields = link_fields(vl)
+        if not fields.layer_id:
             src = QT_TRANSLATE_NOOP(
                 'FiberQSlack',
                 "'{layer}' has no cable reference columns, so no slack was created")
@@ -415,8 +415,9 @@ class SlackPlaceTool(QgsMapTool):
         f["tip"] = self.params.get("tip", "Terminal")
         f["duzina_m"] = int(self.params.get("duzina_m", 20))
         f["lokacija"] = lok
-        f[layer_id_field] = cable_layer_id
-        f[fid_field] = cable_fid
+        # The pair, and the cable's FiberQ ID where the layer has the column
+        # and the ID names that cable (core/cable_links.py).
+        write_link(f, fields, kl, kf, link_layer=vl, errors=errors)
         f["strana"] = strana_val or "sredina"
 
         # Phase 0.1: Set UUID for FiberQ Designer
