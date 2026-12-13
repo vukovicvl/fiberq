@@ -22,7 +22,7 @@ GeoPackage, its file dialog replaced) also from a shapefile, a SpatiaLite table,
 layer.
 """
 import pytest
-from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
+from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
                        QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
 from qgis.PyQt.QtWidgets import QDialog, QMessageBox
 
@@ -924,8 +924,8 @@ def test_fiberq_undo_after_save_all_wrote_a_layer_whose_column_named_fid_the_geo
         assert _rows(layer) == [(1, "N1"), (3, "N3")]
 
 
-@pytest.mark.parametrize("values, mine", [((1, 2, None), "N3"), ((None, None, None), "N2")],
-                         ids=["empty_at_the_add", "empty_everywhere"])
+@pytest.mark.parametrize("values, mine", [((1, 2, None), "N3"), ((None, None, None), "N2"), ((1, 2, NULL), "N3")],
+                         ids=["empty_at_the_add", "empty_everywhere", "null_as_read_from_a_geopackage"])
 def test_fiberq_undo_removes_its_add_after_save_all_wrote_a_layer_whose_column_named_fid_is_empty_there(
         project, tmp_path, monkeypatch, values, mine):
     """A memory layer N1 to N3 (fids 1 to 3) with no FiberQ ID column and a column named fid that holds 1 and 2 and is
@@ -934,7 +934,8 @@ def test_fiberq_undo_removes_its_add_after_save_all_wrote_a_layer_whose_column_n
     all layers to GeoPackage writes the layer, and the GeoPackage takes that column for the fids and gives a feature
     with none the next fid, its own here: the move kept the fids, and FiberQ Undo removes its add and nothing else.
     With an empty value counted as other than the feature's own fid, the move counted as one that did not keep the
-    fids, and FiberQ Undo refused its add."""
+    fids, and FiberQ Undo refused its add. QGIS 3 reads an empty value out of a GeoPackage as NULL, a null QVariant
+    and not None (null_as_read_from_a_geopackage); QGIS 4 reads it as None."""
     layer = _with_fid_column(project, values)
     iface = _Iface()
     undo = FiberQUndoManager(iface)
