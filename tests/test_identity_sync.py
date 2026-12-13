@@ -3169,13 +3169,14 @@ assert closures.isValid() and tb.isValid()
 FiberQPlugin._run_schema_migrations = lambda self: None
 plugin = FiberQPlugin(FakeIface())
 plugin.initGui()
-project.addMapLayers([closures, tb])
 
 
 def receivers():
     return [closures.receivers(closures.committedFeaturesAdded), closures.receivers(closures.afterCommitChanges)]
 
 
+bare = receivers()
+project.addMapLayers([closures, tb])
 before = receivers()
 assert closures.startEditing()
 placed = QgsFeature(closures.fields())
@@ -3189,7 +3190,8 @@ saved = closures.commitChanges()
 waiting = receivers()
 plugin.unload()
 after = receivers()
-print("RESULT " + json.dumps({"saved": saved, "before": before, "waiting": waiting, "after": after}), flush=True)
+print("RESULT " + json.dumps({"saved": saved, "bare": bare, "before": before, "waiting": waiting, "after": after}),
+      flush=True)
 print("DONE", flush=True)
 sys.stdout.flush()
 os._exit(0)
@@ -3200,7 +3202,8 @@ def test_unload_lets_go_of_a_buffered_save_that_the_data_source_refused(tmp_path
     """In a child process, with the plugin started by initGui: a FiberQ placement waits in a buffered transaction
     group, and the data source refuses the save after QGIS saved the adds, so FiberQ Undo's connections to the
     layer's committedFeaturesAdded and afterCommitChanges wait for an end that never comes. unload lets both go,
-    and the layer is back at the slots it had. No afterCommitChanges was connected."""
+    with the slot the commit dispatcher keeps on each layer's afterCommitChanges from v1.8.0, and the layer is back
+    at the slots it had before the project held it. No afterCommitChanges was connected."""
     script = tmp_path / "undo_unload.py"
     script.write_text(UNLOAD_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)), encoding="utf-8")
     code, result, output = run_driver(tmp_path, script)
@@ -3212,7 +3215,7 @@ def test_unload_lets_go_of_a_buffered_save_that_the_data_source_refused(tmp_path
     assert result["saved"] is False, "premise: the data source refuses the save\n%s" % output
     assert result["waiting"] == [before[0] + 1, before[1] + 1], \
         "the refused save's places are not waiting for its end: %r\n%s" % (result, output)
-    assert result["after"] == before, "unload left a connection: %r\n%s" % (result, output)
+    assert result["after"] == result["bare"], "unload left a connection: %r\n%s" % (result, output)
 
 
 SWITCH_DRIVER = r'''

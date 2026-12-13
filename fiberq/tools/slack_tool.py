@@ -17,6 +17,7 @@ from .base import (
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..core.cable_links import link_fields, write_link
+from ..core.link_sync import fiberq_retotals
 from ..core.slack_manager import slack_operation
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
@@ -367,8 +368,13 @@ class SlackPlaceTool(QgsMapTool):
         with OperationErrors(slack_operation(), self.iface, absorb=True) as errors:
             self._place_slack(self.toMapCoordinates(event.pos()), errors)
 
+    @fiberq_retotals()
     def _place_slack(self, p, errors) -> None:
-        """The body of :meth:`canvasReleaseEvent`, free to raise."""
+        """The body of :meth:`canvasReleaseEvent`, free to raise.
+
+        Inside :func:`~fiberq.core.link_sync.fiberq_retotals`: the cable is
+        re-totalled here, and not again by the slack layer's save.
+        """
         kl, kf, strana_val, place_pt = self._resolve(p)
 
         if kl is None:

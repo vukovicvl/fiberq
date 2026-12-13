@@ -331,6 +331,10 @@ CRITICAL = {
         "SlackManager._total_slack_onto_cable",
         "SlackManager.generate_terminal_slack_for_selected",
         "SlackManager.recompute_slack_for_cable",
+        # v1.8.0, unclaimed (WP5-FU-18): the re-total of the cables a save of
+        # QGIS's own changed the slack loops of, one write per cable layer.
+        "SlackManager.retotal_cables",
+        "SlackManager._retotal_layer",
     }),
     # R7
     # R7. undo/redo, _ensure_editable, _commit, _stack_back and clear were never
@@ -510,6 +514,9 @@ CRITICAL = {
     "fiberq/core/commit_dispatch.py": frozenset({
         "CommitDispatch._before_commit",
         "commit_targets",
+        # v1.8.0, unclaimed (WP5-FU-18): the slot after a save, from which the
+        # slack totals are written.
+        "CommitDispatch._after_commit",
     }),
     # v1.8.0, unclaimed (WP5-FU-2): the commit-time hook that gives copies, split
     # parts and new features their own FiberQ ID, and its write. It writes into
@@ -532,6 +539,17 @@ CRITICAL = {
         # The heal of the relations and pass-through entries as the project is
         # saved: it writes them into the project being saved.
         "LinkSync._write_project",
+        # v1.8.0, unclaimed (WP5-FU-18): a cable's slack total following the
+        # slack loops QGIS's own tools change. What a save changes is noted
+        # inside it, the cables are found again and re-totalled once it went
+        # through, and fiberq_retotals holds that back until FiberQ's own slack
+        # command is over.
+        "LinkSync._collect",
+        "LinkSync.after_commit",
+        "LinkSync.retotal_noted",
+        "LinkSync._cables",
+        "LinkSync._retotal",
+        "fiberq_retotals",
     }),
     # v1.8.0, unclaimed: the heal itself, which rewrites the relation and
     # pass-through entries the user made, keyed by the cables they name.
@@ -554,6 +572,9 @@ CRITICAL = {
         "_Renumbering._rewrite",
         "_Renumbering._write",
         "_Renumbering._changed",
+        # v1.8.0, unclaimed (WP5-FU-18): the cables whose slack a save of a
+        # slack layer changes, read from inside that save.
+        "links_a_save_changes",
     }),
 }
 
@@ -1004,8 +1025,17 @@ def test_d_package_wide_silence_does_not_grow():
 #: (v1.8.0): the heal of the relation and pass-through entries, in
 #: core/link_entries.py, a file of its own, LinkSync's slot that runs it as the
 #: project is saved, and Change element type's move of an element's
-#: pass-through marks to the new element. No R-row moved.
-HARDENED_FUNCTIONS = 265
+#: pass-through marks to the new element. No R-row moved. Then ten, unclaimed
+#: (v1.8.0, WP5-FU-18), in files already here: core/commit_dispatch.py's slot
+#: after a save; in core/link_sync.py, the steps that note at a slack layer's
+#: save the cables whose slack it changes (_collect), take them once the save
+#: went through (after_commit), find those cables again and re-total them
+#: (retotal_noted, _cables, _retotal), and fiberq_retotals, which holds that
+#: back until FiberQ's own slack command is over; the slack manager's re-total
+#: of those cables, one write per cable layer (retotal_cables, _retotal_layer);
+#: and core/cable_links.py's reading of what a slack layer's save changes
+#: (links_a_save_changes). No R-row moved.
+HARDENED_FUNCTIONS = 275
 HARDENED_FILES = 31
 
 

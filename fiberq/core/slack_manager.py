@@ -8,6 +8,7 @@ This module provides slack (optical reserve) management functionality:
 - Batch slack generation
 """
 
+import math
 from typing import Optional
 
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
@@ -36,6 +37,7 @@ from ..i18n import safe_format
 from . import interchange_fields as fm
 from .cable_links import CableIndex, link_fields, rows_of_cable, slack_layers_of, write_link
 from .layer_manager import find_slack_layer
+from .link_sync import fiberq_retotals, note_retotalled
 # Phase 5.2: Logging
 from ..utils.commit_window import plain_edit_mode
 from ..utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe
@@ -107,6 +109,14 @@ def _saves_all_or_nothing(layer) -> bool:
 def _database_answers_writes(layer) -> bool:
     """A GeoPackage table whose database refuses or follows writes itself (``utils.geopackage``)."""
     return layer.dataProvider().name() == "ogr" and database_answers_writes(layer)
+
+
+def _same_figure(stored, wanted) -> bool:
+    """True when a stored slack or total figure already reads ``wanted``, to the micrometre."""
+    try:
+        return stored is not None and math.isclose(float(stored), wanted, rel_tol=0.0, abs_tol=1e-6)
+    except (TypeError, ValueError):
+        return False     # NULL, or text no number reads from
 
 
 def _holds_old_cable_types(layer) -> bool:
@@ -310,6 +320,9 @@ class SlackManager:
             QgsFeatureRequest(int(cable_fid)))), None)
         if cable_f is None:
             return False
+        # Inside a slack command of FiberQ's own (link_sync.fiberq_retotals),
+        # this cable is done: closing it does not re-total it again.
+        note_retotalled(cable_layer.id(), cable_f.id(), self._cable_uuid(cable_f))
         slack = self._slack_total(slack_layers, cable_layer, cable_f, errors,
                                   excluding, pick.id() if pick is not None else None)
 
@@ -362,6 +375,97 @@ class SlackManager:
                 logger.warning(f"Could not restyle {cable_layer.name()!r} after a slack update: {exc}")
         cable_layer.triggerRepaint()
         return True
+
+    @staticmethod
+    def _cable_uuid(cable_f):
+        """The cable's FiberQ ID, or None for a layer without the column."""
+        index = cable_f.fields().indexOf("fiberq_uuid")
+        return cable_f.attribute(index) if 0 <= index < cable_f.attributeCount() else None
+
+    def retotal_cables(self, cables, errors) -> int:
+        """Re-total ``cables``, ``{(cable layer id, cable fid)}``, in as few writes as it takes; how many were
+        written.
+
+        For the slack loops QGIS's own tools changed (:mod:`fiberq.core.link_sync`).
+        Each cable's figures are worked out first, as
+        :meth:`recompute_slack_for_cable` works them out, and a cable whose
+        stored ``slack_m`` and ``total_len_m`` already read them is left alone.
+        The others are written per cable layer: into the session the user has
+        open on it, unsaved and in one edit command, or else in one session of
+        this method's own, committed and restyled once. A layer that refuses
+        anything is put back as it was, and its cables are re-totalled one at a
+        time by :meth:`recompute_slack_for_cable`, which says what went wrong in
+        its own words, as Generate terminal slacks falls back. Nothing here
+        creates a slack layer or adds a column.
+        """
+        project = QgsProject.instance()
+        by_layer = {}
+        for layer_id, fid in sorted(cables):
+            by_layer.setdefault(layer_id, []).append(int(fid))
+        written = 0
+        for layer_id, fids in by_layer.items():
+            cable_layer = project.mapLayer(layer_id)
+            batch = self._retotal_layer(cable_layer, fids) if cable_layer is not None else None
+            if batch is not None:
+                written += batch
+                continue
+            for fid in fids:
+                if self.recompute_slack_for_cable(layer_id, fid, errors):
+                    written += 1
+        return written
+
+    def _retotal_layer(self, cable_layer, fids):
+        """:meth:`retotal_cables` for the cables ``fids`` of one cable layer: how many were written, or None when
+        the layer has to be done one cable at a time, with nothing written."""
+        held = _HeldErrors()
+        slack_layers = slack_layers_of(QgsProject.instance(), cable_layer)
+        if not slack_layers or not self._can_total(slack_layers, held):
+            return None
+        fld_slack = next((name for name in ("slack_m", "slack", "slacks_m")
+                          if cable_layer.fields().indexOf(name) != -1), None)
+        has_total = cable_layer.fields().indexOf("total_len_m") != -1
+        if fld_slack is None and not has_total:
+            return 0
+        changed = []
+        for fid in fids:
+            cable_f = next(iter(cable_layer.getFeatures(QgsFeatureRequest(int(fid)))), None)
+            if cable_f is None:
+                continue
+            slack = self._slack_total(slack_layers, cable_layer, cable_f, held)
+            total = self._ground_length(cable_f, cable_layer, held) + float(slack) if has_total else None
+            slack_right = fld_slack is None or _same_figure(cable_f[fld_slack], float(slack))
+            total_right = not has_total or _same_figure(cable_f["total_len_m"], total)
+            if slack_right and total_right:
+                continue
+            if fld_slack:
+                cable_f[fld_slack] = float(slack)
+            if has_total:
+                cable_f["total_len_m"] = total
+            changed.append(cable_f)
+        if held.failed:
+            return None
+        if not changed:
+            return 0
+        if cable_layer.isEditable():
+            # The user's session: the new totals join it, unsaved, as recompute_slack_for_cable's do.
+            cable_layer.beginEditCommand(slack_operation())
+            if not all(cable_layer.updateFeature(cable_f) for cable_f in changed):
+                cable_layer.destroyEditCommand()
+                return None
+            cable_layer.endEditCommand()
+        else:
+            if not cable_layer.startEditing():
+                return None
+            if not all(cable_layer.updateFeature(cable_f) for cable_f in changed) or not cable_layer.commitChanges():
+                cable_layer.rollBack()
+                return None
+        if self._stylize_cable_layer_callback:
+            try:
+                self._stylize_cable_layer_callback(cable_layer)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.warning(f"Could not restyle {cable_layer.name()!r} after a slack update: {exc}")
+        cable_layer.triggerRepaint()
+        return len(changed)
 
     @staticmethod
     def _can_total(slack_layers, errors) -> bool:
@@ -441,8 +545,13 @@ class SlackManager:
         self._reserve_tool = SlackPlaceTool(self.iface, self, params)
         self.iface.mapCanvas().setMapTool(self._reserve_tool)
 
+    @fiberq_retotals()
     def generate_terminal_slack_for_selected(self) -> None:
-        """For every selected cable, create a terminal slack at both ends."""
+        """For every selected cable, create a terminal slack at both ends.
+
+        Inside :func:`~fiberq.core.link_sync.fiberq_retotals`: the cables are
+        re-totalled here, once each, and not again by the slack layer's save.
+        """
         errors = OperationErrors(slack_operation(), self.iface)
         count = 0
         try:
@@ -724,6 +833,8 @@ class SlackManager:
             cable_f = next(iter(cable_layer.getFeatures(QgsFeatureRequest(int(cable_fid)))), None)
             if cable_f is None or (fld_slack is None and not has_total):
                 continue
+            # As recompute_slack_for_cable notes it: Generate's own save does not re-total it again.
+            note_retotalled(cable_layer.id(), cable_f.id(), self._cable_uuid(cable_f))
             slack = self._slack_total(slack_layers, cable_layer, cable_f, held)
             if not opened:
                 if not cable_layer.startEditing():

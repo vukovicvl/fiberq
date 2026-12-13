@@ -23,15 +23,19 @@ the lengths. QGIS's own Split stays out of these: headless, in an automatic grou
 
 The rest checks the dispatcher itself on memory layers: one slot per layer, gone again at detach and when a layer
 is removed, hooks isolated from each other, a save started from inside a hook not dispatched twice, and, in a child,
-no hook left running after ``unload()``.
+no hook left running after ``unload()``. The slot after the save as well (v1.8.0, for the slack totals of
+``core/link_sync.py``): one per layer, gone at detach, handing a saved layer to the hooks that follow a save, and
+never a save a GeoPackage refused.
 """
+import contextlib
 import inspect
 import logging
 import os
+import sqlite3
 
 import pytest
-from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
-                       QgsVectorLayer)
+from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
 
 from support.child import run_driver
 
@@ -630,6 +634,108 @@ def test_a_save_started_from_inside_a_hook_is_not_dispatched_again(project):
         assert dispatch._running == set()
         route.rollBack()
     finally:
+        dispatch.detach()
+
+
+class AfterHook(Hook):
+    """A hook that also follows a save once it went through, and can raise there."""
+
+    def __init__(self, name, fail=False):
+        super().__init__(name)
+        self.saved = []
+        self.fail_after = fail
+
+    def after_commit(self, layer, errors):
+        self.saved.append(layer.name())
+        if self.fail_after:
+            raise RuntimeError("%s failed after saving %s" % (self.name, layer.name()))
+
+
+def _after_receivers(*layers):
+    return tuple(layer.receivers(layer.afterCommitChanges) for layer in layers)
+
+
+def test_each_layer_gets_one_slot_after_the_save_and_loses_it_at_detach(project):
+    """Attached twice, the dispatcher has one afterCommitChanges slot on a layer, and one on a layer added later;
+    none after detach, twice."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+
+    route = _memory(project, "Route")
+    before = _after_receivers(route)
+    dispatch = CommitDispatch(project, [AfterHook("first")])
+    dispatch.attach()
+    dispatch.attach()
+    dispatch._layers_added([route])
+    later = _memory(project, "notes", "Point")
+    attached = _after_receivers(route, later)
+
+    dispatch.detach()
+    dispatch.detach()
+
+    assert attached == (before[0] + 1, before[0] + 1)
+    assert _after_receivers(route, later) == (before[0], before[0])
+
+
+def test_after_a_save_only_the_hooks_that_follow_one_run_and_a_failure_stops_neither(project, logged):
+    """A saved layer goes to every hook that has ``after_commit``, in order, and to no other; one that raises is
+    logged under its title and the next one still runs."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+
+    route = _memory(project, "Route")
+    plain, failing, after = Hook("Plain"), AfterHook("Failing hook", fail=True), AfterHook("After")
+    dispatch = CommitDispatch(project, [plain, failing, after])
+    dispatch.attach()
+    try:
+        _edit_and_save(route)
+    finally:
+        dispatch.detach()
+
+    assert plain.swept == ["Route"], "premise: the save went through the dispatcher"
+    assert (failing.saved, after.saved) == (["Route"], ["Route"])
+    assert [line for line in logged if line.startswith("Failing hook: ") and "failed after saving Route" in line], \
+        logged
+
+
+def test_a_save_the_geopackage_refuses_reaches_no_hook_after_it(project, tmp_path):
+    """A save the GeoPackage refuses (a UNIQUE index: the name is taken) calls no ``after_commit``; the same layer's
+    save once the name is changed does."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+
+    path = str(tmp_path / "route.gpkg")
+    mem = QgsVectorLayer("LineString?crs=EPSG:3857&field=naziv:string", "Route", "memory")
+    feat = QgsFeature(mem.fields())
+    feat.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(0, 0), QgsPointXY(100, 0)]))
+    feat.setAttribute("naziv", "R-1")
+    assert mem.dataProvider().addFeatures([feat])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "Route"
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.execute('CREATE UNIQUE INDEX one_name ON "Route"(naziv)')
+        db.commit()
+    route = QgsVectorLayer("%s|layername=Route" % path, "Route", "ogr")
+    assert route.isValid()
+    project.addMapLayer(route)
+    after = AfterHook("After")
+    dispatch = CommitDispatch(project, [after])
+    dispatch.attach()
+    try:
+        assert route.startEditing()
+        added = QgsFeature(route.fields())
+        added.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(0, 50), QgsPointXY(100, 50)]))
+        added.setAttribute("naziv", "R-1")
+        assert route.addFeature(added)
+        assert not route.commitChanges(), "premise: the UNIQUE index refuses the save"
+        assert after.saved == []
+        (fid,) = route.editBuffer().addedFeatures()
+        assert route.changeAttributeValue(fid, route.fields().indexOf("naziv"), "R-2")
+        assert route.commitChanges(), route.commitErrors()
+        assert after.saved == ["Route"]
+    finally:
+        if route.isEditable():
+            route.rollBack()
         dispatch.detach()
 
 

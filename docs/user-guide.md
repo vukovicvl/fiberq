@@ -215,7 +215,8 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   object, Import interchange bundle…, Relations, List of latent elements, Color catalog, the picture
   and drawing commands, Recalculate lengths… and Save all layers to GeoPackage. Most of them save at
   once. Work carefully with them, or keep a copy of your data.
-- Undoing a slack loop does not update its cable's total length; see section 4.9.
+- Undoing a slack loop does not update its cable's total length; see section 4.9. From FiberQ
+  1.8.0, it does once the removal is saved, except in a project that uses transaction groups.
 
 Both buttons are on the FiberQ Toolbar; Undo (FiberQ) is also the last button of FiberQ Quick. Use
 the buttons: their keys change in a later version.
@@ -580,7 +581,8 @@ per click. **Optical Slack** on FiberQ Quick is the terminal version.
   Labels and the bill of materials use these values.
 - To delete loops, use **Selection → Delete selected**: it updates the cable's totals. Deleting a loop
   or changing its length with QGIS's own tools, or removing it with Undo (FiberQ), leaves the cable's
-  total out of date until you place another loop on that cable.
+  total out of date until you place another loop on that cable. From FiberQ 1.8.0, the totals follow
+  when the slack layer is saved, except in a project that uses transaction groups (below).
 
 From FiberQ 1.8.0:
 
@@ -613,6 +615,15 @@ From FiberQ 1.8.0:
   message bar counts the loop; Validate project lists it under rule B3. A loop on a cable whose
   FiberQ ID is empty, or held by another cable of the same layer, keeps its layer and feature
   number, which may then name another cable, and the message bar counts it too.
+- A cable's slack and total length follow the loops you add, delete, change or move to another
+  cable with QGIS's own tools, and a loop that Undo (FiberQ) removes: FiberQ updates the cable when
+  the slack layer is saved. If you are editing the cable layer at that moment, the new values join
+  your editing session, to be saved with it. **Delete selected** on a slack layer you are editing
+  leaves the update to that save as well, so **Discard** leaves the cable as it was.
+- In a project that uses transaction groups (**Project → Properties… → Data Sources**), none of this
+  applies: Delete selected updates the cable at once, as in 1.7.0, while the loops that QGIS's own
+  tools or Undo (FiberQ) change leave it as it is. Validate project reports a cable whose total no
+  longer matches its loops under rule D4.
 
 ### 4.10 Optical relations and latent elements
 
@@ -942,7 +953,7 @@ PostGIS does not appear in the Preview Map.
 | A tool made a new, empty layer | A FiberQ layer was renamed. Give it its standard name back (2.3). |
 | Distances and tolerances behave oddly | The project uses degrees. Switch to a projected system in metres (2.1). |
 | Undo (FiberQ) does not reverse a change | It reverses only the additions of the tools listed in 2.5. |
-| A cable's total length is wrong after deleting a slack loop | Delete loops with Selection → Delete selected, or place another loop on that cable to update it (4.9). |
+| A cable's total length is wrong after deleting a slack loop | Delete loops with Selection → Delete selected, or place another loop on that cable to update it (4.9). From FiberQ 1.8.0, it is updated when the slack layer is saved; in a project that uses transaction groups, Validate project reports it under rule D4 (4.9). |
 
 **Show shortcuts** on the FiberQ Toolbar opens a small window about keyboard shortcuts. Its text is
 out of date in 1.7.0, and the button will be removed in a later version; use the toolbar buttons.

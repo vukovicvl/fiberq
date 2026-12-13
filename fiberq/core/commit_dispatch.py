@@ -44,6 +44,15 @@ an object with ``title()``, the operation its failures are reported under, and
 ``sweep(layers, errors)``, which writes only into those layers' edit buffers
 and leaves alone a layer it has nothing to do with.
 
+**After the save.** Every vector layer also gets one ``afterCommitChanges``
+slot, which QGIS calls once the layer's save went through (never after a
+refused one). It hands the layer to each hook that has ``after_commit(layer,
+errors)``, in the same order and inside the same kind of collector; such a
+hook returns at once for a layer it has nothing to do with.
+:mod:`fiberq.core.link_sync` re-totals there the cables whose slack loops a
+save of QGIS's own changed. A cable layer that re-total saves is another
+layer, so its own save runs every hook.
+
 **Why it works.** QGIS's transaction group connects its own
 ``beforeCommitChanges`` slot when editing starts. This slot is connected when
 the layer is added to the project, so it runs first, while the transaction is
@@ -58,8 +67,9 @@ not crash either way.
 **Buffered transaction groups** (QGIS 3.26+) emit no ``beforeCommitChanges``
 at all, so nothing runs there; each hook says once what that costs it.
 
-The per-layer slots are kept by layer id, dropped when a layer is removed, and
-disconnected by ``detach()`` when the plugin unloads, each by naming the slot.
+The per-layer slots, two for each layer, are kept by layer id, dropped when a
+layer is removed, and disconnected by ``detach()`` when the plugin unloads,
+each by naming the slot.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -119,7 +129,8 @@ def _guard_key(layer):
 
 
 class CommitDispatch:
-    """The one ``beforeCommitChanges`` slot of every vector layer, running FiberQ's hooks.
+    """The one ``beforeCommitChanges`` and one ``afterCommitChanges`` slot of every vector layer, running FiberQ's
+    hooks.
 
     One instance per plugin load. :meth:`attach` connects, :meth:`detach`
     disconnects, and both are safe to call twice.
@@ -129,11 +140,12 @@ class CommitDispatch:
         self._project = project
         #: The hooks, in the order they run at every commit.
         self._hooks = list(hooks)
-        #: layer id -> the partial connected to that layer's beforeCommitChanges.
-        #: Kept so that the disconnect names the same callable: a slot nobody
+        #: layer id -> the partials connected to that layer's beforeCommitChanges
+        #: and afterCommitChanges, in that order (None for one not connected).
+        #: Kept so that the disconnect names the same callables: a slot nobody
         #: can name is a slot nobody can disconnect, and a plugin reload would
         #: leave it running every hook twice per save.
-        self._slots: Dict[str, object] = {}
+        self._slots: Dict[str, tuple] = {}
         #: The project signals connected, as (name, slot), so that detach()
         #: disconnects exactly those.
         self._project_slots = []
@@ -170,8 +182,8 @@ class CommitDispatch:
     def detach(self):
         """Disconnect everything attach() connected. Safe to call twice."""
         slots, self._slots = self._slots, {}
-        for layer_id, slot in slots.items():
-            self._disconnect_layer(layer_id, slot)
+        for layer_id, pair in slots.items():
+            self._disconnect_layer(layer_id, pair)
         connected, self._project_slots = self._project_slots, []
         for name, slot in connected:
             try:
@@ -193,9 +205,14 @@ class CommitDispatch:
         layer_id = layer.id()
         if layer_id in self._slots:
             return  # connecting twice would run every hook twice per save
-        slot = functools.partial(self._before_commit, layer_id)
-        layer.beforeCommitChanges.connect(slot)
-        self._slots[layer_id] = slot
+        before = functools.partial(self._before_commit, layer_id)
+        layer.beforeCommitChanges.connect(before)
+        # Recorded as each is connected, so a second connect that raised
+        # still leaves the first one where detach() finds it.
+        self._slots[layer_id] = (before, None)
+        after = functools.partial(self._after_commit, layer_id)
+        layer.afterCommitChanges.connect(after)
+        self._slots[layer_id] = (before, after)
 
     def _layers_will_be_removed(self, payload):
         """``layersWillBeRemoved`` carries layer ids; its overload carries layers."""
@@ -205,11 +222,12 @@ class CommitDispatch:
             except (AttributeError, RuntimeError) as e:
                 logger.warning(f"FiberQ's commit hooks could not identify a layer being removed: {e}")
                 continue
-            slot = self._slots.pop(layer_id, None)
-            if slot is not None:
-                self._disconnect_layer(layer_id, slot)
+            pair = self._slots.pop(layer_id, None)
+            if pair is not None:
+                self._disconnect_layer(layer_id, pair)
 
-    def _disconnect_layer(self, layer_id, slot):
+    def _disconnect_layer(self, layer_id, pair):
+        """Disconnect ``pair``, the layer's two partials as ``_slots`` holds them."""
         # Looked up by id rather than kept: the project hands back only a layer
         # that is still alive, and touching a deleted one would crash QGIS.
         try:
@@ -219,10 +237,13 @@ class CommitDispatch:
             return
         if layer is None:
             return  # deleted, and its connections with it
-        try:
-            layer.beforeCommitChanges.disconnect(slot)
-        except (RuntimeError, TypeError) as e:
-            logger.warning(f"FiberQ's commit hooks were not connected to layer {layer_id}: {e}")
+        for name, slot in zip(("beforeCommitChanges", "afterCommitChanges"), pair):
+            if slot is None:
+                continue
+            try:
+                getattr(layer, name).disconnect(slot)
+            except (RuntimeError, TypeError) as e:
+                logger.warning(f"FiberQ's commit hooks were not connected to {name} of layer {layer_id}: {e}")
 
     # --- the commit -------------------------------------------------------
 
@@ -256,6 +277,26 @@ class CommitDispatch:
             logger.warning(f"FiberQ's commit hooks stopped before the save: {e}")
         finally:
             self._running.discard(key)
+
+    def _after_commit(self, layer_id, *_signal_extras):
+        """Hand the saved layer to every hook that follows a save once it went through. Never raises."""
+        followers = [hook for hook in self._hooks if hasattr(hook, "after_commit")]
+        if not followers:
+            return
+        try:
+            layer = self.project.mapLayer(layer_id)
+        except RuntimeError as e:
+            logger.warning(f"FiberQ's commit hooks could not reach the saved layer {layer_id}: {e}")
+            return
+        if layer is None:
+            return
+        try:
+            for hook in followers:
+                with OperationErrors(hook.title(), None, absorb=True) as errors:
+                    hook.after_commit(layer, errors)
+        except Exception as e:
+            # Only a hook that cannot even name itself gets here, as in _before_commit.
+            logger.warning(f"FiberQ's commit hooks stopped after the save: {e}")
 
 
 def install(project=None, hooks=()) -> Optional[CommitDispatch]:

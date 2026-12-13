@@ -35,6 +35,7 @@ from ..utils.compat import save_file_name, save_style_to_database
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import PLUGIN_NAME, get_logger
 from .cable_links import keep_links_across_renumber
+from .link_sync import fiberq_retotals
 from .gpkg_target import (
     NOTHING, file_identity, gpkg_target_problem, plan_tables, read_contents, same_file,
     sqlite_fold, styled_tables, table_name_for, table_state, unambiguous, used_tables,
@@ -706,6 +707,7 @@ class ExportManager:
     # GEOPACKAGE OPERATIONS
     # =========================================================================
 
+    @fiberq_retotals()
     def save_all_layers_to_gpkg(self):
         """Export every vector layer to one GeoPackage and repoint the project at it.
 
@@ -737,6 +739,12 @@ class ExportManager:
         is told of each layer between its commit and its write, and rewrites
         the cable references once every layer has moved, under its own
         collector, so what follows the loop runs whatever it meets.
+
+        **Slack totals** (:func:`~fiberq.core.link_sync.fiberq_retotals`): a
+        slack loop the user added, deleted or changed with QGIS's own tools
+        and had not saved yet is saved by the commit here, and its cable is
+        re-totalled once every layer has moved. The rewrite of the cable
+        references changes no cable's slack, so it re-totals nothing.
         """
         with hold_auto_save(), OperationErrors(GPKG_EXPORT, self.iface, absorb=True) as errors:
             prj = QgsProject.instance()
@@ -1225,6 +1233,7 @@ class ExportManager:
         if not written:
             errors.add("_fiberq_metadata", reason)
 
+    @fiberq_retotals()
     def export_one_layer_to_gpkg(self, layer, gpkg_path, errors=None, table=None, replacing=False):
         """Write one layer into the GeoPackage and point it at its new home.
 
@@ -1251,6 +1260,9 @@ class ExportManager:
             True when the data reached the GeoPackage **and** the layer now
             reads from it. A layer that returns False is still readable from
             wherever it was before.
+
+        A slack edit the layer's commit saves re-totals its cable once the
+        layer has moved, as in :meth:`save_all_layers_to_gpkg`.
         """
         if errors is not None:
             with keep_links_across_renumber(QgsProject.instance(), errors, [layer]) as links:
@@ -1578,13 +1590,14 @@ def plan_gpkg_tables(layers, gpkg_path, iface, title, heading=GPKG_EXPORT):
     return em._plan(QgsProject.instance(), layers, gpkg_path, title, ["layer"] * len(layers), heading)
 
 
+@fiberq_retotals()
 def export_planned_layers(layers, gpkg_path, iface, errors, plan, plugin=None):
     """Write auto-save's ``layers`` where ``plan`` puts them; the indexes of the layers saved.
 
     Each as :func:`export_one_layer_to_gpkg` writes one, under the plan's
     name for it, as Save all does (see there why a name is not looked up
-    again before each write). ``plugin`` is how FiberQ Undo learns that the
-    layers moved (``_repoint``).
+    again before each write, and when a slack total follows). ``plugin`` is
+    how FiberQ Undo learns that the layers moved (``_repoint``).
     """
     em = ExportManager(iface, plugin)
     saved = set()

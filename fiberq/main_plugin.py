@@ -42,12 +42,15 @@ from .i18n import (
 # name, and reading the modern one raises KeyError instead of missing quietly.
 from .core import feature_links, link_entries
 from .core import interchange_fields as fm
+# WP5-FU-18: FiberQ's own slack commands re-total their cables themselves.
+from .core.link_sync import fiberq_retotals
 # Q21: what a route end may sit on, for Route correction's check and Correct.
 from .core import route_ends
 from .utils import file_filters
 from .utils.geometry import line_endpoint, line_part_count, transformed
 from .utils.spatial import box_around
 from .models.schema import canonical_layer_name
+from .utils.commit_window import plain_edit_mode
 from .utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe, report_error
 from .utils.uuid_utils import (FIBERQ_UUID_FIELD, bind_carrier, bind_carriers, carrier, forget_trusted, is_trusted,
                                needs_check, trust_once)
@@ -2287,14 +2290,16 @@ class FiberQPlugin:
 
         # --- Slack loops and fibre breaks keep naming their cable (core/link_sync.py) ---
         # The dispatcher below runs it after the identity sweep, so a cable
-        # added in the same transaction has its FiberQ ID by then. Idempotent
+        # added in the same transaction has its FiberQ ID by then. It also
+        # re-totals a cable once a save of QGIS's own changed its slack loops,
+        # through the plugin's slack manager, read when it does. Idempotent
         # re-init, as above.
         try:
             previous = getattr(self, "_link_sync", None)
             if previous is not None:
                 previous.detach()
             from .core.link_sync import install as install_link_sync
-            self._link_sync = install_link_sync(QgsProject.instance())
+            self._link_sync = install_link_sync(QgsProject.instance(), slack_manager=lambda: self.slack_manager)
         except Exception as e:
             logger.warning(f"Slack loops and fibre breaks will not keep their cable references this session: {e}")
             self._link_sync = None
@@ -3414,11 +3419,19 @@ class FiberQPlugin:
             errors.add(layer.name(), safe_format(self.tr(src), src, fid=fid, uuid=str(by_uuid[fid][0]).strip()))
         return found
 
+    @fiberq_retotals()
     def delete_selected(self):
         """Delete the selection from every layer that will allow it.
 
         Deleting a slack loop also changes the cable it belonged to, so the
-        cables behind the deleted features are re-totalled afterwards.
+        cables behind the deleted features are re-totalled afterwards, once
+        each (inside :func:`~fiberq.core.link_sync.fiberq_retotals`). From
+        1.8.0, a slack layer the user already had in edit mode is the
+        exception where layers are edited and saved one by one: the deletion
+        joins their session, and its cables are re-totalled when they save it
+        (core/link_sync.py), so Discard leaves each total as the saved loops
+        make it. In a transaction group the total is still written at once:
+        the group's Discard takes the cable's total back with the loop.
 
         What it says is what happened (v1.6.0 QA, finding Q14). "Deleted N"
         counts only the deletions saved to the data source. Deletions that went
@@ -3453,7 +3466,11 @@ class FiberQPlugin:
                 # So on every project FiberQ has made since that rename,
                 # deleting a slack loop updated no cable at all: the layer the
                 # user was deleting from was not one this line recognised.
-                if canonical_layer_name(lyr.name()) == "Optical slack":
+                #
+                # A slack layer already in edit mode, while layers are edited
+                # and saved one by one, is left to its save (the docstring).
+                if canonical_layer_name(lyr.name()) == "Optical slack" and not (
+                        lyr.isEditable() and plain_edit_mode(QgsProject.instance())):
                     affected_cables.update(self._cables_behind(lyr, selected_feats, errors))
 
                 selected_ids = [f.id() for f in selected_feats]

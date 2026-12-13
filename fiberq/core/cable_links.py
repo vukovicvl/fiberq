@@ -109,7 +109,12 @@ save writes is already a GeoPackage table: such a move keeps the numbers.
 **Slack totals** (:func:`slack_layers_of`, :func:`rows_of_cable`). A cable's
 slack is the sum of the loops that name it in the slack layers of its own data
 source, plus the layer the slack tools write to when it is there, when it is
-not a namesake copy, or when that data source has no slack layer.
+not a namesake copy, or when that data source has no slack layer. When a slack
+layer is saved, :func:`links_a_save_changes` gives the cable references whose
+slack the save changes, which :mod:`fiberq.core.link_sync` re-totals once the
+save went through. The rewrite of the cable references a save into a
+GeoPackage makes runs inside :func:`fiberq.core.link_sync.relinking`: it names
+each loop's cable again and changes no cable's slack.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -302,6 +307,11 @@ def is_link_layer(layer) -> bool:
 def link_layers(project) -> list:
     """The point layers of ``project`` whose FiberQ name is Optical slack or Fiber break."""
     return [layer for layer in project.mapLayers().values() if is_link_layer(layer)]
+
+
+def is_slack_layer(layer) -> bool:
+    """True for a valid point layer whose FiberQ name is Optical slack, judged now."""
+    return _fiberq_layer(layer, (SLACK_LAYER_NAME,), _is_point)
 
 
 def link_fields(layer) -> LinkFields:
@@ -997,6 +1007,100 @@ def _keep_row(keeper, fid, kind, row) -> tuple:
     return tuple(left)
 
 
+# --- the cables whose slack a save changes ------------------------------------
+
+def _link(row):
+    """``row``, ``(cable layer id, cable fid, cable FiberQ ID)``, as the cable reference a slack total follows:
+    ``(cable FiberQ ID, cable layer id, cable fid)`` in plain values, as :func:`resolve_links` takes it; None for a
+    row that names no cable. A feature number that is no whole number counts as none."""
+    if row is None:
+        return None
+    value, layer_id, number = _text(row[2]), _text(row[0]), _fid(row[1])
+    if number is _REFUSED:
+        number = None
+    if not value and (not layer_id or number is None):
+        return None
+    return (value, layer_id, number)
+
+
+def _saved_rows(layer, fields, fids) -> dict:
+    """``{fid: (cable layer id, cable fid, cable FiberQ ID)}`` of ``fids`` as ``layer``'s data source holds them:
+    no geometry, the reference columns only."""
+    provider = layer.dataProvider()
+    stored = provider.fields()
+    names = [name if name and stored.indexOf(name) >= 0 else "" for name in (fields.layer_id, fields.fid, fields.uuid)]
+    request = (QgsFeatureRequest().setFilterFids(sorted(fids)).setFlags(QgsFeatureRequest.Flag.NoGeometry)
+               .setSubsetOfAttributes([name for name in names if name], stored))
+    rows = {}
+    for feature in provider.getFeatures(request):
+        rows.setdefault(feature.id(), tuple(feature[name] if name else None for name in names))
+    return rows
+
+
+def _not_one_cable(project, layer, moved):
+    """The ``(before, now)`` links of ``moved``, ``{fid: (before, now)}``, that do not both name one cable."""
+    links = {}
+    for fid, pair in moved.items():
+        for position, link in enumerate(pair):
+            if link is not None:
+                links[(fid, position)] = link
+    resolved = resolve_links(project, links, layer) if links else {}
+    for fid, pair in sorted(moved.items()):
+        named = [(resolution.holder.layer_id, resolution.holder.fid)
+                 for resolution in (resolved.get((fid, 0)), resolved.get((fid, 1)))
+                 if resolution is not None and resolution.status == OK]
+        if len(named) == 2 and named[0] == named[1]:
+            continue        # before and now name one and the same cable
+        yield pair
+
+
+def links_a_save_changes(layer, project) -> set:
+    """The cable references whose slack the pending save of slack layer ``layer`` changes, each as
+    ``(cable FiberQ ID, cable layer id, cable fid)``.
+
+    Read from inside the commit, from an ordinary edit buffer, after link
+    keeping, so the data source still holds every row as it was saved:
+
+    * a deleted row: its reference as the data source holds it;
+    * a saved row whose slack length changed: its reference as the data source
+      holds it and as the layer holds it now;
+    * a saved row whose reference alone changed: the same two, unless both name
+      one and the same cable;
+    * an added row: its reference as the layer holds it.
+
+    A row's other columns and its point do not change a slack total.
+    """
+    fields = link_fields(layer)
+    buffer = layer.editBuffer()
+    if buffer is None or not (fields.layer_id or fields.uuid):
+        return set()
+    names = layer.fields()
+    length = fm.actual_field(names.names(), "duzina_m")
+    length_index = names.indexOf(length) if length else -1
+    link_indexes = {names.indexOf(name) for name in fields if name} - {-1}
+    added = set(buffer.addedFeatures())
+    deleted = set(buffer.deletedFeatureIds()) - added
+    measured, relinked = set(), set()
+    for fid, attributes in buffer.changedAttributeValues().items():
+        if fid in added or fid in deleted:
+            continue
+        if length_index >= 0 and length_index in attributes:
+            measured.add(fid)
+        elif link_indexes & set(attributes):
+            relinked.add(fid)
+    if not (added or deleted or measured or relinked):
+        return set()
+    before = _saved_rows(layer, fields, deleted | measured | relinked)
+    now = _read_rows(layer, fields, added | measured | relinked)
+    links = {_link(before.get(fid)) for fid in deleted | measured}
+    links |= {_link(now.get(fid)) for fid in added | measured}
+    moved = {fid: (_link(before.get(fid)), _link(now.get(fid))) for fid in relinked}
+    for pair in _not_one_cable(project, layer, moved):
+        links.update(pair)
+    links.discard(None)
+    return links
+
+
 # --- keeping links when a save numbers the cables again -----------------------
 
 #: Ids of the slack and break layers whose save :class:`_Renumbering` makes of its own rewrite: link keeping
@@ -1143,11 +1247,24 @@ class _Renumbering:
 
     def finish(self):
         """Once every layer has moved: rewrite the rows that name a moved layer (the module docstring), then heal
-        the relations and pass-through entries from what the moved layers held before the move."""
+        the relations and pass-through entries from what the moved layers held before the move.
+
+        The rewrite only names each row's cable again, so it runs inside
+        :func:`fiberq.core.link_sync.relinking` and re-totals no cable. The
+        moves are handed to :func:`fiberq.core.link_sync.note_moves` first: a
+        slack edit this save carried is re-totalled once the save is over, on
+        the cable its row named before the move.
+        """
+        # Here and not at the top: link_sync imports this module.
+        from .link_sync import note_moves, relinking
+
         with self.errors:
             if self.active and self.moves:
                 found = {layer_id: self._found(move) for layer_id, move in self.moves.items()}
-                self._rewrite(found)
+                note_moves({layer_id: (found[layer_id], move.renumbered, move.uuids, move.doubled)
+                            for layer_id, move in self.moves.items()})
+                with relinking():
+                    self._rewrite(found)
                 before = {layer_id: move.uuids for layer_id, move in self.moves.items() if move.uuids is not None}
                 before.update(self.points)
                 renamed = {layer_id: new_id for layer_id, new_id in found.items()
@@ -1299,6 +1416,7 @@ def keep_links_across_renumber(project, errors, layers, kept=()):
 __all__ = [
     "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LinkFields", "Resolution",
     "cable_layers", "ensure_link_field", "ensure_link_fields", "is_cable_layer", "is_fiberq_point_layer",
-    "is_link_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields", "link_layers", "link_uuid",
-    "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "write_link",
+    "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields",
+    "link_layers", "link_uuid", "links_a_save_changes", "resolve_links", "rows_of_cable", "same_link",
+    "slack_layers_of", "write_link",
 ]

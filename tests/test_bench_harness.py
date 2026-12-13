@@ -37,7 +37,7 @@ import bench_common as common  # noqa: E402
 
 #: Wall-clock ceiling for one harness subprocess. The suite has no timeout
 #: plugin, so without this a wedged worker would run until the CI job's own
-#: limit. Generous: the whole smoke pass is about 31 s on the 3.40 and 4.2 images.
+#: limit. Generous: the whole smoke pass is about 39 s on the 3.40 and 4.2 images.
 TIMEOUT_S = 900
 
 #: Cables for the three ``slack_generate`` rows. The benchmark measures 50; two
@@ -68,8 +68,8 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
 
     Marked slow for the sake of ``-m 'not slow'``, which is a developer's
     shortcut and not a CI setting: the suite runs plain ``pytest``, so this does
-    run on both images. It is about 37 s of them (3.40 and 4.2 images), which is
-    what one pass over 52 scenarios costs; ``--k 2`` is what keeps the slack
+    run on both images. It is about 39 s of them (3.40 and 4.2 images), which is
+    what one pass over 54 scenarios costs; ``--k 2`` is what keeps the slack
     rows short.
     """
     from bench_scenarios import REGISTRY

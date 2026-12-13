@@ -588,21 +588,36 @@ def _module(name):
     return importlib.import_module(name)
 
 
-def _install_hooks():
+def _slack_manager_of(link_sync, ctx):
+    """``{"slack_manager": ...}`` for a cable reference keeping that takes the plugin's slack manager, as initGui
+    gives it (v1.8.0's slack totals); ``{}`` for one that takes none."""
+    import inspect
+    if "slack_manager" not in inspect.signature(link_sync.install).parameters:
+        return {}
+    plugin = ctx["plugin"]
+    return {"slack_manager": lambda: plugin.slack_manager}
+
+
+def _install_hooks(ctx):
     """The commit-time hooks initGui installs, on whichever tree is measured; the callable that detaches them.
 
     The worker builds the plugin without ``initGui``, so no other row runs a
     commit-time hook. v1.7.0 has LengthSync alone, connected to the layers'
     own commit signals; v1.8.0 runs the FiberQ ID sweep, the cable reference
-    keeping and LengthSync from one commit dispatcher, in that order.
+    keeping and LengthSync from one commit dispatcher, in that order, the
+    keeping with the slack manager of ``ctx``'s plugin where it takes one.
     """
     project = QgsProject.instance()
     length = _module("fiberq.core.length_sync").install(project)
     installed = [length]
     dispatch = _module("fiberq.core.commit_dispatch")
     if dispatch is not None:
-        first = [module.install(project) for module in (_module("fiberq.core.identity_sync"),
-                                                        _module("fiberq.core.link_sync")) if module is not None]
+        first = []
+        identity, links = _module("fiberq.core.identity_sync"), _module("fiberq.core.link_sync")
+        if identity is not None:
+            first.append(identity.install(project))
+        if links is not None:
+            first.append(links.install(project, **_slack_manager_of(links, ctx)))
         installed += first
         installed.append(dispatch.install(project, hooks=first + [length]))
 
@@ -651,7 +666,7 @@ def _paste_commit(ctx, target, source=None):
     """Paste ``PASTED`` poles into ``target`` outside the timed region; time the commit of ``target``."""
     if source is None:
         source = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         assert target.startEditing()
         ids, _copies = _paste(source, target)
@@ -686,7 +701,7 @@ def _placed(layer, origin, offset):
 def _place_commit(ctx, other=None):
     """Time the commit of one pole FiberQ placed into an open edit session; ``other`` holds an unsaved add meanwhile."""
     layer = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         origin = a_route_vertex()
         if other is not None:
@@ -790,7 +805,7 @@ def sc_hooked_paste_commit_auto_keep(ctx):
     else:
         project.setAutoTransaction(True)
     layer = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         assert layer.startEditing()
         ids, copies = _paste(role("poles"), layer)
@@ -837,7 +852,7 @@ def _hooked(ctx, factory, ctx_k=None):
     v1.8.0 the FiberQ ID sweep, the cable reference keeping and LengthSync
     from one commit dispatcher.
     """
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     if ctx_k is not None:
         ctx = dict(ctx, k=ctx_k)
     try:
@@ -918,6 +933,79 @@ def sc_hooked_slack_generate_auto(ctx):
             else:
                 project.setAutoTransaction(False)
     return run, back_to_plain
+
+
+def _slack_delete_commit(ctx, count):
+    """Delete ``count`` slack loops with QGIS, each on a cable of its own, outside the timed region; time the commit
+    of the slack layer, with the hooks initGui installs."""
+    from fiberq.core.interchange_fields import cable_link_fields
+    project = QgsProject.instance()
+    slack = role("slack")
+    detach = _install_hooks(ctx)
+    commits = []
+    watched = []
+    try:
+        layer_id, fid = cable_link_fields(slack.fields().names())
+        assert layer_id, "the slack layer has no cable reference columns"
+        picked, cables = [], set()
+        for loop_fid in sorted_fids(slack):
+            loop = slack.getFeature(loop_fid)
+            cable = (str(loop[layer_id]), loop[fid])
+            if cable in cables or project.mapLayer(cable[0]) is None:
+                continue
+            cables.add(cable)
+            picked.append(loop_fid)
+            if len(picked) == count:
+                break
+        if len(picked) < count:
+            raise SystemExit("the dataset has %d slack loops on cables of their own, not %d" % (len(picked), count))
+        for cable_layer in {project.mapLayer(cable_layer_id) for cable_layer_id, _fid in cables}:
+            def committed(*_signal_extras):
+                commits.append(1)
+            cable_layer.afterCommitChanges.connect(committed)
+            watched.append((cable_layer, committed))
+        before = slack.featureCount()
+        assert slack.startEditing()
+        slack.beginEditCommand("Features deleted")
+        assert slack.deleteFeatures(picked)
+        slack.endEditCommand()
+    except BaseException:
+        if slack.isEditable():
+            slack.rollBack()
+        for cable_layer, committed in watched:
+            cable_layer.afterCommitChanges.disconnect(committed)
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert slack.commitChanges(), slack.commitErrors()
+        left = slack.featureCount()
+        assert left == before - len(picked), (before, left, len(picked))
+        # v1.8.0 re-totals the cables in one commit of their layer; v1.7.0 writes none.
+        return {"deleted": len(picked), "loops_left": left, "_cable_commits": len(commits), "_hooks": detach.hooks}
+
+    def after():
+        try:
+            for cable_layer, committed in watched:
+                cable_layer.afterCommitChanges.disconnect(committed)
+        finally:
+            detach()
+    return run, after
+
+
+@scenario("hooked_slack_delete_commit", pf="FU-18", mutating=True, needs=("underground", "slack"),
+          post="the deleted slack loop is saved")
+def sc_hooked_slack_delete_commit(ctx):
+    """The commit of one slack loop deleted with QGIS, with the hooks attached: v1.8.0 re-totals its cable."""
+    return _slack_delete_commit(ctx, 1)
+
+
+@scenario("hooked_slack_delete_commit_k", pf="FU-18", mutating=True, needs=("underground", "slack"),
+          post="the deleted slack loops are saved")
+def sc_hooked_slack_delete_commit_k(ctx):
+    """The same for loops on the run's ``--k`` cables (50 by default), one loop each, deleted with QGIS and saved at
+    once: v1.8.0 re-totals the cables in one commit of each cable layer."""
+    return _slack_delete_commit(ctx, int(ctx["k"]))
 
 
 # --- controls: these must NOT change. They detect noise. ------------------
@@ -1073,7 +1161,7 @@ def _project_save(ctx, edit):
     project save, so A has nothing to run in either row.
     """
     project = QgsProject.instance()
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         assert project.write(), "the project could not be saved"
         if edit:
