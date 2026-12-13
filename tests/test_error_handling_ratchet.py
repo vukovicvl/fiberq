@@ -434,6 +434,8 @@ CRITICAL = {
         # Q21, unclaimed: Route correction's Select on map.
         "FiberQPlugin._show_route_finding",
         "FiberQPlugin._change_element_type",
+        # v1.8.0, unclaimed: its pass-through marks, moved to the new element.
+        "FiberQPlugin._retarget_latent_element",
         "FiberQPlugin._save_color_catalogs",
         "FiberQPlugin.delete_selected",
         "FiberQPlugin.export_all_features",
@@ -527,6 +529,14 @@ CRITICAL = {
         "LinkSync.sweep",
         "LinkSync._project_cleared",
         "LinkSync._editing_started",
+        # The heal of the relations and pass-through entries as the project is
+        # saved: it writes them into the project being saved.
+        "LinkSync._write_project",
+    }),
+    # v1.8.0, unclaimed: the heal itself, which rewrites the relation and
+    # pass-through entries the user made, keyed by the cables they name.
+    "fiberq/core/link_entries.py": frozenset({
+        "heal_entries",
     }),
     "fiberq/core/cable_links.py": frozenset({
         "ensure_link_field",
@@ -990,9 +1000,13 @@ def test_d_package_wide_silence_does_not_grow():
 #: unclaimed (v1.8.0, WP5-FU-20.8), in core/cable_links.py: the keeping of the
 #: cable references through Save all and auto-save (keep_links_across_renumber,
 #: and its keeper's set-up, its step before each move, its finish, its rewrite,
-#: its write and its changes). No R-row moved.
-HARDENED_FUNCTIONS = 262
-HARDENED_FILES = 30
+#: its write and its changes). No R-row moved. Then three, unclaimed
+#: (v1.8.0): the heal of the relation and pass-through entries, in
+#: core/link_entries.py, a file of its own, LinkSync's slot that runs it as the
+#: project is saved, and Change element type's move of an element's
+#: pass-through marks to the new element. No R-row moved.
+HARDENED_FUNCTIONS = 265
+HARDENED_FILES = 31
 
 
 def test_the_hardened_set_is_not_quietly_narrowed():

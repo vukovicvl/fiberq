@@ -40,7 +40,8 @@ table below it two cables show Linden Street in the column Relation. Close the w
 to Outdoor OTB 1: click its **Edit**.
 *You will see* the window **Latent elements - editing** with the elements along the cable: its two
 ends, JC 1 and Outdoor OTB 1, marked NO, and between them TB 1, marked YES: the cable passes this
-terminal box without being cut. Click **Cancel**, then **Close**.
+terminal box without being cut. From FiberQ 1.8.0 the window leaves out the cable's own two ends.
+Click **Cancel**, then **Close**.
 
 **4. Check the design.** Click **Validate project**.
 *You will see* the **FiberQ validation** panel with one finding: Warning, rule D3, layer

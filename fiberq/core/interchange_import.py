@@ -42,6 +42,7 @@ from qgis.PyQt.QtCore import QT_TRANSLATE_NOOP, QCoreApplication
 
 from . import interchange as ic
 from . import interchange_fields as fm
+from . import link_entries
 from .interchange_bundle import read_bundle_metadata
 from .project_store import read_json_entry
 from ..i18n import safe_format
@@ -133,12 +134,34 @@ def _agrees(project_elements, bundle_elements):
     bundle does not: the dialog saves every candidate along the cable, an
     export may have left some out, and re-importing a project's own bundle
     must not warn about every cable.
-    """
-    def ident(element):
-        return (element.get("layer_id"), element.get("fid"), element.get("element_uuid"))
 
-    marks = {ident(e): bool(e.get("latent")) for e in project_elements}
-    return all(marks.get(ident(e)) == bool(e.get("latent")) for e in bundle_elements)
+    Two elements are one when their FiberQ IDs are, where both keep one, else
+    when their pairs are (:func:`fiberq.core.link_entries.element_matches`):
+    from 1.8.0 one side may keep the ID the other does not.
+    """
+    by_uuid, by_pair = {}, {}
+    for element in project_elements:
+        if not isinstance(element, dict):
+            continue
+        mark = bool(element.get("latent"))
+        value = link_entries.element_uuid(element)
+        if value:
+            by_uuid.setdefault(value, mark)
+        pair = link_entries.pair_of(element)
+        if pair is not None:
+            by_pair.setdefault(pair, []).append((value, mark))
+
+    def mark_of(element):
+        value = link_entries.element_uuid(element)
+        if value in by_uuid:
+            return by_uuid[value]
+        pair = link_entries.pair_of(element)
+        for stored, mark in by_pair.get(pair, []) if pair is not None else []:
+            if not (value and stored):
+                return mark
+        return None
+
+    return all(mark_of(e) == bool(e.get("latent")) for e in bundle_elements if isinstance(e, dict))
 
 
 def _openable(name):
@@ -1005,6 +1028,10 @@ class InterchangeBundleReader:
         differ), and a new one is appended with its uuid as its id, its
         category, its members' roles and order, the members kept by uuid, and
         any column a later 1.x version added.
+
+        From 1.8.0 a member the project draws also keeps its cable's FiberQ ID,
+        ``member_uuid``, where no other cable holds it
+        (:func:`fiberq.core.link_entries.storable_uuids`).
         """
         bundle_relations = self._table_rows(gpkg_path, "fq_relation")
         members = {}
@@ -1036,7 +1063,7 @@ class InterchangeBundleReader:
         project_key = self.project.fileName() or self.project.title() or ""
 
         def member_uuids(relation):
-            found = {located.get((c.get("layer_id"), _integer(c.get("fid"))))
+            found = {link_entries.member_uuid(c) or located.get((c.get("layer_id"), _integer(c.get("fid"))))
                      for c in relation.get("cables") or [] if isinstance(c, dict)}
             found |= {k.get("member_uuid") for k in relation.get("kept_members") or []
                       if isinstance(k, dict)}
@@ -1051,6 +1078,7 @@ class InterchangeBundleReader:
 
         differing = kept = 0
         ambiguous = self._ambiguous
+        drawn = []
         for row in bundle_relations:
             folded = {str(k).lower(): v for k, v in row.items()}
             # A relation with no uuid gets one derived from what it is, not a new
@@ -1108,14 +1136,21 @@ class InterchangeBundleReader:
                 else:
                     entry.update({"layer_id": target[0], "fid": target[1]})
                     relation["cables"].append(entry)
+                    drawn.append((entry, member_uuid))
             if not relation["kept_members"]:
                 del relation["kept_members"]
             relations.append(relation)
             by_identity[relation_uuid] = relation
 
+        storable = link_entries.storable_uuids(
+            self.project, [(value, entry["layer_id"], entry["fid"]) for entry, value in drawn])
+        for entry, value in drawn:
+            if (value, entry["layer_id"], entry["fid"]) in storable:
+                entry[link_entries.MEMBER_UUID] = value
         data["relations"] = relations
         self.project.writeEntry(
             "StuboviPlugin", "Relacije/relations_v1", json.dumps(data, ensure_ascii=False))
+        link_entries.entries_changed(self.project)
         result.relations = len(bundle_relations)
         if differing:
             src = QT_TRANSLATE_NOOP(
@@ -1150,12 +1185,19 @@ class InterchangeBundleReader:
         version added. A stop on an element FiberQ does not draw is kept by its
         uuid; a stop whose cable is not in the project is kept as the row it
         was. Both go out again on export.
+
+        From 1.8.0 a new record also keeps its cable's FiberQ ID,
+        ``cable_uuid``, and an element the project draws its own,
+        ``element_uuid``, where no other feature holds it
+        (:func:`fiberq.core.link_entries.storable_uuids`); the project's record
+        of a cable is found by that ID first, then under its key.
         """
         _name, columns = self._table_info(gpkg_path, "fq_path_stop")
         rows = self._table_rows(gpkg_path, "fq_path_stop")
         if not rows:
             return
         incoming, orphans, by_uuid = {}, [], {}
+        owners, drawn = {}, []
         ambiguous = self._ambiguous
         held_back = []
         for row in rows:
@@ -1175,12 +1217,14 @@ class InterchangeBundleReader:
             element_uuid = str(folded.get("element_uuid"))
             element = None if element_uuid in ambiguous else uuid_index.get(element_uuid)
             key = f"{cable[0]}:{cable[1]}"
+            owners[key] = (str(folded.get("cable_uuid")), cable[0], cable[1])
             if element is None:
                 entry["element_uuid"] = element_uuid
                 if element_uuid not in ambiguous:
                     by_uuid[key] = by_uuid.get(key, 0) + 1
             else:
                 entry.update({"layer_id": element[0], "fid": element[1], "naziv": ""})
+                drawn.append((entry, element_uuid))
             incoming.setdefault(key, []).append(entry)
             result.path_stops += 1
         for elements in incoming.values():
@@ -1197,16 +1241,31 @@ class InterchangeBundleReader:
             expect="cables", project=self.project)
         cables = data.get("cables") if isinstance(data.get("cables"), dict) else {}
         existing = ic.latent_records(data)
+        claimed = link_entries.latent_keys_by_uuid(data)
+        storable = link_entries.storable_uuids(self.project, list(owners.values()))
+        storable |= link_entries.storable_uuids(
+            self.project, [(value, entry["layer_id"], entry["fid"]) for entry, value in drawn], kind="element")
+        for entry, value in drawn:
+            if (value, entry["layer_id"], entry["fid"]) in storable:
+                entry[link_entries.ELEMENT_UUID] = value
         differing = kept_by_uuid = 0
         for key, elements in incoming.items():
-            if existing.get(key):
-                if not _agrees(existing[key], elements):
+            # The cable's record: the one keeping its FiberQ ID, else the one
+            # under its key, which an import never writes over.
+            found = link_entries.latent_record_key(data, owners[key][1], owners[key][2], owners[key][0], claimed)
+            if not existing.get(found):
+                found = key
+            if existing.get(found):
+                if not _agrees(existing[found], elements):
                     differing += 1
                 continue
             cables[key] = {"elements": elements}
+            if owners[key] in storable:
+                cables[key][link_entries.RECORD_UUID] = owners[key][0]
             kept_by_uuid += by_uuid.get(key, 0)
         data["cables"] = cables
         self.project.writeEntry(*LATENT_ENTRY, json.dumps(data, ensure_ascii=False))
+        link_entries.entries_changed(self.project)
 
         if differing:
             src = QT_TRANSLATE_NOOP(

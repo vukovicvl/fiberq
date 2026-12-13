@@ -18,6 +18,7 @@ from qgis.core import (QgsGeometry, QgsPointXY, QgsProject, QgsRectangle,
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 # WP1a: schema version marker
+from . import link_entries
 from .project_store import read_json_entry, write_json_entry
 from .schema_version import write_project_schema_version
 
@@ -181,9 +182,13 @@ class DataManager:
             a dialog on the strength of this must check it -- ``json.dumps``
             refuses payloads it cannot serialise, and that used to be swallowed.
         """
-        return write_json_entry(
+        written = write_json_entry(
             self.PLUGIN_NAMESPACE, self.RELATIONS_KEY, data,
             QCoreApplication.translate('FiberQStore', _RELATIONS), iface=self.iface)
+        if written:
+            # A member written by its pair alone gets its cable's FiberQ ID at the project's next save.
+            link_entries.entries_changed()
+        return written
 
     def get_relation_by_id(self, data, relation_id):
         """
@@ -201,21 +206,23 @@ class DataManager:
                 return r
         return None
 
-    def get_relation_name_by_cable(self):
+    def get_relation_name_by_cable(self, cables=None):
         """
         Build mapping from cable to relation name.
+
+        Each cable is keyed by its current pair, a member naming it by its
+        FiberQ ID first (:func:`fiberq.core.link_entries.relation_names`); a
+        member that names no listed cable keeps its stored pair.
+
+        Args:
+            cables: The cables as :meth:`list_all_cables` lists them, when the
+                caller has them already; listed here otherwise.
 
         Returns:
             dict: {(layer_id, fid) -> relation_name}
         """
-        data = self.load_relations()
-        out = {}
-        for r in data.get("relations", []):
-            name = r.get("name", "")
-            for c in r.get("cables", []):
-                key = (c.get("layer_id"), int(c.get("fid")))
-                out[key] = name
-        return out
+        return link_entries.relation_names(self.load_relations(),
+                                           self.list_all_cables() if cables is None else cables)
 
     # =========================================================================
     # LATENT ELEMENTS MANAGEMENT
@@ -243,9 +250,12 @@ class DataManager:
         Returns:
             bool: True when the entry reached the project.
         """
-        return write_json_entry(
+        written = write_json_entry(
             self.PLUGIN_NAMESPACE, self.LATENT_KEY, data,
             QCoreApplication.translate('FiberQStore', _LATENT), iface=self.iface)
+        if written:
+            link_entries.entries_changed()
+        return written
 
     @staticmethod
     def cable_key(layer_id, fid):
@@ -551,6 +561,8 @@ class DataManager:
                     "color_code": cc,
                     "od": od,
                     "do": do,
+                    # What a relation member and a pass-through record name it by first.
+                    "fiberq_uuid": link_entries.uuid_text(attrs.get("fiberq_uuid")),
                 })
 
         return items
@@ -647,6 +659,7 @@ class DataManager:
         cands = []
         for lyr, has_naziv, features in layers:
             try:
+                uuid_index = lyr.fields().indexFromName('fiberq_uuid')
                 for f in features:
                     pgeom = f.geometry()
                     if pgeom is None or pgeom.isEmpty():
@@ -680,6 +693,9 @@ class DataManager:
                         "naziv": name if name else f"{lyr.name()}:{int(f.id())}",
                         "m": m,
                         "distance": float(d),
+                        # What a stored pass-through element names it by first.
+                        "fiberq_uuid": (link_entries.uuid_text(f.attribute(uuid_index))
+                                        if 0 <= uuid_index < f.attributeCount() else ""),
                     })
                     if first:
                         return cands

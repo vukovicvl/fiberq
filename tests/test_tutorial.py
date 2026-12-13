@@ -1241,7 +1241,7 @@ QUOTED = {
         "two cables show Linden Street in the column Relation", "ID 2, Name Linden Street and M 1",
         "the cable from JC 1 to Outdoor OTB 1", "its **Edit**", "**Latent elements - editing**",
         "its two ends, JC 1 and Outdoor OTB 1, marked NO", "between them TB 1, marked YES",
-        "**Cancel**, then **Close**"),
+        "From FiberQ 1.8.0 the window leaves out the cable's own two ends.", "**Cancel**, then **Close**"),
     4: ("**FiberQ validation**", "with one finding: Warning, rule D3, layer Underground cables, feature 4",
         D3_MESSAGE, FOUND, "The cable from JC 1 to OTB 1"),
     5: (ASK_TEXT, ASK_COUNT, ASK_LAYERS, ASK_LARGEST, "Click **Yes**", RECALCULATED, CLEAN),
@@ -1356,11 +1356,10 @@ def test_looking_around_shows_the_relation_and_the_pass_through_element(tutorial
     assert seen["latent_buttons"] == ["Edit", "Close"]
     assert [row for row in seen["latent"] if row[2] != "0"] == [["2", "Linden Street", "1", "0", True]]
     assert [row[:2] for row in seen["latent"] if row[1]] == [["2", "Linden Street"], ["5", "Linden Street"]]
-    # The row's Edit button opens one window: the elements along the cable, its two ends marked NO and the
-    # terminal box it passes uncut marked YES.
+    # The row's Edit button opens one window: the elements along the cable, without its own two ends (FiberQ 1.7.0
+    # listed them, marked NO), and the terminal box it passes uncut marked YES.
     assert [(e["windows"], e["title"], e["od"], e["do"], e["elements"], e["buttons"]) for e in seen["latent_edit"]] == [
-        (1, "Latent elements - editing", "JC 1", "Outdoor OTB 1",
-         [["1", "JC 1", "NO"], ["2", "TB 1", "YES"], ["3", "Outdoor OTB 1", "NO"]], ["Save", "Cancel"])]
+        (1, "Latent elements - editing", "JC 1", "Outdoor OTB 1", [["1", "TB 1", "YES"]], ["Save", "Cancel"])]
     assert (seen["pushed"], seen["said"]) == ([], [])
 
 

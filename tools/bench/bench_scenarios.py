@@ -1061,6 +1061,55 @@ def sc_save_all_memory(ctx):
     return run
 
 
+def _project_save(ctx, edit):
+    """Project > Save (``QgsProject.write`` of the dataset copy's own file), timed, with the hooks initGui installs.
+
+    The factory attaches the hooks and saves once, untimed: v1.8.0 heals the
+    relation and pass-through entries at the first save after the hooks are
+    attached (core/link_sync.py), and the timed save is a later one. With
+    ``edit``, a cable's attribute is then changed and its layer saved, untimed:
+    in v1.8.0 that save of a cable layer makes the next project save heal the
+    entries again, which is the save this row times. v1.7.0 runs no hook at a
+    project save, so A has nothing to run in either row.
+    """
+    project = QgsProject.instance()
+    detach = _install_hooks()
+    try:
+        assert project.write(), "the project could not be saved"
+        if edit:
+            cables = cable_layers()[0]
+            fid = sorted_fids(cables)[0]
+            index = cables.fields().indexOf("stanje_kabla")
+            if index < 0:
+                index = cables.fields().indexOf("naziv")
+            assert index >= 0, "the cable layer has no text column to change"
+            assert cables.startEditing()
+            assert cables.changeAttributeValue(fid, index, "bench %d" % fid)
+            assert cables.commitChanges(), cables.commitErrors()
+    except BaseException:
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert project.write(), "the project could not be saved"
+        return {"written": True, "dirty": project.isDirty(), "_hooks": detach.hooks}
+    return run, detach
+
+
+@scenario("project_save", mutating=True,
+          post="the project file is written and the project is not modified after it")
+def sc_project_save(ctx):
+    """A project save with nothing changed since the last one: v1.8.0 heals nothing (core/link_entries.py)."""
+    return _project_save(ctx, edit=False)
+
+
+@scenario("project_save_after_edit", mutating=True, needs=("underground",),
+          post="the project file is written and the project is not modified after it")
+def sc_project_save_after_edit(ctx):
+    """A project save after a cable's attribute was saved: v1.8.0 heals the relation and pass-through entries."""
+    return _project_save(ctx, edit=True)
+
+
 @scenario("project_open", control=True, mutating=True,
           post="every layer in the dataset comes back")
 def sc_project_open(ctx):

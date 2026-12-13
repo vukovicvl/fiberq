@@ -40,7 +40,7 @@ from .i18n import (
 )
 # R9: a pre-1.0 project stores the slack->cable reference under its Serbian
 # name, and reading the modern one raises KeyError instead of missing quietly.
-from .core import feature_links
+from .core import feature_links, link_entries
 from .core import interchange_fields as fm
 # Q21: what a route end may sit on, for Route correction's check and Correct.
 from .core import route_ends
@@ -1172,6 +1172,7 @@ class FiberQPlugin:
                 src_layer.rollBack()
         else:
             removed = True
+        deleted = removed
         if removed and not src_was_editing:
             # The CONSEQUENCE goes in check_commit's `what`, not in a second
             # add(). OperationErrors renders its first few distinct reasons and
@@ -1184,12 +1185,36 @@ class FiberQPlugin:
                     "the element was copied but the original could not be removed, so it is now in"
                     " both layers")):
                 forget_trusted(vouch)
+                deleted = False
         if removed and getattr(self, "undo_manager", None) is not None:
             # FiberQ Undo of the element's placement follows it here: the
             # element moved, it was not copied (core/undo_manager.py).
             self.undo_manager.follow(src_layer.id(), int(src_fid), dst_layer, new_f.id(), uuid=moved_uuid)
+        if deleted and getattr(self, "relations_manager", None) is not None:
+            # Its pass-through marks too, once the original is gone: an element
+            # left in both layers keeps them where they are.
+            self._retarget_latent_element(source, dst_layer, new_f.id(), moved_uuid)
         src_layer.triggerRepaint()
         errors.report()
+
+    def _retarget_latent_element(self, source, dst_layer, new_fid, moved_uuid):
+        """The pass-through marks of the element Change element type moved from ``source`` follow it to its copy,
+        ``new_fid`` of ``dst_layer`` (core/link_entries.py): its new pair once that is saved, and its FiberQ ID
+        where the ID names the copy alone."""
+        data = self._load_latent()
+        if not data.get("cables"):
+            return
+        buffer = dst_layer.editBuffer()
+        saved = new_fid >= 0 and (buffer is None or not buffer.isFeatureAdded(new_fid))
+        value = link_entries.uuid_text(moved_uuid)
+        store = bool(value) and bool(link_entries.storable_uuids(
+            QgsProject.instance(), [(value, dst_layer.id(), new_fid)], kind="element"))
+        if not link_entries.retarget_element(data, source, (dst_layer.id(), new_fid) if saved else None, value,
+                                             store=store):
+            return
+        if not self._save_latent(data):
+            logger.warning("The pass-through marks of the element changed to %s still name its old place",
+                           dst_layer.name())
 
     def activate_change_element_type_tool(self):
         try:
@@ -2743,11 +2768,12 @@ class FiberQPlugin:
                 logger.debug(f"Error in FiberQPlugin._cable_key: {e}")
         return f"{layer_id}:{int(fid)}"
 
-    def _relation_name_by_cable(self):
-        """Get relation name by cable."""
+    def _relation_name_by_cable(self, cables=None):
+        """Get relation name by cable: ``{(layer_id, fid): name}``, each cable under its current pair. ``cables``
+        are the listed cables, when the caller has them already."""
         if self.relations_manager:
             try:
-                return self.relations_manager.get_relation_name_by_cable()
+                return self.relations_manager.get_relation_name_by_cable(cables)
             except Exception as e:
                 logger.debug(f"Error in FiberQPlugin._relation_name_by_cable: {e}")
         return {}

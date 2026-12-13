@@ -1150,6 +1150,12 @@ class ExportManager:
           :meth:`QgsMapLayer.setId` arrived in QGIS 3.36; below that the id
           cannot be kept, and the message says so rather than letting the user
           discover it.
+
+        From 1.8.0 the relation and latent-element stores name the cables and
+        elements by FiberQ ID too, and the keeping around the save
+        (:func:`fiberq.core.cable_links.keep_links_across_renumber`) brings their
+        layer ids and feature numbers up to date after it, from the FiberQ IDs
+        the moved layers held before the save.
         """
         fresh = QgsVectorLayer(uri, layer.name(), "ogr")
         if not fresh.isValid():

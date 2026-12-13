@@ -26,6 +26,20 @@ when the layer is removed, and at :meth:`LinkSync.detach`.
 Buffered transaction groups emit no pre-commit signal, so nothing is kept
 there; the hook says so once per slack or fibre break layer.
 
+**Relations and pass-through elements.** When the project is saved
+(``writeProject``), :meth:`LinkSync._write_project` heals the two project
+entries that name cables and elements by their pair
+(:func:`~fiberq.core.link_entries.heal_entries`), before QGIS writes them to
+the file. Only when they may be stale: the flag is set when the hook attaches,
+when a project is cleared (as another one opens), when a cable or FiberQ point
+layer is added or removed, at every save the dispatcher hands a cable or
+FiberQ point layer to :meth:`LinkSync.sweep` (in an automatic transaction
+group, every save of a group that holds one), and when FiberQ itself writes
+the entries or moves what they name
+(:func:`~fiberq.core.link_entries.entries_changed`). A heal that ran to its
+end clears it, except in buffered transaction groups, where no save reaches
+the sweep: there the entries are healed at every save.
+
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -42,7 +56,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.logger import get_logger
-from . import cable_links
+from . import cable_links, link_entries
 
 logger = get_logger(__name__)
 
@@ -69,6 +83,9 @@ class LinkSync:
         self._record_slots: Dict[str, list] = {}
         #: Layer ids already told about buffered transaction groups.
         self._warned_buffered = set()
+        #: True while the relations and pass-through entries may name a cable or an element by a pair that no
+        #: longer holds it (the module docstring).
+        self._stale = True
 
     @property
     def project(self):
@@ -86,14 +103,18 @@ class LinkSync:
         project = self.project
         for name, slot in (("layersAdded", self._layers_added),
                            ("layersWillBeRemoved", self._layers_will_be_removed),
-                           ("cleared", self._project_cleared)):
+                           ("cleared", self._project_cleared),
+                           ("writeProject", self._write_project)):
             getattr(project, name).connect(slot)
             self._project_slots.append((name, slot))
         self._attached = True
+        self._stale = True
+        link_entries.watch(self)
         self._layers_added(list(project.mapLayers().values()))
 
     def detach(self):
         """Disconnect everything; nothing is kept afterwards. Safe to call twice."""
+        link_entries.unwatch(self)
         for layer_id in list(self._record_slots):
             self._forget_layer(layer_id)
         connected, self._project_slots = self._project_slots, []
@@ -109,6 +130,7 @@ class LinkSync:
     def _project_cleared(self, *_signal_extras):
         """The project was closed or another one opened: its rows' records mean nothing now."""
         try:
+            self._stale = True
             for layer_id in list(self._record_slots):
                 self._forget_layer(layer_id)
             self._records.clear()
@@ -118,6 +140,8 @@ class LinkSync:
 
     def _layers_added(self, layers):
         try:
+            if any(_names_entries(layer) for layer in layers or []):
+                self._stale = True
             if not uses_buffered_groups(self.project):
                 return
             for layer in layers or []:
@@ -137,6 +161,8 @@ class LinkSync:
         for item in payload or []:
             try:
                 layer_id = item if isinstance(item, str) else item.id()
+                if _names_entries(self.project.mapLayer(layer_id)):
+                    self._stale = True
             except (AttributeError, RuntimeError) as e:
                 logger.warning(f"Cable reference keeping could not identify a layer being removed: {e}")
                 continue
@@ -194,6 +220,8 @@ class LinkSync:
         """
         if not self._attached:
             return 0
+        if any(_names_entries(layer) for layer in layers):
+            self._stale = True
         written = 0
         for layer in layers:
             if not cable_links.is_link_layer(layer) or layer.editBuffer() is None:
@@ -207,6 +235,33 @@ class LinkSync:
                 elif record is not None:
                     self._records.pop(layer.id(), None)
         return written
+
+    # --- the relations and pass-through entries ----------------------------
+
+    def entries_changed(self, project=None):
+        """FiberQ wrote the entries of ``project`` (any project when None), or moved what they name."""
+        if project is None or self._project is None or project is self._project:
+            self._stale = True
+
+    def _write_project(self, *_signal_extras):
+        """``writeProject``: heal the entries before QGIS writes them, when they may be stale (the module
+        docstring)."""
+        try:
+            if not self._attached or not self._stale:
+                return
+            if link_entries.heal_entries(self.project) and not uses_buffered_groups(self.project):
+                self._stale = False
+        except Exception as e:
+            logger.warning(f"The relations and pass-through elements were saved as they were, without being "
+                           f"checked against their cables and elements: {e}")
+
+
+def _names_entries(layer) -> bool:
+    """True for a layer whose features the relations and pass-through entries name: a cable layer or a FiberQ
+    point layer, judged now."""
+    if layer is None:
+        return False
+    return cable_links.is_cable_layer(layer) or cable_links.is_fiberq_point_layer(layer)
 
 
 def install(project=None) -> Optional[LinkSync]:

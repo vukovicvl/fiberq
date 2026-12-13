@@ -8,6 +8,7 @@ This module contains dialogs for managing optical relations
 import uuid
 from datetime import datetime, timezone
 
+from qgis.core import QgsProject
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QDialog,
@@ -31,6 +32,7 @@ from qgis.PyQt.QtWidgets import (
 
 pass
 
+from ..core import link_entries  # noqa: E402
 from ..utils.legacy_bridge import RELACIJE_KATEGORIJE  # noqa: E402
 
 # Phase 5.2: Logging
@@ -76,7 +78,7 @@ class NewRelationDialog(QDialog):
             "name": self.edit_name.text().strip(),
             "category": self.cmb_cat.currentText(),
             "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-            "cables": []  # list of {"layer_id":, "fid":}
+            "cables": []  # list of {"layer_id":, "fid":}, and "member_uuid": the cable's FiberQ ID
         }
 
 
@@ -197,12 +199,9 @@ class RelationsDialog(QDialog):
         if not hasattr(self, 'cables') or self.cables is None:
             self.cables = []
         rid = self._current_relation_id()  # noqa: F841
-        # Show assigned relation names for all cables (not only the selected relation).
-        rel_name_by_cable = {}
-        for r in self.data.get("relations", []):
-            for c in r.get("cables", []):
-                key = (c.get("layer_id"), int(c.get("fid")))
-                rel_name_by_cable[key] = r.get("name")
+        # Show assigned relation names for all cables (not only the selected relation),
+        # each member matched to its cable by FiberQ ID first (core/link_entries.py).
+        rel_name_by_cable = link_entries.relation_names(self.data, self.cables)
         for row, c in enumerate(self.cables):
             key = (c["layer_id"], c["fid"])
             nm = rel_name_by_cable.get(key, "")
@@ -220,12 +219,20 @@ class RelationsDialog(QDialog):
         if not rows:
             QMessageBox.information(self, "Relations", "Select cables in the table.")
             return
-        assigned = set((c.get("layer_id"), int(c.get("fid"))) for c in rel.get("cables", []))
-        for row in rows:
-            c = self.cables[row]
-            key = (c["layer_id"], c["fid"])
-            if key not in assigned:
-                rel.setdefault("cables", []).append({"layer_id": c["layer_id"], "fid": int(c["fid"])})
+        members = [m for m in rel.get("cables", []) if isinstance(m, dict)]
+        chosen = [self.cables[row] for row in sorted(rows)]
+        # A member keeps its cable's FiberQ ID where the ID names that cable alone.
+        storable = link_entries.storable_uuids(
+            QgsProject.instance(), [(c.get("fiberq_uuid"), c["layer_id"], c["fid"]) for c in chosen])
+        for c in chosen:
+            if any(link_entries.member_matches(m, c["layer_id"], c["fid"], c.get("fiberq_uuid")) for m in members):
+                continue
+            member = {"layer_id": c["layer_id"], "fid": int(c["fid"])}
+            value = link_entries.uuid_text(c.get("fiberq_uuid"))
+            if (value, c["layer_id"], int(c["fid"])) in storable:
+                member["member_uuid"] = value
+            rel.setdefault("cables", []).append(member)
+            members.append(member)
         self.core._save_relations(self.data)
         self._refresh_cables_relation_column()
 
@@ -239,17 +246,11 @@ class RelationsDialog(QDialog):
         rows = {i.row() for i in self.tbl.selectedIndexes()}
         if not rows:
             return
-        # remove only from current relation
-        keep = []
-        remove_keys = set()
-        for row in rows:
-            c = self.cables[row]
-            remove_keys.add((c["layer_id"], c["fid"]))
-        for c in rel.get("cables", []):
-            key = (c.get("layer_id"), int(c.get("fid")))
-            if key not in remove_keys:
-                keep.append(c)
-        rel["cables"] = keep
+        # remove only from current relation: each member that names a selected cable, by its FiberQ ID first
+        chosen = [self.cables[row] for row in rows]
+        rel["cables"] = [m for m in rel.get("cables", [])
+                         if not any(link_entries.member_matches(m, c["layer_id"], c["fid"], c.get("fiberq_uuid"))
+                                    for c in chosen)]
         self.core._save_relations(self.data)
         self._refresh_cables_relation_column()
 

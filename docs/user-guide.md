@@ -493,7 +493,7 @@ to: …". The point and its attributes, identity included, move into the new typ
 
 - The change is saved at once, and FiberQ Undo does not record it. To revert, change the type back.
 - The element's pass-through marks (4.10) and its picture and drawing links (4.13) come loose; set
-  them again.
+  them again. From FiberQ 1.8.0, its pass-through marks follow it into the new type's layer.
 - The tool ends after each change: start it again for the next element. If you change nothing, leave
   it by choosing another map tool, for example Pan; Esc and right-click do not leave it.
 
@@ -647,6 +647,11 @@ only; nothing is drawn on the map.
 - They are tied to the layer and feature number of the cable and of each element, so they come loose
   when an element changes type or when its cable is cut (Cut infrastructure). Check them after such
   changes.
+- From FiberQ 1.8.0, the marks stay on their cable after Save all, a re-added layer and Change
+  element type, and a relation keeps its cables after Save all and a re-added layer. For a re-added
+  layer, save the project once with FiberQ 1.8.0 before you remove the layer: the marks and the
+  relations then keep the FiberQ ID of each cable and element they name, when that ID belongs to it
+  alone.
 - Elements count as "along the cable" within 5 map units of it.
 
 ### 4.11 Buildings: Drawing object

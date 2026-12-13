@@ -42,6 +42,7 @@ from qgis.PyQt.QtCore import QT_TRANSLATE_NOOP, QCoreApplication
 
 from . import interchange as ic
 from . import interchange_fields as fm
+from . import link_entries
 from ..i18n import safe_format
 from ..models.schema import SCHEMA_VERSION, canonical_layer_name
 from ..utils.compat import FieldType, new_field
@@ -715,6 +716,16 @@ class InterchangeBundleWriter:
                 self._duplicated.add(text)
         return index
 
+    def _stored_identity(self, value, exported):
+        """What an entry's stored FiberQ ``value`` says it names in the bundle: the identity, when one exported
+        feature holds it; False when several do (B4), so the entry is left out; None when it keeps none, or one no
+        exported feature holds: then its pair decides, as before 1.8.0."""
+        if not value:
+            return None
+        if value in self._duplicated:
+            return False
+        return value if value in exported else None
+
     def _is_ambiguous(self, layer_id, fid):
         """True when the feature ``(layer_id, fid)`` holds an identity :meth:`build_uuid_index` found ambiguous."""
         try:
@@ -1100,6 +1111,11 @@ class InterchangeBundleWriter:
         1.x version added that it came with, and the members the project
         cannot draw (``kept_members``) go back too. Cables whose identity
         cannot be resolved are counted, not guessed at.
+
+        From FiberQ 1.8.0 a member names its cable by the ``member_uuid`` it
+        keeps, when that identity is among the features exported, else by its
+        pair, as before; a member keeping an identity several exported
+        features hold is left out, as one whose pair names such a feature.
         """
         raw = self.project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0]
         if not raw:
@@ -1123,6 +1139,7 @@ class InterchangeBundleWriter:
         project_key = self.project.fileName() or self.project.title() or ""
         relations = written_members = unresolved = 0
         written = set()
+        exported = set(index.values())
         for relation in relations_list:
             relation_uuid = ic.relation_identity(relation, project_key)
             # A category the relation came with is kept, NULL included; one made
@@ -1151,14 +1168,18 @@ class InterchangeBundleWriter:
             following = max((o for o in orders if o is not None), default=-1) + 1
             emitted = set()
             for position, cable in enumerate(members):
-                member = self._resolve(index, cable.get("layer_id"), cable.get("fid"))
+                member = self._stored_identity(link_entries.member_uuid(cable), exported)
+                if member is False:
+                    continue    # it keeps an identity several exported features hold (B4 names them)
                 if member is None:
-                    unresolved += 1
-                    continue
-                if self._is_ambiguous(cable.get("layer_id"), cable.get("fid")):
-                    # Another feature holds its identity: which one is meant
-                    # cannot be told, so neither is written (B4 names both).
-                    continue
+                    member = self._resolve(index, cable.get("layer_id"), cable.get("fid"))
+                    if member is None:
+                        unresolved += 1
+                        continue
+                    if self._is_ambiguous(cable.get("layer_id"), cable.get("fid")):
+                        # Another feature holds its identity: which one is meant
+                        # cannot be told, so neither is written (B4 names both).
+                        continue
                 order = _order(cable, None)
                 if order is None:
                     # One the dialog added to a relation an import brought in
@@ -1194,6 +1215,12 @@ class InterchangeBundleWriter:
         ``is_latent`` is the element's mark (spec section 6.4: 1 for an element
         the cable merely passes through). ``order_index`` is the element's own,
         when an import recorded one, else its position.
+
+        From FiberQ 1.8.0 a record names its cable by the ``cable_uuid`` it
+        keeps, and an element itself by its ``element_uuid``, when that
+        identity is among the features exported, else by the pair, as
+        before; one keeping an identity several exported features hold is
+        left out, as one whose pair names such a feature.
         """
         raw = self.project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0]
         if not raw:
@@ -1226,18 +1253,24 @@ class InterchangeBundleWriter:
 
         written = unresolved = 0
         cables = set()
+        exported = set(index.values())
+        stored_records = data.get("cables") if isinstance(data.get("cables"), dict) else {}
         for key, elements in records.items():
             layer_id, _, fid = key.rpartition(":")
-            cable_uuid = self._resolve(index, layer_id, fid)
+            cable_uuid = self._stored_identity(link_entries.record_uuid(stored_records.get(key)), exported)
+            if cable_uuid is False:
+                continue
             if cable_uuid is None:
-                unresolved += len(elements)
-                continue
-            if self._is_ambiguous(layer_id, fid):
-                # As for relation members: another cable holds this identity, so
-                # its stops are left out, and so are the other cable's. Deleting
-                # this identity's rows here, the second cable used to delete the
-                # first one's.
-                continue
+                cable_uuid = self._resolve(index, layer_id, fid)
+                if cable_uuid is None:
+                    unresolved += len(elements)
+                    continue
+                if self._is_ambiguous(layer_id, fid):
+                    # As for relation members: another cable holds this identity, so
+                    # its stops are left out, and so are the other cable's. Deleting
+                    # this identity's rows here, the second cable used to delete the
+                    # first one's.
+                    continue
             # This cable's stops are rewritten from the project, so one removed
             # since the last export over this file goes -- unless a FiberQ layer
             # cannot be read, as for relation members above.
@@ -1245,16 +1278,20 @@ class InterchangeBundleWriter:
                 conn.execute("DELETE FROM fq_path_stop WHERE cable_uuid = ?", (cable_uuid,))
             cables.add(cable_uuid)
             for position, element in enumerate(elements):
-                element_uuid = self._resolve(index, element.get("layer_id"), element.get("fid"))
-                if element_uuid is None and "layer_id" not in element:
-                    # Kept by identity at import: an element FiberQ does not
-                    # draw (a splitter in the passthrough store, say).
-                    element_uuid = element.get("element_uuid")
+                element_uuid = self._stored_identity(link_entries.element_uuid(element), exported)
+                if element_uuid is False:
+                    continue
                 if element_uuid is None:
-                    unresolved += 1
-                    continue
-                if "layer_id" in element and self._is_ambiguous(element.get("layer_id"), element.get("fid")):
-                    continue
+                    element_uuid = self._resolve(index, element.get("layer_id"), element.get("fid"))
+                    if element_uuid is None and "layer_id" not in element:
+                        # Kept by identity at import: an element FiberQ does not
+                        # draw (a splitter in the passthrough store, say).
+                        element_uuid = element.get("element_uuid")
+                    if element_uuid is None:
+                        unresolved += 1
+                        continue
+                    if "layer_id" in element and self._is_ambiguous(element.get("layer_id"), element.get("fid")):
+                        continue
                 extra = {str(k).lower(): v for k, v in (element.get("extra") or {}).items()}
                 values = [cable_uuid, element_uuid, _order(element, position),
                           1 if element["latent"] else 0]

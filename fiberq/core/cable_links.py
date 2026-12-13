@@ -134,6 +134,7 @@ from ..utils.compat import FieldType, new_field
 from ..utils.errors import OperationErrors, add_columns, check_commit
 from ..utils.logger import get_logger
 from . import interchange_fields as fm
+from . import link_entries
 from .gpkg_target import sqlite_fold, table_in_use
 from .identity_sync import (IdentityHolder, data_source_key, followed_layers, holders_of,
                             namesake_names)
@@ -283,9 +284,14 @@ def _fiberq_layer(layer, names, shape) -> bool:
     return canonical_layer_name(layer.name()) in names
 
 
+def is_cable_layer(layer) -> bool:
+    """True for a valid line layer whose FiberQ name is Aerial cables or Underground cables, judged now."""
+    return _fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line)
+
+
 def cable_layers(project) -> list:
     """The valid line layers of ``project`` whose FiberQ name is Aerial cables or Underground cables."""
-    return [layer for layer in project.mapLayers().values() if _fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line)]
+    return [layer for layer in project.mapLayers().values() if is_cable_layer(layer)]
 
 
 def is_link_layer(layer) -> bool:
@@ -353,11 +359,15 @@ def ensure_link_fields(project) -> int:
 # --- which cable a row names -----------------------------------------------
 
 class _Rules:
-    """The cable layers of a project, their data sources and their namesake copies, read once."""
+    """The cable layers of a project, their data sources and their namesake copies, read once.
 
-    def __init__(self, project):
+    ``layers``, when given, are the layers to judge instead of the cable layers: the FiberQ point layers, for the
+    elements a pass-through record lists (:mod:`fiberq.core.link_entries`).
+    """
+
+    def __init__(self, project, layers=None):
         self.project = project
-        self.layers = cable_layers(project)
+        self.layers = cable_layers(project) if layers is None else list(layers)
         self.by_id = {layer.id(): layer for layer in self.layers}
         self.sources = {layer.id(): data_source_key(layer) for layer in self.layers}
         self.copies = namesake_names(self.layers, lambda layer: self.sources[layer.id()])
@@ -1014,6 +1024,11 @@ def _is_fiberq_point_layer(layer) -> bool:
     return canonical_layer_name(layer.name()) is not None
 
 
+def is_fiberq_point_layer(layer) -> bool:
+    """True for a valid point layer whose name the FiberQ schema resolves, judged now."""
+    return _is_fiberq_point_layer(layer)
+
+
 def _reads_table(layer, gpkg_path, folded_table) -> bool:
     """True for a valid layer QGIS's OGR provider reads from the table ``folded_table`` (see
     :func:`~fiberq.core.gpkg_target.sqlite_fold`) of the GeoPackage ``gpkg_path``."""
@@ -1046,9 +1061,14 @@ def _named_by_link_rows(project) -> set:
     return named
 
 
+def _named_by_entries(project) -> set:
+    """The layer ids the relations and pass-through entries name (:mod:`fiberq.core.link_entries`)."""
+    return link_entries.layers_named(project)
+
+
 #: What names the features of a layer by their feature numbers: each ``reader(project)`` gives the ids of the
 #: layers it names, read once before a save moves anything. Only a layer one of them names is read before its move.
-_NAMING_READERS = [_named_by_link_rows]
+_NAMING_READERS = [_named_by_link_rows, _named_by_entries]
 
 
 def _uuids_by_fid(layer) -> dict:
@@ -1087,6 +1107,9 @@ class _Renumbering:
         self.committed = set()
         self.named = set()
         self.moves = {}
+        #: layer id -> {fid: FiberQ ID} of a FiberQ point layer the entries name, before a move that may number it
+        #: again: the elements of the pass-through records follow it (:mod:`fiberq.core.link_entries`).
+        self.points = {}
         try:
             # The layers the save commits: one of them still in edit mode afterwards is one whose commit failed.
             self.committed = {layer.id() for layer in layers}
@@ -1107,20 +1130,30 @@ class _Renumbering:
             if layer_id not in self.named:
                 return
             renumbered = not _is_gpkg_table(layer)
-            uuids = (_uuids_by_fid(layer) if renumbered and _fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line)
-                     else None)
+            cable = _fiberq_layer(layer, CABLE_LAYER_NAMES, _is_line)
+            uuids = _uuids_by_fid(layer) if renumbered and cable else None
             doubled = frozenset(value for value, count in Counter((uuids or {}).values()).items()
                                 if value and count > 1)
+            if renumbered and not cable and _is_fiberq_point_layer(layer):
+                self.points[layer_id] = _uuids_by_fid(layer)
             self.moves[layer_id] = _Move(layer_id, layer.name(), gpkg_path, table, renumbered, uuids, doubled)
         except Exception as exc:     # whatever it meets, the save goes on, without the keeping
             self.errors.add(None, exc)
             self.active = False
 
     def finish(self):
-        """Once every layer has moved: rewrite the rows that name a moved layer (the module docstring)."""
+        """Once every layer has moved: rewrite the rows that name a moved layer (the module docstring), then heal
+        the relations and pass-through entries from what the moved layers held before the move."""
         with self.errors:
             if self.active and self.moves:
-                self._rewrite()
+                found = {layer_id: self._found(move) for layer_id, move in self.moves.items()}
+                self._rewrite(found)
+                before = {layer_id: move.uuids for layer_id, move in self.moves.items() if move.uuids is not None}
+                before.update(self.points)
+                renamed = {layer_id: new_id for layer_id, new_id in found.items()
+                           if new_id and new_id != layer_id and not self.moves[layer_id].renumbered}
+                link_entries.heal_entries(self.project, before, renamed)
+            link_entries.entries_changed(self.project)
 
     def _found(self, move):
         """The id ``move``'s layer has after the move, or None when the project does not have it."""
@@ -1138,8 +1171,7 @@ class _Renumbering:
                        f"their Cable FiberQ UUID")
         return None
 
-    def _rewrite(self):
-        found = {layer_id: self._found(move) for layer_id, move in self.moves.items()}
+    def _rewrite(self, found):
         index = CableIndex(self.project)
         for layer in link_layers(self.project):
             fields = link_fields(layer)
@@ -1266,7 +1298,7 @@ def keep_links_across_renumber(project, errors, layers, kept=()):
 
 __all__ = [
     "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LinkFields", "Resolution",
-    "cable_layers", "ensure_link_field", "ensure_link_fields", "is_link_layer", "keep_links_across_renumber",
-    "keep_links_in_buffer", "link_fields", "link_layers", "link_uuid", "resolve_links", "rows_of_cable", "same_link",
-    "slack_layers_of", "write_link",
+    "cable_layers", "ensure_link_field", "ensure_link_fields", "is_cable_layer", "is_fiberq_point_layer",
+    "is_link_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields", "link_layers", "link_uuid",
+    "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "write_link",
 ]
