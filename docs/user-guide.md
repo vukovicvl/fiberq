@@ -202,13 +202,20 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   recorded, so nothing was removed: it is gone or was changed outside FiberQ, a save of it failed,
   another feature holds its FiberQ ID, FiberQ saved its layer to a GeoPackage, or the project was
   opened again". The usual causes: the feature was deleted, or its FiberQ UUID changed, outside
-  FiberQ; Add breakpoint, Merge selected routes or Cut infrastructure replaced it with new features;
-  saving it failed; another feature, for example a copy of it, holds its FiberQ UUID; Save all
-  layers to GeoPackage or Auto save to GeoPackage moved its layer into a GeoPackage, which can give
-  the layer's features new numbers; or you opened the project again since, and the layer is not
-  stored in a GeoPackage or SQLite file. If the layer still has unsaved edits, the step stays in
-  FiberQ's history: if you deleted the feature in this editing session, bring it back with QGIS's
-  Undo and press Undo (FiberQ) again. Otherwise the step is dropped.
+  FiberQ; Add breakpoint or Merge selected routes replaced it with new features; saving it failed;
+  another feature, for example a copy of it, holds its FiberQ UUID; Save all layers to GeoPackage
+  or Auto save to GeoPackage moved its layer into a GeoPackage, which can give the layer's features
+  new numbers; or you opened the project again since, and the layer is not stored in a GeoPackage
+  or SQLite file. If the layer still has unsaved edits, the step stays in FiberQ's history: if you
+  deleted the feature in this editing session, bring it back with QGIS's Undo and press Undo
+  (FiberQ) again. Otherwise the step is dropped.
+- From FiberQ 1.8.0, when Cut infrastructure has cut a feature that FiberQ added, Undo (FiberQ)
+  removes neither part and says so: "Cut infrastructure has cut the feature FiberQ recorded in
+  Underground cables in two since, so nothing was removed: take the cut back with QGIS's Undo before
+  you save, or delete both parts yourself". It does so also after you saved the cut and, for a layer
+  stored in a file or a database, after you opened the project again. Once QGIS's Undo has taken the
+  cut back, or you discarded the layer's edits, Undo (FiberQ) removes the whole feature. As above,
+  the step stays in FiberQ's history while the layer has unsaved edits, and is dropped otherwise.
 - FiberQ Undo reverses nothing else, additions included: Delete selected, Merge selected routes,
   Import route from file, Add breakpoint, Change route type, Route correction, Change element type,
   Move elements, Cut infrastructure, Fiber break, Import points, Create Service Area, Digitized
@@ -731,7 +738,9 @@ active layer.
 
 The links are the files' full paths, stored in the project file: save the project. A link breaks
 when the file moves, on another computer, and when its feature is replaced: Change element type
-moves it to another layer, and Cut infrastructure replaces a line with two new ones.
+moves it to another layer, and Cut infrastructure replaces a line with two new ones. From FiberQ
+1.8.0, Cut infrastructure keeps the line as its longer part, so the line's pictures and drawings
+stay with that part, which keeps the feature number.
 
 ### 4.14 Selection tools
 
@@ -767,6 +776,20 @@ route, a duct or a cable.
 Both halves copy every attribute of the original, get new identities and have their lengths
 recalculated. Slack loops, fibre breaks, relations and pass-through marks tied to a cut cable come
 loose, and the cut cable's slack is counted on both halves; check them after a cut.
+
+From FiberQ 1.8.0 the longer part keeps the cable's FiberQ ID, the shorter part gets a new one, and
+each part's slack is its own loops; slack typed by hand beyond the loops stays on the longer part.
+The longer part stays the same feature and keeps its feature number. The shorter part is a new
+feature with every attribute of the line, and gets its feature number when you save. Both have their
+lengths recalculated. A line of several parts keeps all of them, and curves and Z and M values are
+kept. Slack loops, fibre breaks, relations and pass-through marks tied to the cable stay tied to the
+longer part. The message bar gives the length of each part, for example "Underground cables 'C-12'
+(ID 7) was cut: the 120.0 m part keeps its FiberQ ID and the 80.0 m part is a new feature. Save
+Underground cables to keep the cut, or take it back with QGIS's Undo." Nothing is cut when you click
+at an end of the line, when the layer cannot be edited, or when the new part would break a NOT NULL
+or UNIQUE rule of the layer's data source; the message bar says why. When another feature also holds
+the cable's FiberQ ID, all of its slack stays on the longer part, and the message bar names the
+other feature.
 
 **Fiber break** marks a fibre fault. Click at the fault: FiberQ adds a point on the nearest cable,
 in the **Fiber break** layer, and reports the cable and the distance along it from its start (the

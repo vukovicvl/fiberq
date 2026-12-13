@@ -1,18 +1,26 @@
-"""Regression: 'Cut infrastructure' split of a GeoPackage line layer.
+"""'Cut infrastructure' keeps the cable's identity and all its parts.
 
-The split copied the parent's full attribute vector (including the GPKG primary
-key 'fid') onto both halves, so committing failed with
-'UNIQUE constraint failed: <layer>.fid' (1 deleted, 2 not added). It also copied
-the parent's fiberq_uuid onto both halves, leaving them sharing one identity.
+v1.7.0's Cut deleted the line and added two halves, each with a FiberQ ID of its own: every slack loop, fibre
+break, relation and pass-through element named a feature that was gone. Each half also kept the line's whole slack
+total (65 m of loops became 130 m), and a multipart line lost every part but the one with the most vertices.
 
-This drives the real split on a GPKG-backed layer and asserts the commit
-succeeds, the two parts get distinct fids, and each gets its own fresh uuid.
+Now the part that is not shorter keeps the feature: its feature number, its FiberQ ID and every attribute. The
+other part is added as a new feature with every attribute, a FiberQ ID of its own bound to it, and a feature number
+of its own at the save. Each part's slack total is its own loops, a hand-typed remainder staying on the part that
+keeps the feature; a FiberQ ID another feature holds too leaves all of the slack there, while a copy of the cables
+in another data source, such as the Preview Map's, does not count. A new part that would break a NOT NULL or UNIQUE
+rule of the data source refuses the cut before anything is written. The cut is one edit command and never saves;
+in an automatic transaction group, QGIS's Undo, Redo and Undo of it leave the cable as it was.
 
-The tests at the bottom cover the other half of the split: the length fields a
-cut part is given. Those were measured planar and then written into every
-length-ish field, so a 291 m route part stored 291.34 *kilometres* and a cut
-cable's total lost its slack.
+The tests drive the tool's own ``_split_feature_at_point`` on GeoPackage layers in QgsProject.instance(), which the
+tool reads, and the automatic-group case in a child process, with the plugin started as QGIS starts it. The tests
+at the bottom cover the length fields a cut part is given. Those were measured planar and then written into every
+length-ish field, so a 291 m route part stored 291.34 *kilometres* and a cut cable's total lost its slack.
 """
+import contextlib
+import os
+import sqlite3
+
 import pytest
 from qgis.core import (
     QgsVectorLayer, QgsField, QgsFeature, QgsGeometry, QgsPointXY,
@@ -21,6 +29,172 @@ from qgis.core import (
 )
 from qgis.PyQt.QtCore import QVariant
 
+from support.child import run_driver
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+#: Niš latitude in EPSG:3857: a 400 map-unit line is 291.34 m on the ground.
+X, Y = 2437000.0, 5365000.0
+
+CABLE_FIELDS = ("field=naziv:string&field=od:string&field=do:string&field=duzina_m:double&field=slack_m:double"
+                "&field=total_len_m:double&field=fiberq_uuid:string")
+SLACK_FIELDS = ("field=tip:string&field=duzina_m:double&field=lokacija:string&field=strana:string"
+                "&field=cable_layer_id:string&field=cable_fid:integer&field=fiberq_uuid:string"
+                "&field=cable_uuid:string")
+
+#: The cable's slack loops: (distance from the cable's start in map units, metres). A cut at 160 leaves the first
+#: two on the 40 % part, the new one, and the other two on the 60 % part, which keeps the cable.
+LOOPS = ((0.0, 20.0), (100.0, 5.0), (250.0, 30.0), (400.0, 10.0))
+
+
+@pytest.fixture(autouse=True)
+def empty_registry(monkeypatch):
+    """Every test starts with an empty trust registry: an ID another test left trusted, or bound to a feature,
+    would change what a save here keeps."""
+    from collections import OrderedDict
+
+    from fiberq.utils import uuid_utils
+    monkeypatch.setattr(uuid_utils, "_trusted", OrderedDict(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_sourced", set(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_bound", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def canvas_not_rendering(qgis_canvas):
+    """pytest-qgis's canvas draws the layers of QgsProject.instance() in a worker thread; a draw of a GeoPackage
+    a test has just written can leave the test's own connection unable to read it (tests/test_cable_links.py)."""
+    qgis_canvas.setRenderFlag(False)
+    yield
+    qgis_canvas.setRenderFlag(True)
+
+
+class _Bar:
+    def __init__(self):
+        self.messages = []
+
+    def pushInfo(self, *a):
+        self.messages.append(str(a[-1]))
+
+    pushWarning = pushSuccess = pushCritical = pushInfo
+
+
+class _Iface:
+    """What the tool reads of QGIS's iface: the canvas, the message bar and the active layer."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.bar = _Bar()
+
+    def mapCanvas(self):
+        return self.canvas
+
+    def messageBar(self):
+        return self.bar
+
+    def activeLayer(self):
+        return None
+
+
+@pytest.fixture
+def instance(qgis_app):
+    """QgsProject.instance(), which the tool reads, emptied around the test, in EPSG:3857 on a real ellipsoid."""
+    from fiberq.utils.measure import clear_cache
+    project = QgsProject.instance()
+    project.clear()
+    project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    project.setEllipsoid("EPSG:7030")
+    clear_cache()
+    yield project
+    project.clear()
+    clear_cache()
+
+
+@pytest.fixture
+def tool(qgis_canvas):
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    return InfrastructureCutTool(_Iface(qgis_canvas))
+
+
+def _feature(layer, geometry, **attrs):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(geometry)
+    for name, value in attrs.items():
+        feature.setAttribute(name, value)
+    return feature
+
+
+def _table(path, table, geometry, fields, rows):
+    """Write one table of the GeoPackage at ``path`` as QGIS writes one: ``rows`` = [(geometry, attributes)]."""
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), table, "memory")
+    if rows:
+        assert mem.dataProvider().addFeatures([_feature(mem, geom, **attrs) for geom, attrs in rows])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = table
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+
+
+def _open(project, path, table, name):
+    layer = QgsVectorLayer("%s|layername=%s" % (path, table), name, "ogr")
+    assert layer.isValid(), name
+    project.addMapLayer(layer)
+    return layer
+
+
+def _street(x0=0.0, x1=400.0, y=0.0):
+    return QgsGeometry.fromPolylineXY([QgsPointXY(X + x0, Y + y), QgsPointXY(X + x1, Y + y)])
+
+
+def _cable_layer(project, path, name="Underground cables", uuid="u-c1", slack=0.0, geometry=None, kind="LineString"):
+    """A cable table of the GeoPackage at ``path`` with the one cable C-1 (fid 1), from pole P-1 to pole P-2."""
+    from fiberq.utils.measure import ground_length
+    geometry = geometry or _street()
+    probe = QgsVectorLayer("LineString?crs=EPSG:3857", "probe", "memory")
+    metres = ground_length(geometry, probe, project=project)
+    _table(path, name.replace(" ", "_"), kind, CABLE_FIELDS,
+           [(geometry, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": metres, "slack_m": slack,
+                        "total_len_m": metres + (slack or 0.0), "fiberq_uuid": uuid})])
+    return _open(project, path, name.replace(" ", "_"), name)
+
+
+def _loops(project, path, cables, loops=LOOPS):
+    """The slack loops of C-1 in the slack table of the same GeoPackage, named by its pair and its FiberQ ID."""
+    _table(path, "Optical_slack", "Point", SLACK_FIELDS,
+           [(QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + 2.0)),
+             {"tip": "Terminal", "duzina_m": metres, "lokacija": "Objekat", "strana": "od",
+              "cable_layer_id": cables.id(), "cable_fid": 1, "cable_uuid": "u-c1", "fiberq_uuid": "s-%d" % i})
+            for i, (x, metres) in enumerate(loops)])
+    return _open(project, path, "Optical_slack", "Optical slack")
+
+
+def _cut(tool, layer, x, y=0.0, fid=1):
+    return tool._split_feature_at_point(layer, layer.getFeature(fid), QgsPointXY(X + x, Y + y))
+
+
+def _rows(layer):
+    """{fid: feature} of the layer, read through its edit buffer."""
+    return {feature.id(): feature for feature in layer.getFeatures()}
+
+
+def _parts(rows, fid=1):
+    """The part that kept feature ``fid``, and the new one."""
+    assert fid in rows, "the cut deleted the line and added two new features: %s" % sorted(rows)
+    others = [feature for key, feature in rows.items() if key != fid]
+    assert len(others) == 1, sorted(rows)
+    return rows[fid], others[0]
+
+
+def _ground(layer, feature, project):
+    from fiberq.utils.measure import ground_length
+    return ground_length(feature.geometry(), layer, project=project)
+
+
+# ---------------------------------------------------------------------------
+# The identity stays on the longer part
+# ---------------------------------------------------------------------------
 
 def _gpkg_line_layer(tmp_path):
     """A single-feature GeoPackage LineString layer with a fiberq_uuid value."""
@@ -44,30 +218,355 @@ def _gpkg_line_layer(tmp_path):
     return QgsVectorLayer(uri, "cables", "ogr"), uri
 
 
-def test_cut_split_avoids_fid_collision_and_gives_fresh_uuids(qgis_app, qgis_iface, tmp_path):
-    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+def test_the_longer_part_keeps_the_feature_and_the_other_gets_a_new_fid_and_id_at_the_save(
+        instance, tool, tmp_path):
+    """The cut at 3 of a 10 long line: the 7 long part keeps fid 1, its FiberQ ID and its name; the 3 long part is
+    saved under a new fid with a FiberQ ID of its own, and the name too: the fid it copied is left to the
+    GeoPackage, so the save does not fail on it. The message gives both lengths and says which part kept the ID.
+    Both parts used to be new features with new IDs, and the line's fid and ID were gone."""
+    from fiberq.utils import uuid_utils
+
     layer, uri = _gpkg_line_layer(tmp_path)
     assert layer.isValid() and layer.featureCount() == 1
     feat = next(layer.getFeatures())
-    parent_uuid = feat["fiberq_uuid"]
-
-    tool = InfrastructureCutTool(qgis_iface)
-    layer.startEditing()
-    assert tool._split_feature_at_point(layer, feat, QgsPointXY(5, 0))
-    # The bug surfaced here: the two new features reused the parent's fid.
+    assert feat.id() == 1, "premise: the line is feature 1"
+    assert tool._split_feature_at_point(layer, feat, QgsPointXY(3, 0))
     assert layer.commitChanges(), f"commit failed (fid collision?): {layer.commitErrors()}"
 
-    # Re-read from disk: two parts, distinct fids, distinct fresh uuids.
     reread = QgsVectorLayer(uri, "cables", "ogr")
-    feats = list(reread.getFeatures())
-    assert len(feats) == 2, f"expected 2 parts, got {len(feats)}"
-    fids = [f["fid"] for f in feats]
-    uuids = [f["fiberq_uuid"] for f in feats]
-    assert len(set(fids)) == 2, f"fid collision: {fids}"
-    assert all(u and str(u).strip() for u in uuids), f"missing uuid on a part: {uuids}"
-    assert len(set(uuids)) == 2, f"the two parts share one uuid: {uuids}"
-    assert parent_uuid not in uuids, "a part reused the parent's uuid"
+    feats = {f.id(): f for f in reread.getFeatures()}
+    assert sorted(feats) == [1, 2], f"expected the line, fid 1, and a new part: {sorted(feats)}"
+    kept, new = feats[1], feats[2]
+    assert kept["fiberq_uuid"] == "PARENT-UUID", "the part that keeps the line lost its FiberQ ID"
+    assert kept.geometry().length() == pytest.approx(7.0), "the shorter part kept the feature"
+    assert new.geometry().length() == pytest.approx(3.0)
+    assert new["fiberq_uuid"] != "PARENT-UUID" and not uuid_utils.is_blank(new["fiberq_uuid"])
+    assert (kept["naziv"], new["naziv"]) == ("c1", "c1")
+    assert tool.iface.bar.messages[-1] == (
+        "cables 'c1' (ID 1) was cut: the 7.0 m part keeps its FiberQ ID and the 3.0 m part is a new feature."
+        " Save cables to keep the cut, or take it back with QGIS's Undo."), tool.iface.bar.messages
 
+
+def test_a_multipart_cable_keeps_every_part(instance, tool, tmp_path):
+    """v1.7.0 walked only the part with the most vertices: a click on the short part found no line, and a cut
+    kept that one part. The cut on the two-vertex part keeps both parts, the long one with the feature."""
+    geometry = QgsGeometry.fromWkt("MultiLineString ((%f %f, %f %f, %f %f), (%f %f, %f %f))" % (
+        X, Y, X + 100.0, Y, X + 300.0, Y, X + 320.0, Y, X + 400.0, Y))
+    cables = _cable_layer(instance, str(tmp_path / "multi.gpkg"), geometry=geometry, kind="MultiLineString")
+    assert _cut(tool, cables, 360.0), "the click on the two-vertex part found no line to cut"
+    kept, new = _parts(_rows(cables))
+    assert kept.geometry().constGet().numGeometries() == 2, kept.geometry().asWkt()
+    assert new.geometry().constGet().numGeometries() == 1, new.geometry().asWkt()
+    assert kept.geometry().length() + new.geometry().length() == pytest.approx(380.0)
+    assert new.geometry().length() == pytest.approx(40.0)
+
+
+@pytest.mark.parametrize("stored, kept_slack", [(65.0, 40.0), (80.0, 55.0)])
+def test_each_part_s_slack_total_is_its_own_loops(instance, tool, tmp_path, stored, kept_slack):
+    """Loops of 20, 5, 30 and 10 m; the cut at 40 % leaves 25 m on the new part. Each half used to keep the whole
+    total, 65 m becoming 130 m. A hand-typed 15 m beyond the loops stays on the part that keeps the cable. Both
+    parts keep every attribute, ``od`` and ``do`` included, and each total is its length plus its slack."""
+    path = str(tmp_path / "network.gpkg")
+    cables = _cable_layer(instance, path, slack=stored)
+    _loops(instance, path, cables)
+    assert _cut(tool, cables, 160.0)
+    rows = _rows(cables)
+    assert sum(f["slack_m"] for f in rows.values()) == pytest.approx(stored), \
+        "the parts' slack totals do not add up to the cable's"
+    kept, new = _parts(rows)
+    assert kept["slack_m"] == pytest.approx(kept_slack), "the part that keeps the cable"
+    assert new["slack_m"] == pytest.approx(25.0), "the new part"
+    for part in (kept, new):
+        assert (part["naziv"], part["od"], part["do"]) == ("C-1", "P-1", "P-2")
+        assert part["duzina_m"] == pytest.approx(_ground(cables, part, instance))
+        assert part["total_len_m"] == pytest.approx(part["duzina_m"] + part["slack_m"])
+    assert cables.commitChanges(), cables.commitErrors()
+    saved = {f["fiberq_uuid"]: f["slack_m"] for f in cables.getFeatures()}
+    assert sorted(saved.values()) == sorted([kept_slack, 25.0]) and saved["u-c1"] == pytest.approx(kept_slack)
+
+
+@pytest.fixture
+def hooked(instance):
+    """The FiberQ ID sweep, the cable reference keeping and the dispatcher that runs them at every save, as
+    initGui wires them."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+    from fiberq.core.identity_sync import IdentitySync
+    from fiberq.core.link_sync import LinkSync
+
+    hooks = [IdentitySync(instance), LinkSync(instance)]
+    for hook in hooks:
+        hook.attach()
+    dispatch = CommitDispatch(instance, hooks)
+    dispatch.attach()
+    yield instance
+    dispatch.detach()
+    for hook in hooks:
+        hook.detach()
+
+
+def _paste(layer, fid):
+    """QGIS's Paste Features of one feature into its own layer: its attributes by name, never fid, one command."""
+    original = layer.getFeature(fid)
+    copy = QgsFeature(layer.fields())
+    copy.setGeometry(QgsGeometry(original.geometry()))
+    for name in layer.fields().names():
+        if name != "fid":
+            copy.setAttribute(name, original[name])
+    copy.setAttribute("naziv", "pasted")
+    layer.beginEditCommand("Features pasted")
+    assert layer.addFeature(copy)
+    layer.endEditCommand()
+    return copy
+
+
+def test_the_new_part_keeps_its_id_when_qgis_pastes_a_copy_of_it_before_the_save(hooked, tool, tmp_path):
+    """The new part's FiberQ ID is bound to it: a QGIS copy of it pasted before the save gets an ID of its own at
+    the save, and the new part keeps its own (guard; mutant: the new part's ID is not bound to it)."""
+    cables = _cable_layer(hooked, str(tmp_path / "network.gpkg"))
+    assert _cut(tool, cables, 160.0)
+    _kept, new = _parts(_rows(cables))
+    value = new["fiberq_uuid"]
+    _paste(cables, new.id())
+    assert cables.commitChanges(), cables.commitErrors()
+    ids = {str(f["naziv"]) + "/" + str(f.id()): str(f["fiberq_uuid"]) for f in cables.getFeatures()}
+    pasted = [uuid for key, uuid in ids.items() if key.startswith("pasted/")]
+    assert value in ids.values(), "the new part lost its FiberQ ID to the paste: %s" % ids
+    assert pasted and pasted[0] != value, "the paste kept the new part's FiberQ ID: %s" % ids
+    assert "u-c1" in ids.values() and len(set(ids.values())) == 3, ids
+
+
+def test_a_cable_with_no_fiberq_id_gets_one_of_its_own_on_the_part_that_keeps_it(instance, tool, tmp_path):
+    """A blank FiberQ ID: the part that keeps the cable gets an ID in the same edit, one FiberQ does not vouch for
+    (an existing feature's new ID is checked at its save like any other); the new part gets its own, bound to it.
+    The message does not say the part kept an ID the cable did not have. Both parts used to be new features."""
+    from fiberq.utils import uuid_utils
+
+    cables = _cable_layer(instance, str(tmp_path / "network.gpkg"), uuid=None)
+    assert _cut(tool, cables, 160.0)
+    kept, new = _parts(_rows(cables))
+    assert not uuid_utils.is_blank(kept["fiberq_uuid"]), "the part that keeps the cable has no FiberQ ID"
+    assert not uuid_utils.is_trusted(kept["fiberq_uuid"]), "FiberQ vouches for the ID it gave an existing feature"
+    assert new["fiberq_uuid"] != kept["fiberq_uuid"]
+    assert uuid_utils.carrier(new["fiberq_uuid"]) == (cables.id(), new.id())
+    assert cables.undoStack().count() == 1, "the ID was given in an edit of its own"
+    said = tool.iface.bar.messages[-1]
+    assert said.startswith("Underground cables 'C-1' (ID 1) was cut: the "), said
+    assert " m part keeps the feature and the " in said and "FiberQ ID" not in said, said
+
+
+@pytest.mark.parametrize("other", ["copy", "duplicate"])
+def test_a_copy_in_another_data_source_does_not_hold_the_slack_back_but_a_real_duplicate_does(
+        instance, tool, tmp_path, other):
+    """The Preview Map's copy of the cables holds every FiberQ ID under the same layer name in another data source:
+    the slack is shared out as without it. An Aerial cables feature holding the same ID is a real duplicate (B4):
+    the part that keeps the ID keeps all of the slack, and the message names the other holder."""
+    path = str(tmp_path / "network.gpkg")
+    cables = _cable_layer(instance, path, slack=65.0)
+    _loops(instance, path, cables)
+    if other == "copy":
+        _cable_layer(instance, str(tmp_path / "copy.gpkg"), slack=65.0)
+    else:
+        _cable_layer(instance, str(tmp_path / "aerial.gpkg"), name="Aerial cables", geometry=_street(y=500.0))
+    assert _cut(tool, cables, 160.0)
+    rows = _rows(cables)
+    expected = (40.0, 25.0) if other == "copy" else (65.0, 0.0)
+    assert sorted(f["slack_m"] for f in rows.values()) == pytest.approx(sorted(expected))
+    kept, new = _parts(rows)
+    assert (kept["slack_m"], new["slack_m"]) == pytest.approx(expected)
+    named = [m for m in tool.iface.bar.messages if "also used by 'Aerial cables' feature 1" in m]
+    assert bool(named) is (other == "duplicate"), tool.iface.bar.messages
+
+
+def test_a_new_part_that_would_break_a_unique_column_is_refused_before_anything_is_written(
+        instance, tool, tmp_path):
+    """The GeoPackage keeps cable names unique: the new part would copy the name, and its save would fail. The
+    cut is refused, nothing is written, and the message names the column. v1.7.0 cut, and its save deleted the
+    cable and added neither half, leaving the table without it."""
+    path = str(tmp_path / "network.gpkg")
+    _table(path, "Underground_cables", "LineString", CABLE_FIELDS,
+           [(_street(), {"naziv": "C-1", "duzina_m": 291.34, "slack_m": 0.0, "total_len_m": 291.34,
+                         "fiberq_uuid": "u-c1"})])
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.execute('CREATE UNIQUE INDEX cable_names ON "Underground_cables"(naziv)')
+        db.commit()
+    cables = _open(instance, path, "Underground_cables", "Underground cables")
+    before = cables.getFeature(1).geometry().asWkt()
+    assert not _cut(tool, cables, 160.0), "the cut went through"
+    assert [f.id() for f in cables.getFeatures()] == [1]
+    assert cables.getFeature(1).geometry().asWkt() == before
+    assert not cables.isModified() and cables.undoStack().count() == 0
+    assert any("would break a rule of Underground cables (naziv:" in m for m in tool.iface.bar.messages), (
+        tool.iface.bar.messages)
+
+
+# ---------------------------------------------------------------------------
+# An automatic transaction group: QGIS's Undo, Redo and Undo of a cut
+# ---------------------------------------------------------------------------
+
+DRIVER = r'''
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+
+REPO = @@REPO@@
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+
+from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt.QtWidgets import QMessageBox
+
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+from fiberq.main_plugin import FiberQPlugin
+from fiberq.utils.measure import ground_length
+
+PATH = os.path.join(os.getcwd(), "network.gpkg")
+X, Y = 2437000.0, 5365000.0
+LINES = []
+
+
+def say(*a):
+    LINES.append(" ".join(str(x) for x in a))
+    print(*a, flush=True)
+
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+project.setEllipsoid("EPSG:7030")
+if hasattr(project, "setTransactionMode"):
+    from qgis.core import Qgis
+    project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+else:
+    project.setAutoTransaction(True)
+
+
+def table(name, geometry, fields, rows):
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    feats = []
+    for geom, attrs in rows:
+        feat = QgsFeature(mem.fields())
+        feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        feats.append(feat)
+    if feats:
+        assert mem.dataProvider().addFeatures(feats)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(PATH):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, PATH, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+
+
+CABLE_FIELDS = @@CABLE_FIELDS@@
+SLACK_FIELDS = @@SLACK_FIELDS@@
+LINE = QgsGeometry.fromPolylineXY([QgsPointXY(X, Y), QgsPointXY(X + 200.0, Y), QgsPointXY(X + 400.0, Y)])
+METRES = ground_length(LINE, QgsVectorLayer("LineString?crs=EPSG:3857", "probe", "memory"), project=project)
+table("Underground_cables", "LineString", CABLE_FIELDS,
+      [(LINE, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": METRES, "slack_m": 65.0,
+               "total_len_m": METRES + 65.0, "fiberq_uuid": "u-c1"})])
+table("Optical_slack", "Point", SLACK_FIELDS,
+      [(QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + 2.0)),
+        {"tip": "Terminal", "duzina_m": metres, "lokacija": "Objekat", "strana": "od", "cable_fid": 1,
+         "cable_uuid": "u-c1", "fiberq_uuid": "s-%d" % x})
+       for x, metres in ((0, 20.0), (100, 5.0), (250, 30.0), (400, 10.0))])
+
+
+def on_disk():
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % PATH, uri=True)) as db:
+        return [list(row) for row in db.execute(
+            'SELECT fid, naziv, od, "do", duzina_m, slack_m, total_len_m, fiberq_uuid FROM "Underground_cables" '
+            'ORDER BY fid')]
+
+
+BEFORE = on_disk()
+
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = FiberQPlugin(FakeIface())
+plugin.initGui()
+
+slack = QgsVectorLayer("%s|layername=Optical_slack" % PATH, "Optical slack", "ogr")
+cables = QgsVectorLayer("%s|layername=Underground_cables" % PATH, "Underground cables", "ogr")
+for layer in (slack, cables):
+    assert layer.isValid(), layer.name()
+    project.addMapLayer(layer)
+
+
+def state():
+    return sorted([f.id(), f["fiberq_uuid"], round(f.geometry().length(), 6), f["slack_m"]]
+                  for f in cables.getFeatures())
+
+
+assert cables.startEditing()
+tool = InfrastructureCutTool(plugin.iface, plugin)
+cut = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+CUT = state()
+say("cut", cut, CUT)
+stack = cables.undoStack()
+say("stack", stack.count(), stack.index())
+stack.undo()
+UNDONE = state()
+say("undo", UNDONE)
+stack.redo()
+REDONE = state()
+say("redo", REDONE)
+stack.undo()
+say("undo", state(), "stack", stack.count(), stack.index())
+saved = cables.commitChanges()
+say("save", saved, cables.commitErrors())
+for layer in (slack, cables):
+    if layer.isEditable():
+        layer.rollBack()
+reread = QgsVectorLayer("%s|layername=Underground_cables" % PATH, "reread", "ogr")
+GEOMETRIES = [f.geometry().asWkt(3) for f in reread.getFeatures()]
+print("RESULT " + json.dumps({"cut": cut, "after_cut": CUT, "undone": UNDONE, "redone": REDONE, "saved": saved,
+                              "before": BEFORE, "after": on_disk(), "geometries": GEOMETRIES,
+                              "line": LINE.asWkt(3), "lines": LINES}), flush=True)
+plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def test_qgis_undo_redo_undo_of_a_cut_in_an_automatic_group_saves_the_cable_as_it_was(tmp_path):
+    """In an automatic transaction group, with the plugin started as QGIS starts it: cut, then QGIS's Undo, Redo
+    and Undo, then save. The file holds the cable as it was, every value the same; the redo gave the new part
+    back with the FiberQ ID the cut gave it (guard; mutant: the length update's live path writes in an automatic
+    group, which QGIS's Undo after the Redo then does not take back)."""
+    script = tmp_path / "cut_undo.py"
+    script.write_text(DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CABLE_FIELDS@@", repr(CABLE_FIELDS))
+                      .replace("@@SLACK_FIELDS@@", repr(SLACK_FIELDS)), encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "the child exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    assert result["cut"] is True and len(result["after_cut"]) == 2, output
+    assert result["redone"] == result["after_cut"], "the redo did not give the cut back as it was\n" + output
+    assert len(result["undone"]) == 1, output
+    assert result["saved"] is True, output
+    before, after = result["before"], result["after"]
+    assert len(after) == 1, "the cut was saved\n" + output
+    assert after[0][:4] == before[0][:4] and after[0][7] == before[0][7], output
+    assert after[0][4:7] == pytest.approx(before[0][4:7], rel=1e-9), (
+        "the cable's lengths or slack changed\n" + output)
+    assert result["geometries"] == [result["line"]], output
+
+
+# ---------------------------------------------------------------------------
+# The length fields of a cut part
+# ---------------------------------------------------------------------------
 
 def _fiberq_project():
     """QgsProject.instance() configured the way the cut tool reads it.

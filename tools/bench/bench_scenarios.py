@@ -1297,6 +1297,90 @@ def sc_branch_offset(ctx):
     return run
 
 
+# --- v1.8.0: Cut infrastructure --------------------------------------------
+#: Where along the cable the click lands, as a share of its length: off the
+#: middle, so the two parts differ in length.
+CUT_AT = 0.4
+
+
+def _loops_per_cable(slack, cables):
+    """How many slack loops name each cable of ``cables``: {fid: loops}, by the reference the dataset stores with
+    each loop (``cable_layer_id`` and ``cable_fid``, under whichever names the dataset uses)."""
+    from fiberq.core.interchange_fields import actual_field
+    names = slack.fields().names()
+    layer_field, fid_field = actual_field(names, "cable_layer_id"), actual_field(names, "cable_fid")
+    if not layer_field or not fid_field:
+        raise SystemExit("the slack layer has no cable reference columns")
+    counts = {}
+    for loop in slack.getFeatures():
+        if str(loop[layer_field]) != cables.id():
+            continue
+        try:
+            fid = int(loop[fid_field])
+        except (TypeError, ValueError):
+            continue
+        counts[fid] = counts.get(fid, 0) + 1
+    return counts
+
+
+def _cut_cable(ctx):
+    """One click of Cut infrastructure ``CUT_AT`` along the underground cable with the most slack loops."""
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    iface = ctx["iface"]
+    cables = role("underground")
+    loops = _loops_per_cable(role("slack"), cables)
+    if not loops:
+        raise SystemExit("no underground cable has a slack loop")
+    fid = min(loops, key=lambda key: (-loops[key], key))
+    cable = cables.getFeature(fid)
+    length = cable.geometry().length()
+    point = QgsPointXY(cable.geometry().interpolate(CUT_AT * length).asPoint())
+    canvas = centre_canvas(iface, point.x(), point.y())
+    iface.setActiveLayer(cables)
+    tool = InfrastructureCutTool(iface, ctx["plugin"])
+    # What the mouse move before the click leaves (canvasMoveEvent): the line
+    # it found and the point on it. The click cuts that line.
+    tool._last_preview_ok = True
+    tool._last_preview_layer, tool._last_preview_feat, tool._last_preview_point = cables, cable, point
+    event = release_event(canvas, point)
+    before = cables.featureCount()
+
+    def run():
+        tool.canvasReleaseEvent(event)
+        after_count = cables.featureCount()
+        buffer = cables.editBuffer()
+        assert buffer is not None, "the click left the cable layer out of edit mode"
+        # A part is a feature the cut added or one whose shape it changed: the
+        # tree measured may keep the cable as one of them or replace it.
+        parts = list(buffer.addedFeatures().values())
+        parts += [cables.getFeature(changed) for changed in buffer.changedGeometries()]
+        assert after_count == before + 1 and len(parts) == 2, (before, after_count, len(parts))
+        total = sum(part.geometry().length() for part in parts)
+        assert abs(total - length) <= 1e-6 * length, (total, length)
+        return {"parts": len(parts), "features_added": after_count - before, "_loops": loops[fid],
+                "_kept_fid": cables.getFeature(fid).isValid()}
+
+    def after():
+        iface.setActiveLayer(None)
+        if cables.isEditable():
+            cables.rollBack()
+    return run, after
+
+
+@scenario("cut_cable", mutating=True, needs=("underground", "slack"),
+          post="one click cuts the cable in two parts whose lengths add up to the cable's")
+def sc_cut_cable(ctx):
+    """One click of Cut infrastructure on a cable with slack loops, with the commit-time hooks initGui installs
+    attached: the plan of the cut, the slack totals of its two parts and the edit command.
+
+    The click uses the line the mouse move before it found, as the tool does.
+    The tool never saves, so of the hooks only LengthSync's live path, which
+    follows a change of shape in an open session, can run; ``after()``
+    discards the cut.
+    """
+    return _hooked(ctx, _cut_cable)
+
+
 # --- v1.8.0: the dataset variant with a blank cable_uuid column ------------
 #: The layers a slack loop or a fibre break is kept in, by every name the dataset may use.
 LINK_LAYER_NAMES = LAYER_ALIASES["slack"] + ("Opticke_rezerve", "Fiber break", "Prekid vlakna")

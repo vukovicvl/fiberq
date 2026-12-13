@@ -81,8 +81,9 @@ identifier that stays with the feature no matter what happens to it:
   in a project that uses buffered transaction groups, where nothing runs at the
   save: there both parts keep the original's, which Validate project reports;
   clear the `fiberq_uuid` of one of them, and it gets a fresh one when the project
-  is next opened. **Cut infrastructure** and **Add breakpoint** give both halves
-  fresh ones.
+  is next opened. **Add breakpoint** gives both halves fresh ones; from FiberQ
+  1.8.0, **Cut infrastructure** keeps the original's on the longer part and gives
+  the other part a fresh one.
 
 `fiberq_uuid` is shown in the attribute table under the display alias
 **"FiberQ UUID"**.

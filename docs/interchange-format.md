@@ -548,7 +548,9 @@ before FiberQ 1.8.0 it left the other part with it too, a fault rule B4 reports.
 transaction group, where B4 still reports it. A bundle has the same tables and columns
 as before. A reader that compares two bundles should not take an identity that is still
 there after a split for an object that was not split. FiberQ's own Add breakpoint and
-Cut infrastructure already gave both parts identities of their own.
+Cut infrastructure already gave both parts identities of their own. From FiberQ 1.8.0,
+Cut infrastructure keeps the original's identity on the longer part and gives the other
+part one of its own, as §4 allows.
 
 The FiberQ plugin now checks in CI (`tests/test_interchange_format_doc.py`) that the
 `fq_*` tables in the §3 tree, the §6.1 type codes, the column lists in §6.2, §6.4 and §8

@@ -729,13 +729,15 @@ def _waiting(layer, fid) -> bool:
     return buffer is not None and buffer.isFeatureAdded(fid)
 
 
-def _other_holders(project, cable_layer, fid, value) -> list:
+def other_holders(project, cable_layer, fid, value) -> list:
     """The features other than cable ``fid`` that hold ``value``, as the FiberQ ID sweep counts them.
 
     Read through the edit buffers in the FiberQ layers of the cable layer's
     data source and in those no other data source shares a name with; the
     namesake copies of other data sources count only when those hold the
     value on a feature other than the cable and the other adds of its layer.
+    A link to a waiting cable reads it, and so does Cut infrastructure before
+    it cuts a cable (:mod:`fiberq.addons.infrastructure_cut`).
     """
     followed = [layer for layer in followed_layers(project) if layer.fields().indexOf(UUID_FIELD) >= 0]
     sources = {layer.id(): data_source_key(layer) for layer in followed}
@@ -764,7 +766,7 @@ def _uuid_for_waiting(project, cable_layer, fid, value, errors):
     here = (cable_layer.id(), fid)
     if _vouched(value, here):
         return value
-    others = _other_holders(project, cable_layer, fid, value)
+    others = other_holders(project, cable_layer, fid, value)
     if not others:
         return value
     if is_passthrough(cable_layer):

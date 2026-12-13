@@ -69,7 +69,7 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
     Marked slow for the sake of ``-m 'not slow'``, which is a developer's
     shortcut and not a CI setting: the suite runs plain ``pytest``, so this does
     run on both images. It is about 39 s of them (3.40 and 4.2 images), which is
-    what one pass over 54 scenarios costs; ``--k 2`` is what keeps the slack
+    what one pass over 55 scenarios costs; ``--k 2`` is what keeps the slack
     rows short.
     """
     from bench_scenarios import REGISTRY

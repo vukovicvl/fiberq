@@ -1,34 +1,137 @@
-
 # -*- coding: utf-8 -*-
 """
-Infrastructure cut tool for Telecom plugin.
-Cuts (splits) a line feature at a clicked point with local snapping preview.
-Supports any **line** layer whose name suggests cable/pipe/route, but will
-prefer the active line layer if one is selected.
-Tested with QGIS 3.x (incl. 3.28, 3.40 LTR APIs).
+FiberQ - Cut infrastructure: cut a line feature in two where it is clicked
+
+The tool cuts a line of any line layer whose name suggests a cable, a pipe or
+a route, and prefers the active line layer. A cross shows the point of the
+nearest line a click would cut; the cut is planned by
+:mod:`fiberq.core.line_cut`, over every part of the line, keeping its Z and M
+values and its curves.
+
+**The part that is not shorter keeps the feature**: its feature number, its
+FiberQ ID and every attribute. The other part is added as a new feature with
+every attribute of the line, ``od`` and ``do`` included, the key its data
+source numbers left to the data source, and a FiberQ ID of its own
+(``generate_uuid``), bound to it (``bind_carriers``) so that a QGIS copy of it
+made before the save does not take it. A line with no FiberQ ID gets an ID of
+its own on the part that keeps the feature (``fresh_uuid``), in the same edit.
+Each part's lengths are measured as before (``_update_length_fields``).
+
+**Checks before any write.** The layer must be editable, and the new part must
+keep the rules of the layer's data source (a NOT NULL or UNIQUE column, read
+by ``QgsVectorLayerUtils.validateAttribute``; the key aside): otherwise
+nothing is cut and the message says why. On a cable layer, a FiberQ ID that
+another feature holds too, counted as the FiberQ ID sweep counts holders
+(:func:`fiberq.core.cable_links.other_holders`: a copy of the cables in
+another data source, such as the Preview Map's, does not count), leaves all
+the slack on the part that keeps the ID, and the message names the other
+holders.
+
+**Slack.** On a cable layer that keeps a slack total, each loop that names the
+cable (:func:`fiberq.core.cable_links.rows_of_cable`, over the slack layers
+:func:`fiberq.core.cable_links.slack_layers_of` gives; no layer is created)
+counts toward the part it is nearer. The new part's slack total is its loops;
+the part that keeps the feature keeps the rest of the stored total, a
+hand-typed remainder included, or its own loops when the stored total is
+smaller than the new part's loops. The loops keep naming the part that keeps
+the feature.
+
+**One edit command**, "Cut infrastructure": the feature's new shape and its
+changed values, then the new part. A refusal of any write takes the whole
+command back and says what was refused. The tool never saves: the layer stays
+in edit mode, QGIS's Undo takes the cut back in one step, and saving the layer
+keeps it. FiberQ Undo is told of the cut (``FiberQUndoManager.cut``).
+
+Copyright (C) Vladimir Vukovic
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
 """
 
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QColor, QCursor
-from qgis.PyQt.QtWidgets import QMessageBox
-import unicodedata
 import re
-from qgis.core import (
-    QgsProject, QgsWkbTypes, QgsVectorLayer, QgsFeature, QgsGeometry, QgsPointXY,
-    QgsRectangle, QgsFeatureRequest,
-)
-from qgis.gui import QgsMapTool, QgsVertexMarker
+import unicodedata
 
-# Phase 5.3: Logging
+from qgis.core import (QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsPointXY, QgsProject, QgsRectangle,
+                       QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
+from qgis.gui import QgsMapTool, QgsVertexMarker
+from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, Qt
+from qgis.PyQt.QtGui import QColor, QCursor
+
+from ..core import interchange_fields as fm
+from ..core import line_cut
+from ..core.cable_links import (is_cable_layer, link_fields, other_holders, rows_of_cable, slack_layers_of,
+                                slack_total_field)
+from ..core.identity_sync import describe_holders
+from ..core.route_ends import feature_label
+from ..i18n import safe_format
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
-from ..utils.uuid_utils import bind_carriers
+from ..utils.units import format_length
+from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carriers, forget_trusted, fresh_uuid, generate_uuid, is_blank
+
 logger = get_logger(__name__)
 
 
 ELIGIBLE_HINTS = (
     'kabl', 'kabel', 'fiber', 'fo', 'trasa', 'route', 'duct', 'cev', 'cevi', 'pipe',
 )
+
+#: The title of the tool's messages, and the name of its edit command.
+_TITLE = QT_TRANSLATE_NOOP('FiberQCut', "Cut infrastructure")
+_HINT = QT_TRANSLATE_NOOP('FiberQCut', "Click on the line (left click) to cut it; right click/ESC aborts.")
+_NO_LINE = QT_TRANSLATE_NOOP('FiberQCut', "No line found nearby. Please zoom in or get closer.")
+_NOT_A_LINE = QT_TRANSLATE_NOOP('FiberQCut', "Active layer is not a line layer.")
+_DONE = QT_TRANSLATE_NOOP(
+    'FiberQCut',
+    "{what} was cut: the {kept} part keeps its FiberQ ID and the {new} part is a new feature. Save {layer} to keep"
+    " the cut, or take it back with QGIS's Undo.")
+_DONE_PLAIN = QT_TRANSLATE_NOOP(
+    'FiberQCut',
+    "{what} was cut: the {kept} part keeps the feature and the {new} part is a new feature. Save {layer} to keep"
+    " the cut, or take it back with QGIS's Undo.")
+_SHARED = QT_TRANSLATE_NOOP(
+    'FiberQCut',
+    "{what} was cut, but its FiberQ ID is also used by {holders}, so all of its slack stays on the part that"
+    " keeps the ID. See Validate rule B4.")
+_AT_END = QT_TRANSLATE_NOOP('FiberQCut', "Click away from the ends of the line to cut it.")
+_GONE = QT_TRANSLATE_NOOP('FiberQCut', "{what} is no longer in {layer}, so nothing was cut.")
+_EMPTY = QT_TRANSLATE_NOOP('FiberQCut', "{what} has no shape to cut, so nothing was cut.")
+_UNSUPPORTED = QT_TRANSLATE_NOOP('FiberQCut', "{layer} cannot hold the two parts of {what}, so nothing was cut.")
+_NOT_EDITABLE = QT_TRANSLATE_NOOP('FiberQCut', "{layer} cannot be edited, so nothing was cut.")
+_BREAKS_RULE = QT_TRANSLATE_NOOP(
+    'FiberQCut', "The new part would break a rule of {layer} ({reason}), so nothing was cut.")
+_RULE = QT_TRANSLATE_NOOP('FiberQCut', "{field}: {problem}")
+_REFUSED = QT_TRANSLATE_NOOP('FiberQCut', "Cutting failed: the layer refused the change ({reason}).")
+_REFUSED_SHAPE = QT_TRANSLATE_NOOP('FiberQCut', "the new shape of the feature")
+_REFUSED_VALUE = QT_TRANSLATE_NOOP('FiberQCut', "the new value of {field}")
+_REFUSED_ADD = QT_TRANSLATE_NOOP('FiberQCut', "the new part")
+
+#: How far below zero the stored slack total less the new part's loops may come out from float rounding alone.
+_ROUNDING = 1e-9
+
+
+def _tr(text):
+    return QCoreApplication.translate('FiberQCut', text)
+
+
+def _number(value):
+    """``value`` as a float; None for a blank one or one no number reads from."""
+    if is_blank(value):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _same(a, b) -> bool:
+    """True when ``a`` and ``b`` are the same stored value: both blank, or equal."""
+    if is_blank(a) or is_blank(b):
+        return is_blank(a) and is_blank(b)
+    return a == b
 
 
 class InfrastructureCutTool(QgsMapTool):
@@ -58,7 +161,7 @@ class InfrastructureCutTool(QgsMapTool):
     def _map_tol(self):
         try:
             return self._tol_px * self.canvas.mapSettings().mapUnitsPerPixel()
-        except Exception:
+        except (AttributeError, RuntimeError):
             return 1.0
 
     def _candidate_layers(self):
@@ -84,79 +187,31 @@ class InfrastructureCutTool(QgsMapTool):
                     layers.append(lyr)
         return layers
 
-    @staticmethod
-    def _closest_point_on_segment(px, py, ax, ay, bx, by):
-        # Project P onto segment AB
-        abx, aby = bx - ax, by - ay
-        apx, apy = px - ax, py - ay
-        ab2 = abx * abx + aby * aby
-        if ab2 == 0.0:
-            return (ax, ay, 0.0, (px - ax)**2 + (py - ay)**2)
-        t = max(0.0, min(1.0, (apx * abx + apy * aby) / ab2))
-        cx, cy = ax + t * abx, ay + t * aby
-        d2 = (px - cx) ** 2 + (py - cy) ** 2
-        return (cx, cy, t, d2)
-
-    @staticmethod
-    def _as_polyline(geom: QgsGeometry):
-        if geom.isMultipart():
-            m = geom.asMultiPolyline()
-            # choose the longest part by default
-            part = max(m, key=lambda pts: len(pts)) if m else None
-            return list(part) if part else None, True, m
-        else:
-            pl = geom.asPolyline()
-            return list(pl) if pl else None, False, None
-
-    @staticmethod
-    def _geom_from_polyline(pts):
-        return QgsGeometry.fromPolylineXY(pts)
-
     def _find_nearest_on_layers(self, map_pt):
+        """The line nearest ``map_pt`` within the tolerance, as ``(layer, feature, the point of it, distance)``;
+        None when there is none."""
         tol = self._map_tol()
-        best = None  # (layer, feature, closest_point, sqdist)
+        rect = QgsRectangle(map_pt.x() - tol, map_pt.y() - tol, map_pt.x() + tol, map_pt.y() + tol)
+        best = None
         for lyr in self._candidate_layers():
             if not lyr.isValid():
                 continue
-            rect = QgsRectangle(map_pt.x() - tol, map_pt.y() - tol, map_pt.x() + tol, map_pt.y() + tol)
             req = QgsFeatureRequest().setFilterRect(rect).setFlags(QgsFeatureRequest.Flag.ExactIntersect)
             for f in lyr.getFeatures(req):
-                g = f.geometry()
-                if not g or g.isEmpty():
-                    continue
-                poly, is_multi, multi = self._as_polyline(g)
-                if not poly or len(poly) < 2:
-                    continue
-                # Walk segments
-                best_seg = None  # (cx, cy, i, t, d2)
-                for i in range(len(poly) - 1):
-                    a = poly[i]
-                    b = poly[i + 1]
-                    cx, cy, t, d2 = self._closest_point_on_segment(map_pt.x(), map_pt.y(), a.x(), a.y(), b.x(), b.y())
-                    if best_seg is None or d2 < best_seg[-1]:
-                        best_seg = (cx, cy, i, t, d2)
-                if best_seg is None:
-                    continue
-                cx, cy, i, t, d2 = best_seg
-                if d2 <= (tol * tol):
-                    cp = QgsPointXY(cx, cy)
-                    sqd = d2
-                    if (best is None) or (sqd < best[3]):
-                        best = (lyr, f, cp, sqd)
-        return best  # may be None
+                found = line_cut.nearest_on(f.geometry(), map_pt, tol)
+                if found is not None and (best is None or found[1] < best[3]):
+                    best = (lyr, f, found[0], found[1])
+        return best
 
     # ------------- Map tool events -------------
     def activate(self):
-        try:
-            self.iface.messageBar().pushInfo("Cutting", "Click on the line (left click) to cut it; right click/ESC aborts.")
-        except Exception as e:
-            logger.debug(f"Error in InfrastructureCutTool.activate: {e}")
+        self._say(_tr(_HINT), "pushInfo")
 
     def deactivate(self):
         try:
             self._marker.hide()
-        except Exception as e:
-            logger.debug(f"Error in InfrastructureCutTool.deactivate: {e}")
+        except RuntimeError as e:    # the canvas, and the cross with it, is gone
+            logger.warning(f"Cut infrastructure could not hide its cross: {e}")
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key.Key_Escape,):
@@ -186,12 +241,6 @@ class InfrastructureCutTool(QgsMapTool):
             self._last_preview_feat = None
 
     def canvasReleaseEvent(self, e):
-        try:
-            pass  # No operation, placeholder for try block
-
-        except Exception as ex:
-            self._flash(f'Error in release event: {ex}')
-            return
         if e.button() == Qt.MouseButton.RightButton:
             self._finish()
             return
@@ -200,137 +249,227 @@ class InfrastructureCutTool(QgsMapTool):
 
         if not self._last_preview_ok:
             # Try one-off detection at the click point
-            map_pt = self.toMapCoordinates(e.pos())
-            found = self._find_nearest_on_layers(map_pt)
+            found = self._find_nearest_on_layers(self.toMapCoordinates(e.pos()))
             if found is None:
-                self._flash("No line found nearby. Please zoom in or get closer.")
+                self._flash(_tr(_NO_LINE))
                 return
             layer, feat, cp, _ = found
         else:
             layer, feat, cp = self._last_preview_layer, self._last_preview_feat, self._last_preview_point
 
         if not isinstance(layer, QgsVectorLayer) or layer.geometryType() != QgsWkbTypes.GeometryType.LineGeometry:
-            self._flash("Active layer is not a line layer.")
+            self._flash(_tr(_NOT_A_LINE))
             return
+        self._split_feature_at_point(layer, feat, cp)
 
-        if not layer.isEditable():
-            try:
-                layer.startEditing()
-            except Exception as e:
-                logger.debug(f"Error in InfrastructureCutTool.canvasReleaseEvent: {e}")
-
-        ok = self._split_feature_at_point(layer, feat, cp)
-        if ok:
-            try:
-                self.iface.messageBar().pushSuccess("Cutting", f"Cut in layer: {layer.name()}")
-            except Exception as e:
-                logger.debug(f"Error in InfrastructureCutTool.canvasReleaseEvent: {e}")
-        else:
-            self._flash("Cutting failed (maybe the click is too far or the geometry is not supported).")
-
-    # ------------- Core split logic -------------
+    # ------------- The cut -------------
     def _split_feature_at_point(self, layer: QgsVectorLayer, feat: QgsFeature, cut_pt: QgsPointXY) -> bool:
-        geom = feat.geometry()
-        if not geom or geom.isEmpty():
+        """Cut ``feat`` of ``layer`` in two at the point of it nearest ``cut_pt``: True when it was cut.
+
+        The module docstring gives the rules. Every refusal is said on the
+        message bar, and nothing is written then.
+        """
+        current = layer.getFeature(feat.id())
+        if not current.isValid():
+            self._flash(safe_format(_tr(_GONE), _GONE, what=feature_label(layer, feat), layer=layer.name()))
+            return False
+        what = feature_label(layer, current)
+        plan = line_cut.plan_cut(current.geometry(), cut_pt, self._map_tol(), layer.wkbType())
+        if isinstance(plan, str):
+            self._flash(self._refusal(plan, layer, what))
+            return False
+        if not layer.isEditable() and not layer.startEditing():
+            self._flash(safe_format(_tr(_NOT_EDITABLE), _NOT_EDITABLE, layer=layer.name()))
             return False
 
-        poly, is_multi, multi = self._as_polyline(geom)
-        if not poly or len(poly) < 2:
+        project = QgsProject.instance()
+        fields = layer.fields()
+        uuid_index = fields.indexOf(FIBERQ_UUID_FIELD)
+        parent_uuid = current.attribute(uuid_index) if uuid_index >= 0 else None
+        others = []
+        if is_cable_layer(layer) and not is_blank(parent_uuid):
+            others = other_holders(project, layer, current.id(), str(parent_uuid))
+
+        keep = QgsFeature(current)
+        keep.setGeometry(plan.keep_geometry)
+        if uuid_index >= 0 and is_blank(parent_uuid):
+            keep.setAttribute(uuid_index, fresh_uuid())
+        new = QgsFeature(fields)
+        new.setAttributes(current.attributes())
+        new.setGeometry(plan.new_geometry)
+        # The parent's key would collide on insert ("UNIQUE constraint failed:
+        # <layer>.fid"): the data source numbers the new part itself.
+        numbered = self._numbered(layer)
+        if numbered:
+            new.setAttribute(numbered[0], None)
+        self._share_slack(project, layer, current, plan, keep, new, shared=bool(others))
+        self._update_length_fields(layer, keep)
+        self._update_length_fields(layer, new)
+        new_uuid = generate_uuid() if uuid_index >= 0 else None
+        if new_uuid is not None:
+            new.setAttribute(uuid_index, new_uuid)
+
+        broken = self._broken_rules(layer, new, numbered)
+        if broken:
+            forget_trusted(new_uuid)
+            self._flash(safe_format(_tr(_BREAKS_RULE), _BREAKS_RULE, layer=layer.name(), reason=broken))
             return False
 
-        # Find nearest segment and insert the cut point
-        best = None  # (i, t, d2, cp)
-        for i in range(len(poly) - 1):
-            a = poly[i]
-            b = poly[i + 1]
-            cx, cy, t, d2 = self._closest_point_on_segment(cut_pt.x(), cut_pt.y(), a.x(), a.y(), b.x(), b.y())
-            if best is None or d2 < best[2]:
-                best = (i, t, d2, QgsPointXY(cx, cy))
-        if best is None:
-            return False
-
-        i, t, d2, cp = best
-        tol2 = self._map_tol() ** 2
-        if d2 > tol2:
-            return False
-
-        # If the cut point is very close to an endpoint, snap to that endpoint to avoid 0-length segment
-        EPS = 1e-9
-        if t <= EPS:
-            cp = poly[i]
-        elif t >= 1.0 - EPS:
-            cp = poly[i + 1]
-        else:
-            # Insert new vertex at position i+1
-            poly.insert(i + 1, cp)
-
-        # Recompute index of cp in list (ensure it exists)
-        # Find first occurrence by coordinates
-        idx = None
-        for k, p in enumerate(poly):
-            if abs(p.x() - cp.x()) < 1e-9 and abs(p.y() - cp.y()) < 1e-9:
-                idx = k
-                break
-        if idx is None or idx == 0 or idx == len(poly) - 1:
-            # splitting at ends creates an empty part -> abort
-            return False
-
-        part1 = poly[:idx + 1]
-        part2 = [poly[idx]] + poly[idx + 1:]
-
-        g1 = QgsGeometry.fromPolylineXY(part1)
-        g2 = QgsGeometry.fromPolylineXY(part2)
-
-        # Prepare new features
-        attrs = feat.attributes()
-        f1 = QgsFeature(layer.fields())
-        f1.setAttributes(attrs)
-        f1.setGeometry(g1)
-        f2 = QgsFeature(layer.fields())
-        f2.setAttributes(attrs)
-        f2.setGeometry(g2)
-
-        # Do NOT reuse the parent's GPKG primary key: setAttributes above copied
-        # the parent's 'fid' onto both parts, which collides on insert
-        # ("UNIQUE constraint failed: <layer>.fid" -> 1 deleted, 2 not added).
-        # Clear it so OGR assigns a fresh fid to each part.
-        dp = layer.dataProvider()
-        pk_idxs = dp.pkAttributeIndexes() if dp else []
-        fid_idx = pk_idxs[0] if pk_idxs else layer.fields().indexOf('fid')
-        if fid_idx is not None and fid_idx >= 0:
-            f1.setAttribute(fid_idx, None)
-            f2.setAttribute(fid_idx, None)
-
-        # Each half is a new element -> its own fresh identity. force_new because
-        # setAttributes copied the parent's fiberq_uuid onto both, which would
-        # otherwise leave the two halves sharing a single uuid.
-        try:
-            from ..utils.uuid_utils import set_feature_uuid
-            set_feature_uuid(f1, force_new=True)
-            set_feature_uuid(f2, force_new=True)
-        except Exception as e:
-            logger.debug(f"Error setting uuid on cut parts: {e}")
-
-        # Update length fields if present
-        self._update_length_fields(layer, f1)
-        self._update_length_fields(layer, f2)
-
-        # Apply edit
-        if not layer.isEditable():
-            layer.startEditing()
-        layer.beginEditCommand("Infrastructure cut")
-        ok = layer.deleteFeature(feat.id())
-        # One add each, so each half learns its id: both wait in the open
-        # session, each carrying its FiberQ ID (utils/uuid_utils.py).
-        ok = ok and layer.addFeature(f1) and layer.addFeature(f2)
-        if ok:
-            layer.endEditCommand()
-            bind_carriers(layer, [f1, f2])
-            layer.triggerRepaint()
-            return True
-        else:
+        # One edit command: the feature's new shape and values, then the new
+        # part. A refusal takes the whole command back.
+        layer.beginEditCommand(_tr(_TITLE))
+        refused = self._change(layer, current.id(), keep)
+        if refused is None and not layer.addFeature(new):
+            refused = _tr(_REFUSED_ADD)
+        if refused is not None:
             layer.destroyEditCommand()
+            forget_trusted(new_uuid)
+            self._flash(safe_format(_tr(_REFUSED), _REFUSED, reason=refused))
             return False
+        layer.endEditCommand()
+        bind_carriers(layer, [new])
+        undo = getattr(self.plugin, "undo_manager", None)
+        if undo is not None:
+            undo.cut(layer.id(), current.id(), new_uuid)
+        layer.triggerRepaint()
+        self._say_cut(layer, what, plan, others, kept_id=uuid_index >= 0 and not is_blank(parent_uuid))
+        return True
+
+    @staticmethod
+    def _refusal(reason, layer, what):
+        """What the message bar says for :func:`~fiberq.core.line_cut.plan_cut`'s refusal ``reason``."""
+        if reason == line_cut.END:
+            return _tr(_AT_END)
+        if reason == line_cut.EMPTY:
+            return safe_format(_tr(_EMPTY), _EMPTY, what=what)
+        if reason == line_cut.UNSUPPORTED:
+            return safe_format(_tr(_UNSUPPORTED), _UNSUPPORTED, layer=layer.name(), what=what)
+        return _tr(_NO_LINE)
+
+    @staticmethod
+    def _numbered(layer):
+        """The columns ``layer``'s data source numbers itself: its key columns, else a column named fid. The
+        first is the one a new part leaves blank."""
+        provider = layer.dataProvider()
+        keys = list(provider.pkAttributeIndexes()) if provider is not None else []
+        if not keys:
+            index = layer.fields().indexOf('fid')
+            keys = [index] if index >= 0 else []
+        return keys
+
+    @staticmethod
+    def _broken_rules(layer, feature, numbered):
+        """The rules of ``layer``'s data source that ``feature`` would break, as text; '' for none.
+
+        A NOT NULL or UNIQUE column, as ``QgsVectorLayerUtils.validateAttribute``
+        reads it from the data source. A rule set only in the layer's form is
+        not checked: QGIS's save does not check it either. The columns the data
+        source numbers itself (``numbered``) are left to it.
+        """
+        hard = QgsFieldConstraints.ConstraintStrength.ConstraintStrengthHard
+        source = QgsFieldConstraints.ConstraintOrigin.ConstraintOriginProvider
+        fields = layer.fields()
+        problems = []
+        for index in range(fields.count()):
+            if index in numbered:
+                continue
+            ok, errors = QgsVectorLayerUtils.validateAttribute(layer, feature, index, hard, source)
+            if not ok:
+                problems.append(safe_format(_tr(_RULE), _RULE, field=fields.at(index).name(),
+                                            problem="; ".join(errors)))
+        return ", ".join(problems)
+
+    def _share_slack(self, project, layer, current, plan, keep, new, shared):
+        """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one.
+
+        ``shared``: another feature holds the cable's FiberQ ID, so the part
+        that keeps it keeps the stored total and the new part gets 0. So it
+        does when a slack layer has no cable reference or length columns, which
+        the slack totals refuse too. A blank stored total stays blank on both
+        parts while the new part has no loops.
+        """
+        field = slack_total_field(layer) if is_cable_layer(layer) else ""
+        if not field:
+            return
+        index = layer.fields().indexOf(field)
+        column = layer.fields()[index]
+        stored = _number(current.attribute(index))
+        loops = None if shared else self._loops_by_side(project, layer, current, plan)
+        if loops is None:
+            if stored is not None:
+                new.setAttribute(index, self._fitted(column, 0.0))
+            return
+        keep_loops, new_loops = loops
+        if stored is None and not new_loops:
+            return
+        rest = (stored or 0.0) - new_loops
+        kept = max(rest, 0.0) if rest > -_ROUNDING else keep_loops
+        keep.setAttribute(index, self._fitted(column, kept))
+        new.setAttribute(index, self._fitted(column, new_loops))
+
+    @staticmethod
+    def _loops_by_side(project, layer, current, plan):
+        """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part)``, of the
+        loops that name ``current``; None when a slack layer has no cable reference or length columns.
+
+        A loop whose length is blank counts 0; one no number reads from is
+        left out, as the slack totals leave it out.
+        """
+        keep_metres = new_metres = 0.0
+        for slack_layer in slack_layers_of(project, layer):
+            length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
+            if not length or not link_fields(slack_layer).layer_id:
+                return None
+            for loop in rows_of_cable(slack_layer, layer, current):
+                value = loop.attribute(length)
+                metres = _number(value)
+                if metres is None and not is_blank(value):
+                    continue
+                if plan.side_of(loop.geometry()) == line_cut.NEW:
+                    new_metres += metres or 0.0
+                else:
+                    keep_metres += metres or 0.0
+        return keep_metres, new_metres
+
+    @staticmethod
+    def _change(layer, fid, keep):
+        """Give feature ``fid`` of ``layer`` ``keep``'s shape and every value of ``keep`` that differs, inside the
+        open edit command: None, or what the layer refused.
+
+        A length the length update wrote at the shape change is read back and
+        compared, and overwritten inside the command.
+        """
+        if not layer.changeGeometry(fid, keep.geometry()):
+            return _tr(_REFUSED_SHAPE)
+        now = layer.getFeature(fid)
+        for index in range(layer.fields().count()):
+            value, old = keep.attribute(index), now.attribute(index)
+            if _same(value, old):
+                continue
+            if not layer.changeAttributeValue(fid, index, value, old):
+                return safe_format(_tr(_REFUSED_VALUE), _REFUSED_VALUE, field=layer.fields().at(index).name())
+        return None
+
+    def _say_cut(self, layer, what, plan, others, kept_id):
+        """Say the cut was made, with the lengths of its parts; name the other holders of a shared FiberQ ID.
+
+        ``kept_id``: the part that keeps the feature keeps the FiberQ ID the line had.
+        """
+        if others:
+            self._flash(safe_format(_tr(_SHARED), _SHARED, what=what, holders=describe_holders(others)))
+            return
+        kept = format_length(self._metres(plan.keep_geometry, layer))
+        new = format_length(self._metres(plan.new_geometry, layer))
+        if kept_id:
+            text = safe_format(_tr(_DONE), _DONE, what=what, kept=kept, new=new, layer=layer.name())
+        else:
+            text = safe_format(_tr(_DONE_PLAIN), _DONE_PLAIN, what=what, kept=kept, new=new, layer=layer.name())
+        self._say(text, "pushSuccess")
+
+    @staticmethod
+    def _metres(geometry, layer):
+        """The length of ``geometry`` on the ground, in metres."""
+        return ground_length(geometry, layer)
 
     def _update_length_fields(self, layer: QgsVectorLayer, feat: QgsFeature):
         """Set the length fields of a cut part, before it is added to the layer.
@@ -417,22 +556,20 @@ class InfrastructureCutTool(QgsMapTool):
         return value
 
     # ------------- Misc UI helpers -------------
-    def _flash(self, msg: str):
+    def _say(self, text, push):
+        """``text`` on the message bar, through its ``push`` method; logged when there is no message bar."""
         try:
-            self.iface.messageBar().pushWarning("Cutting", msg)
-        except Exception:
-            try:
-                QMessageBox.warning(self.iface.mainWindow(), "Cutting", msg)
-            except Exception as e:
-                logger.debug(f"Error in InfrastructureCutTool._flash: {e}")
+            getattr(self.iface.messageBar(), push)(_tr(_TITLE), text)
+        except (AttributeError, RuntimeError) as e:
+            logger.warning(f"Cut infrastructure: {text} ({e})")
+
+    def _flash(self, msg: str):
+        self._say(msg, "pushWarning")
 
     def _finish(self):
-        # Hide marker and unset tool (used on ESC / right-click)
+        """Hide the cross and leave the tool (right click, Esc)."""
         try:
             self._marker.hide()
-        except Exception as e:
-            logger.debug(f"Error in InfrastructureCutTool._finish: {e}")
-        try:
             self.canvas.unsetMapTool(self)
-        except Exception as e:
-            logger.debug(f"Error in InfrastructureCutTool._finish: {e}")
+        except RuntimeError as e:    # the canvas went with QGIS's main window
+            logger.warning(f"Cut infrastructure could not leave the map tool: {e}")

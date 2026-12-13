@@ -20,6 +20,11 @@ Driven through the plugin's own Lay cable (``CableManager.lay_cable``, the picke
 on memory layers and GeoPackages in EPSG:3857; FiberQ's own move of a layer into a GeoPackage (Save all layers to
 GeoPackage, its file dialog replaced) also from a shapefile, a SpatiaLite table, an SQLite file and a virtual
 layer.
+
+Cut infrastructure keeps a cable's fid and FiberQ ID on its longer part and adds the other part as a new feature
+with an ID of its own: FiberQ Undo of Lay cable then removes nothing and says that the cable was cut in two while
+the new part is there, also after the save and after the project was closed and opened again, and removes the
+whole cable once the cut is taken back (driven through the tool's own cut).
 """
 import pytest
 from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
@@ -1071,6 +1076,133 @@ def test_fiberq_undo_names_a_layer_by_any_place_an_operation_holds_there(project
     assert undo.undo() is True and list(undo._redo_stack) == [readd], \
         "premise: the second operation is on the redo list"
     assert [undo.names(layers[name].id()) for name in "ABCDE"] == [True, True, True, True, False]
+
+
+# ---------------------------------------------------------------------------
+# a cable Cut infrastructure has cut in two since
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def cut(qgis_canvas, lay):
+    """Cut infrastructure as the plugin starts it, with ``lay``'s FiberQ Undo: ``cut(layer, fid, x)`` cuts the
+    feature ``fid`` of ``layer`` at (x, 0), as a click there does. The canvas draws nothing meanwhile: a draw of a
+    GeoPackage a test has just written can leave the test's own connection unable to read it
+    (tests/test_infrastructure_cut.py)."""
+    import types
+
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+
+    _manager, undo, iface = lay
+
+    class CutIface:
+        def mapCanvas(self):
+            return qgis_canvas
+
+        def messageBar(self):
+            return iface.bar
+
+        def activeLayer(self):
+            return None
+
+    tool = InfrastructureCutTool(CutIface(), types.SimpleNamespace(undo_manager=undo))
+
+    def cut_at(layer, fid, x):
+        return tool._split_feature_at_point(layer, layer.getFeature(fid), QgsPointXY(x, 0))
+
+    qgis_canvas.setRenderFlag(False)
+    try:
+        yield cut_at
+    finally:
+        qgis_canvas.setRenderFlag(True)
+
+
+def _cut_says(layer):
+    """What FiberQ Undo says of a feature of ``layer`` that Cut infrastructure has cut in two since."""
+    return ("Cut infrastructure has cut the feature FiberQ recorded in %s in two since, so nothing was removed: take"
+            " the cut back with QGIS's Undo before you save, or delete both parts yourself" % layer.name())
+
+
+@pytest.mark.parametrize("storage, when", [
+    ("memory", "before the save"), ("gpkg", "before the save"), ("memory", "after the save"),
+    ("gpkg", "after the save"), ("gpkg", "after Project > Close and Project > Open")])
+def test_fiberq_undo_of_a_cable_cut_in_two_since_removes_nothing_and_says_so(
+        project, tmp_path, lay, cut, storage, when):
+    """Lay cable saves C (fid 2) beside a saved cable along the same street; Cut infrastructure cuts C 12 m along
+    its 20: the 12 m part keeps C's fid and FiberQ ID, and the 8 m part is a new feature with an ID of its own.
+    FiberQ Undo of Lay cable, before the cut is saved, after the save, or after the project was closed and opened
+    again, removes nothing and says that Cut infrastructure has cut the feature in two since. The operation stays on
+    the list while the cut can still be taken back with QGIS's Undo, and goes once it is saved. Cut infrastructure
+    deleted C and added two new features, and FiberQ Undo said it could not tell which feature it recorded."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, storage, [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    assert cut(cables, _fid_named(cables, "C-new"), 12.0), iface.bar.messages[-1:]
+    if when != "before the save":
+        assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the cut left the saved cable and two parts of C"
+    if when == "after Project > Close and Project > Open":
+        layer_id = cables.id()
+        path = str(tmp_path / "network.qgs")
+        assert project.write(path)
+        project.clear()
+        assert project.read(path)
+        cables = project.mapLayer(layer_id)
+        assert cables is not None and _rows(cables) == parts, "premise: the project opened again holds both parts"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable it laid"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+    assert len(undo._undo_stack) == (1 if when == "before the save" else 0)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(1, "C-saved"), (2, "C-new"), (3, "C-new")]
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+def test_fiberq_undo_removes_the_whole_cable_once_its_cut_is_taken_back(project, tmp_path, lay, cut, taken_back):
+    """Lay cable saves C; Cut infrastructure cuts it, and FiberQ Undo refuses and keeps the operation on its list,
+    the cut being unsaved. QGIS's Undo takes the cut back, or the user discards the session holding it: C is whole
+    again, under its fid and FiberQ ID, and FiberQ Undo removes it and nothing else."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, "gpkg", [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    laid = QgsFeature(cables.getFeature(_fid_named(cables, "C-new")))
+    assert cut(cables, laid.id(), 12.0), iface.bar.messages[-1:]
+    assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    if taken_back == "QGIS's Undo":
+        cables.undoStack().undo()
+    else:
+        assert cables.rollBack()
+    whole = cables.getFeature(laid.id())
+    assert _rows(cables) == [(1, "C-saved"), (laid.id(), "C-new")], "premise: the cut was taken back"
+    assert (whole.geometry().asWkt(), whole["fiberq_uuid"]) == (laid.geometry().asWkt(), laid["fiberq_uuid"]), \
+        "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from"
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(1, "C-saved")]
+
+
+def test_fiberq_undo_and_redo_after_a_saved_cut_leave_both_parts(project, tmp_path, lay, cut):
+    """Lay cable saves C; Cut infrastructure cuts it, and the user saves. FiberQ Undo removes nothing, says that
+    Cut infrastructure has cut the feature in two since, and drops the operation, since nothing left to take back
+    can make C whole again; FiberQ Redo then has nothing to redo. Both parts stay, each with a FiberQ ID of its own.
+    FiberQ Undo said it could not tell which feature it recorded."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, "gpkg", [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    assert cut(cables, _fid_named(cables, "C-new"), 12.0), iface.bar.messages[-1:]
+    assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert undo.undo() is False
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert undo.redo() is False and iface.bar.messages[-1] == "Nothing to redo."
+    assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
+    ids = [feature["fiberq_uuid"] for feature in cables.getFeatures() if feature["naziv"] == "C-new"]
+    assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids
 
 
 # ---------------------------------------------------------------------------

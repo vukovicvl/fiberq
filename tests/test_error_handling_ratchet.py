@@ -667,8 +667,12 @@ ALLOWED_WRITES = {
 #: WP5-FU-20.8 took two: the per-layer handlers of the two loops that looked
 #: for the slack layer (layer_manager's and slack_manager's
 #: ``ensure_slack_layer``), which went when layer_manager.find_slack_layer
-#: replaced them.
-SILENCE_CEILING = 654
+#: replaced them. The rewrite of Cut infrastructure took eight: the handlers
+#: that logged at debug level around its hint, the hide of its cross, the
+#: edit-session start and the success message of a click, the FiberQ IDs of
+#: the cut parts, its message helper's fallback and the two of its exit are
+#: gone or log at warning now.
+SILENCE_CEILING = 646
 
 
 # ---------------------------------------------------------------------------

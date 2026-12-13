@@ -15,9 +15,16 @@ Change element type (``follow``, from the source to the target and back), FiberQ
 Undo's re-add of a deleted feature and Redo's re-add of an added one. The places
 they moved it from stay with the operation, oldest first: when the user takes
 such a move back with QGIS's Undo or a discard, the feature back at one of them,
-still holding the ID, is the one the operation is about. Splitting a route,
-merging routes and Cut infrastructure replace a feature with new features that
-have IDs of their own: an operation that named it then refuses. An add left
+still holding the ID, is the one the operation is about. Splitting a route and
+merging routes replace a feature with new features that have IDs of their own:
+an operation that named it then refuses. Cut infrastructure keeps the feature,
+its fid and its ID on the longer part and adds the other part as a new feature
+with an ID of its own (``cut``): while a feature of that layer holds the new
+part's ID, an operation that names the feature refuses too, with a message of
+its own, also after the project was read again, since the operation keeps the
+note of the cut; nothing is removed by that ID. Once QGIS's Undo has taken the
+cut back, the operation is about the whole feature again (FiberQ Undo of its
+add removes it). An add left
 waiting in an edit session has a temporary fid until its layer is saved, and the
 commit gives the operation the saved one (``committedFeaturesAdded``) when the
 add there still holds the operation's ID and no other feature of that commit
@@ -147,9 +154,10 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 from ..i18n import safe_format
 from ..utils.commit_window import uses_buffered_groups
 from ..utils.errors import OperationErrors, commit_and_take_ids
-from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carrier, forget_trusted, trust_once
+from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carrier, forget_trusted, is_blank, trust_once
 from ..utils.logger import get_logger
 from ..utils.spatial import indexable_box
+from .identity_sync import holders_of
 logger = get_logger(__name__)
 
 #: WP4 4.2 item R7, the undo/redo half. Strings in the FiberQUndo context, with
@@ -174,6 +182,10 @@ _GONE = QT_TRANSLATE_NOOP(
     "FiberQ cannot tell which feature in {layer} it recorded, so nothing was removed: it is gone or was"
     " changed outside FiberQ, a save of it failed, another feature holds its FiberQ ID, FiberQ saved its"
     " layer to a GeoPackage, or the project was opened again")
+_CUT = QT_TRANSLATE_NOOP(
+    'FiberQUndo',
+    "Cut infrastructure has cut the feature FiberQ recorded in {layer} in two since, so nothing was removed:"
+    " take the cut back with QGIS's Undo before you save, or delete both parts yourself")
 _FIELDS_GONE = QT_TRANSLATE_NOOP(
     'FiberQUndo',
     "{layer} no longer has the column(s) {columns}, so what was restored is missing those values")
@@ -214,7 +226,7 @@ class UndoOp:
     __slots__ = (
         'op_type', 'layer_id', 'layer_name', 'feature_id', 'layer_token',
         'geometry_wkt', 'attributes', 'old_geometry_wkt', 'old_attributes',
-        'timestamp', 'description', 'earlier', 'readds'
+        'timestamp', 'description', 'earlier', 'readds', 'cuts'
     )
 
     def __init__(self, op_type, layer_id, layer_name, feature_id,
@@ -263,6 +275,15 @@ class UndoOp:
         # move of the layer into a GeoPackage changes them as it changes the
         # other places (moved_into_geopackage).
         self.readds = []
+        # The cuts Cut infrastructure has made of the feature since, one per
+        # cut, as (layer id, the FiberQ ID of the part it added, None when the
+        # layer has no such column): FiberQUndoManager.cut. While a feature of
+        # that layer holds that ID, or, for a new part with none, while that
+        # layer is in the project, FiberQ Undo and Redo refuse the operation
+        # with the Cut's own message (_cut_off). Kept on the operation itself,
+        # so the note lasts as long as the operation does, also when the
+        # project is read again.
+        self.cuts = []
 
     def __repr__(self):
         return (f"UndoOp({self.op_type.value}, {self.layer_name}, "
@@ -527,14 +548,17 @@ class FiberQUndoManager:
 
         success = False
         refused = False
+        cut = False
 
         # absorb=True because this is reached from a Qt slot: an exception
         # leaving here is QGIS's "unhandled Python error" dialog.
         with OperationErrors(QCoreApplication.translate('FiberQUndo', _UNDO_TITLE),
                              self.iface, absorb=True) as errors:
             if op.op_type == OpType.ADD:
-                # Undo add = delete the feature
-                target = _resolve(op)
+                # Undo add = delete the feature, unless Cut infrastructure has
+                # cut it in two since and the part it added is there (cut).
+                cut = _cut_off(op)
+                target = None if cut else _resolve(op)
                 refused = target is None
                 if target is not None:
                     layer = target[0]
@@ -552,7 +576,8 @@ class FiberQUndoManager:
 
             elif op.op_type == OpType.MODIFY:
                 # Undo modify = restore old geometry/attributes
-                target = _resolve(op)
+                cut = _cut_off(op)
+                target = None if cut else _resolve(op)
                 refused = target is None
                 if target is not None:
                     layer = target[0]
@@ -569,7 +594,7 @@ class FiberQUndoManager:
             self._redo_stack.append(op)
             layer.triggerRepaint()
         elif refused:
-            self._refuse(op, layer, self._undo_stack)
+            self._refuse(op, layer, self._undo_stack, text=_CUT if cut else _GONE)
         else:
             self._stack_back(op, layer, errors)
         self._prune()
@@ -607,32 +632,37 @@ class FiberQUndoManager:
             safe_format(QCoreApplication.translate('FiberQUndo', _HELD_BACK), _HELD_BACK,
                         layer=layer.name()))
 
-    def _refuse(self, op, layer, stack):
-        """Say that FiberQ cannot name the feature ``op`` is about, and decide whether ``op`` stays on ``stack``.
+    def _refuse(self, op, layer, stack, text=_GONE):
+        """Say why FiberQ leaves the feature ``op`` is about alone, and decide whether ``op`` stays on ``stack``.
 
-        No place FiberQ recorded for the feature holds it with the recorded
+        ``text`` is what the message says. :data:`_GONE`: FiberQ cannot name
+        the feature. No place FiberQ recorded for it holds it with the recorded
         FiberQ ID, or, with no ID recorded, the place names no fid: the user
-        deleted it, or changed it, outside FiberQ; Split route, the merge of
-        routes or Cut infrastructure replaced it; QGIS dropped it at a save of a
-        buffered transaction group the data source refused, or, in a script that
-        went on before the event loop ran, reported it dropped while a second
-        layer of the same table kept it in the file; the save that gave it a fid
-        also saved another feature holding the ID, so FiberQ cannot tell which
-        one it added; FiberQ saved its layer to a GeoPackage, and its fids did
-        not show that the move kept them, or the layer did not hold its fid at
-        the move (moved_into_geopackage); or its layer was read again with the
-        project while the places recorded in it were held to the layer object
-        FiberQ recorded them in (a memory layer, PostGIS, also one QGIS's Make
+        deleted it, or changed it, outside FiberQ; Split route or the merge of
+        routes replaced it; QGIS dropped it at a save of a buffered transaction
+        group the data source refused, or, in a script that went on before the
+        event loop ran, reported it dropped while a second layer of the same
+        table kept it in the file; the save that gave it a fid also saved
+        another feature holding the ID, so FiberQ cannot tell which one it
+        added; FiberQ saved its layer to a GeoPackage, and its fids did not show
+        that the move kept them, or the layer did not hold its fid at the move
+        (moved_into_geopackage); or its layer was read again with the project
+        while the places recorded in it were held to the layer object FiberQ
+        recorded them in (a memory layer, PostGIS, also one QGIS's Make
         Permanent moved into a GeoPackage since: _same_layer). The message names
-        these causes. Nothing is removed or changed on a guess (_resolve). The
-        operation goes back on ``stack`` while a layer of its places holds
-        unsaved edits, which the user may still take back with QGIS's Undo or a
-        discard, so that the next press tries again; otherwise it is dropped,
-        since nothing left to take back can bring the feature back.
+        these causes. Nothing is removed or changed on a guess (_resolve).
+        :data:`_CUT`: Cut infrastructure has cut the feature in two since, and
+        the part it added is still there (_cut_off): the feature at the place
+        is only the longer part of what FiberQ recorded. The message says to
+        take the cut back with QGIS's Undo, or to delete both parts. Either
+        way the operation goes back on ``stack`` while a layer of its places
+        holds unsaved edits, which the user may still take back with QGIS's
+        Undo or a discard, so that the next press tries again; otherwise it is
+        dropped, since nothing left to take back can bring the feature back.
         """
         self.iface.messageBar().pushWarning(
             "FiberQ Undo",
-            safe_format(QCoreApplication.translate('FiberQUndo', _GONE), _GONE, layer=layer.name()))
+            safe_format(QCoreApplication.translate('FiberQUndo', text), text, layer=layer.name()))
         project = QgsProject.instance()
         for layer_id, _name, _fid, _token in _places(op):
             other = project.mapLayer(layer_id)
@@ -675,6 +705,7 @@ class FiberQUndoManager:
 
         success = False
         refused = False
+        cut = False
 
         with OperationErrors(QCoreApplication.translate('FiberQUndo', _UNDO_TITLE),
                              self.iface, absorb=True) as errors:
@@ -691,7 +722,8 @@ class FiberQUndoManager:
 
             elif op.op_type == OpType.DELETE:
                 # Redo delete = delete the feature again
-                target = _resolve(op)
+                cut = _cut_off(op)
+                target = None if cut else _resolve(op)
                 refused = target is None
                 if target is not None:
                     layer = target[0]
@@ -699,7 +731,8 @@ class FiberQUndoManager:
 
             elif op.op_type == OpType.MODIFY:
                 # Redo modify = apply the new state again
-                target = _resolve(op)
+                cut = _cut_off(op)
+                target = None if cut else _resolve(op)
                 refused = target is None
                 if target is not None:
                     layer = target[0]
@@ -715,7 +748,7 @@ class FiberQUndoManager:
             self._undo_stack.append(op)
             layer.triggerRepaint()
         elif refused:
-            self._refuse(op, layer, self._redo_stack)
+            self._refuse(op, layer, self._redo_stack, text=_CUT if cut else _GONE)
         else:
             # Same reasoning as undo's, onto the stack this came off.
             try:
@@ -813,6 +846,43 @@ class FiberQUndoManager:
             self._prune()
         except Exception as e:
             logger.warning(f"FiberQ Undo could not follow a moved element to {source_layer_id}: {e}")
+
+    def cut(self, layer_id, fid, new_uuid):
+        """Cut infrastructure cut the feature ``fid`` of the layer ``layer_id`` in two; its new part holds ``new_uuid``.
+
+        The Cut calls it once its edit command is done. The feature keeps its
+        fid and its FiberQ ID on the longer part, and the other part is a new
+        feature holding ``new_uuid`` (None on a layer with no ``fiberq_uuid``
+        column). Every operation on either stack with a place that names the
+        feature, and that recorded the feature's FiberQ ID or none, notes the
+        cut on itself (``UndoOp.cuts``), never in a record of its own here, so
+        the note lasts as long as the operation, also when the project is read
+        again. FiberQ Undo and Redo then refuse the operation with the Cut's
+        own message while a feature of that layer holds ``new_uuid``, or, for
+        a new part with no ID, while that layer is in the project, and remove
+        nothing by that ID (:func:`_cut_off`). A place recorded in another layer under the same
+        layer id is not the feature (:func:`_same_layer`).
+        """
+        try:
+            layer = QgsProject.instance().mapLayer(str(layer_id))
+            if not isinstance(layer, QgsVectorLayer):
+                return
+            here = (layer.id(), int(fid))
+            index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+            feature = layer.getFeature(int(fid))
+            uuid = feature.attribute(index) if index >= 0 and feature.isValid() else None
+            uuid = None if is_blank(uuid) else str(uuid)
+            note = (layer.id(), None if is_blank(new_uuid) else str(new_uuid))
+            for op in self._ops():
+                if uuid is not None and _uuid_of(op) not in (None, uuid):
+                    continue
+                for place_layer_id, _name, place_fid, token in _places(op):
+                    named = place_fid is not None and (str(place_layer_id), int(place_fid)) == here
+                    if named and _same_layer(layer, token):
+                        op.cuts.append(note)
+                        break
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not note a cut in {layer_id}: {e}")
 
     def mark_of(self, layer):
         """The mark ``layer`` carries for the places recorded in it (:func:`_token`), or None. It gives none.
@@ -1693,6 +1763,29 @@ def _resolve(op):
             _set_places(op, places[:i + 1])
             return layer, fid
     return None
+
+
+def _cut_off(op):
+    """True while a cut Cut infrastructure made of ``op``'s feature since stands (:meth:`FiberQUndoManager.cut`).
+
+    One look per cut noted on ``op``, in the layer the cut was made in,
+    through its edit buffer: a cut stands while a feature there holds the
+    FiberQ ID of the part the cut added, and, for a new part with no ID to
+    look for (a layer with no ``fiberq_uuid`` column), as long as the layer
+    is in the project. QGIS's Undo of the cut, a discard of the session that
+    holds it, or a delete of the new part takes it back, and the operation is
+    about the whole feature again. Nothing is ever removed by that ID.
+    """
+    if not op.cuts:
+        return False
+    project = QgsProject.instance()
+    for layer_id, new_uuid in op.cuts:
+        layer = project.mapLayer(layer_id)
+        if not isinstance(layer, QgsVectorLayer):
+            continue
+        if new_uuid is None or holders_of(project, [new_uuid], layers=[layer]).get(new_uuid):
+            return True
+    return False
 
 
 def _fid_of_uuid(layer, attributes):
