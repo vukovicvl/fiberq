@@ -1208,10 +1208,10 @@ ASK_COUNT = "1 feature(s) will have their stored length rewritten from the drawn
 ASK_LAYERS = "Underground cables: 1"
 ASK_LARGEST = "Largest change: duzina_m 360.13 -> 320.13 on Underground cables"
 RECALCULATED = "Recalculated lengths on 1 feature(s)."
-CLEAN = "Validation found no issues (14 rules, 24 layers)."
+CLEAN = "Validation found no issues (15 rules, 24 layers)."
 LAID = "Cable has been laid along the route!"
 SLACKS = "Created 2 slacks."
-PANEL_CLEAN = "No issues found — 14 rules ran over 24 layers, 77 features."
+PANEL_CLEAN = "No issues found — 15 rules ran over 24 layers, 77 features."
 REPORT_NAME = "tutorial-validation.html"
 SAVED = "Saved HTML report to tutorial-validation.html"
 VERDICT = "No errors — project is structurally sound"
@@ -1370,7 +1370,7 @@ def test_validation_finds_the_planted_fault(tutorial):
     assert seen["panel_summary"] == FOUND
     assert seen["rows"] == [["Warning", "D3", "Underground cables", "4", D3_MESSAGE]]
     assert seen["where"] == [["D3", True]], "a double-click on the finding has nowhere to go"
-    assert (seen["rules"], seen["layers"], seen["features"], seen["rule_errors"]) == (14, 24, 74, [])
+    assert (seen["rules"], seen["layers"], seen["features"], seen["rule_errors"]) == (15, 24, 74, [])
 
 
 def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
@@ -1387,7 +1387,7 @@ def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
     for field in ("duzina_m", "total_len_m"):
         assert cable["after"][field] == pytest.approx(320.128, abs=1e-3)
     assert seen["rows"] == []
-    assert seen["panel_summary"] == "No issues found — 14 rules ran over 24 layers, 74 features."
+    assert seen["panel_summary"] == "No issues found — 15 rules ran over 24 layers, 74 features."
 
 
 def test_smart_selection_picks_the_two_ends(tutorial):

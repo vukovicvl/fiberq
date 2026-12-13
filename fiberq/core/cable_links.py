@@ -109,7 +109,10 @@ save writes is already a GeoPackage table: such a move keeps the numbers.
 **Slack totals** (:func:`slack_layers_of`, :func:`rows_of_cable`). A cable's
 slack is the sum of the loops that name it in the slack layers of its own data
 source, plus the layer the slack tools write to when it is there, when it is
-not a namesake copy, or when that data source has no slack layer. When a slack
+not a namesake copy, or when that data source has no slack layer. Validate's
+rule D4 counts the same loops toward the same cables
+(:meth:`CableIndex.slack_cables`), reading each slack layer once, so a total
+FiberQ wrote is a total D4 reads as right. When a slack
 layer is saved, :func:`links_a_save_changes` gives the cable references whose
 slack the save changes, which :mod:`fiberq.core.link_sync` re-totals once the
 save went through. The rewrite of the cable references a save into a
@@ -156,6 +159,9 @@ UUID_FIELD = uuid_utils.FIBERQ_UUID_FIELD
 CABLE_LAYER_NAMES = ("Aerial cables", "Underground cables")
 LINK_LAYER_NAMES = ("Optical slack", "Fiber break")
 SLACK_LAYER_NAME = "Optical slack"
+
+#: The columns a cable layer may keep its cables' slack total in, in the order the slack totals look for them.
+SLACK_TOTAL_FIELDS = ("slack_m", "slack", "slacks_m")
 
 #: The columns of a link layer: ``uuid`` is ``cable_uuid`` or '', the pair its two columns or ''.
 LinkFields = namedtuple("LinkFields", "uuid layer_id fid")
@@ -523,6 +529,31 @@ class CableIndex:
         near = [holder for holder in found if self._rules.is_near(holder.layer_id, own)]
         return [(holder.layer_id, holder.fid) for holder in near] == [here]
 
+    def slack_cables(self, cable_uuid, layer_id, fid, link_layer=None) -> set:
+        """The cables ``{(cable layer id, cable fid)}`` whose slack total counts a row, as :func:`rows_of_cable`
+        counts it: for a row with a Cable FiberQ UUID, the cable the row names (:meth:`resolve`) and a cable that
+        holds that ID and that its pair names; for a row with none, the cable its pair names. Empty for a row
+        whose cable cannot be named."""
+        value = _text(cable_uuid)
+        if not value:
+            return {(_text(layer_id), _fid(fid))} if self.has_feature(layer_id, fid) else set()
+        resolution = self.resolve(value, layer_id, fid, link_layer)
+        cables = {(resolution.holder.layer_id, resolution.holder.fid)} if resolution.status == OK else set()
+        cables.update((holder.layer_id, holder.fid) for holder in self._holders.get(value, ())
+                      if _names(holder, layer_id, fid))
+        return cables
+
+    def shared_cables(self) -> set:
+        """The cables ``{(cable layer id, cable fid)}`` that hold a FiberQ ID another cable holds too, in the
+        cable's own data source or in a layer that is no namesake copy: duplicates Validate's rule B4 reports."""
+        shared = set()
+        for found in self.duplicates().values():
+            for holder in found:
+                own = self._rules.sources.get(holder.layer_id)
+                if sum(1 for other in found if self._rules.is_near(other.layer_id, own)) > 1:
+                    shared.add((holder.layer_id, holder.fid))
+        return shared
+
 
 def resolve_links(project, links, link_layer=None) -> dict:
     """``{key: Resolution}`` for ``links``, ``{key: (cable FiberQ ID, cable layer id, cable fid)}``.
@@ -568,6 +599,13 @@ def slack_layers_of(project, cable_layer) -> list:
         if not chosen or canonical_layer_name(pick.name()) not in namesake_names(known, data_source_key):
             chosen.append(pick)
     return chosen
+
+
+def slack_total_field(cable_layer) -> str:
+    """The column ``cable_layer`` keeps its cables' slack total in: the first of :data:`SLACK_TOTAL_FIELDS` it has,
+    or '' when it has none."""
+    names = cable_layer.fields().names()
+    return next((name for name in SLACK_TOTAL_FIELDS if name in names), "")
 
 
 def _read_uuid(cable_layer, fid) -> str:
@@ -1418,5 +1456,5 @@ __all__ = [
     "cable_layers", "ensure_link_field", "ensure_link_fields", "is_cable_layer", "is_fiberq_point_layer",
     "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields",
     "link_layers", "link_uuid", "links_a_save_changes", "resolve_links", "rows_of_cable", "same_link",
-    "slack_layers_of", "write_link",
+    "slack_layers_of", "slack_total_field", "write_link",
 ]

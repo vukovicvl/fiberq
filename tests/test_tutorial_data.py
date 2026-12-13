@@ -255,7 +255,7 @@ def test_validation_finds_only_the_planted_stale_length(opened, model):
     assert opened["layers"] == {model["layer_ids"][c]: (model["names"][c], True) for c in tutorial.BUILD_ORDER}
     assert opened["schema_version"] == "1.0"
     assert opened["rule_errors"] == []
-    assert sorted(opened["ran_rules"]) == sorted(rule.id for rule in RULES) and len(opened["ran_rules"]) == 14
+    assert sorted(opened["ran_rules"]) == sorted(rule.id for rule in RULES) and len(opened["ran_rules"]) == 15
     assert opened["feature_counts"] == model["counts"]
 
     canonical, fid = model["fid_of"][tutorial.STALE_CABLE]

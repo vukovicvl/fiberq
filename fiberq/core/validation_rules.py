@@ -790,7 +790,7 @@ def _check_project_has_layers(ctx):
     """A project with no FiberQ layers has not been validated, only skipped.
 
     Every other rule iterates layers, so an empty or non-FiberQ project sails
-    through all thirteen and reports "no issues" -- which reads as a clean bill of
+    through all fourteen and reports "no issues" -- which reads as a clean bill of
     health for a project nothing was ever checked in.
     """
     if ctx.layers_for():
@@ -1112,6 +1112,140 @@ def _check_length_coherence(ctx):
 
 
 # ---------------------------------------------------------------------------
+# D4 -- a cable's slack total agrees with its slack loops
+# ---------------------------------------------------------------------------
+
+def _summable(slack_layer) -> bool:
+    """True when the loops of ``slack_layer`` can be summed: it has its cable reference columns and its length
+    column. FiberQ's slack totals refuse a cable whose slack layers lack one, so D4 leaves its cables alone."""
+    from .cable_links import link_fields
+
+    return bool(link_fields(slack_layer).layer_id and _actual_field(slack_layer.fields().names(), "duzina_m"))
+
+
+def _loop_metres(value, null):
+    """A loop's length as a slack total adds it: 0 for a blank one, None for one no number reads from (the slack
+    totals leave such a loop out, and say so)."""
+    if _is_blank(value, null):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slack_sums(index, slack_of):
+    """``{(cable layer id, cable fid): [metres, loops]}`` from one read of each slack layer of ``slack_of``,
+    ``{cable layer id: [its slack layers]}``.
+
+    Each loop counts toward the cables whose slack total counts it
+    (:meth:`fiberq.core.cable_links.CableIndex.slack_cables`), on a cable
+    layer whose slack layers it is in. Every loop counts: two loops that share
+    a FiberQ ID, as a QGIS paste leaves them, are two loops.
+    """
+    from qgis.core import NULL, QgsFeatureRequest
+
+    from .cable_links import link_fields
+
+    holding = {}
+    for cable_layer_id, slack_layers in slack_of.items():
+        for slack_layer in slack_layers:
+            holding.setdefault(slack_layer.id(), (slack_layer, set()))[1].add(cable_layer_id)
+    sums = {}
+    for slack_layer, cable_layer_ids in holding.values():
+        fields = link_fields(slack_layer)
+        length = _actual_field(slack_layer.fields().names(), "duzina_m")
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes([name for name in (fields.uuid, fields.layer_id, fields.fid, length) if name],
+                                      slack_layer.fields())
+        for feat in slack_layer.getFeatures(request):
+            metres = _loop_metres(feat.attribute(length), NULL)
+            if metres is None:
+                continue
+            value = feat.attribute(fields.uuid) if fields.uuid else None
+            for cable in index.slack_cables(value, feat.attribute(fields.layer_id), feat.attribute(fields.fid),
+                                            slack_layer):
+                if cable[0] in cable_layer_ids:
+                    found = sums.setdefault(cable, [0.0, 0])
+                    found[0] += metres
+                    found[1] += 1
+    return sums
+
+
+def _check_slack_totals(ctx):
+    """A cable's stored slack total should be the sum of the slack loops that name it.
+
+    The loops are counted as FiberQ's slack totals count them
+    (:mod:`fiberq.core.cable_links`): those of the cable layer's slack layers
+    (:func:`~fiberq.core.cable_links.slack_layers_of`), found without making
+    one, each toward the cable it names, by its Cable FiberQ UUID first. A
+    cable layer with no slack layer, or with one the slack totals cannot sum,
+    is skipped, and the run adds no layer and no column. A cable whose FiberQ
+    ID another cable holds too is B4's finding, and a loop whose cable cannot
+    be named is B1's. Only a finding's cable is read with its geometry.
+    """
+    from qgis.core import NULL, QgsFeatureRequest
+
+    from .cable_links import is_cable_layer, slack_layers_of, slack_total_field
+
+    cfg = ctx.config
+    slack_of = {}
+    cable_layers = []
+    for layer in ctx.layers_for(*_CABLE_LAYERS):
+        if not is_cable_layer(layer) or not slack_total_field(layer):
+            continue
+        slack_layers = slack_layers_of(ctx.project, layer)
+        if slack_layers and all(_summable(slack_layer) for slack_layer in slack_layers):
+            slack_of[layer.id()] = slack_layers
+            cable_layers.append(layer)
+    if not slack_of:
+        return
+    index = _cable_index(ctx)
+    sums = _slack_sums(index, slack_of)
+    shared = index.shared_cables()
+    for layer in cable_layers:
+        field = slack_total_field(layer)
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes([field], layer.fields())
+        for feat in layer.getFeatures(request):
+            if (layer.id(), feat.id()) in shared:
+                continue  # B4's finding
+            metres, loops = sums.get((layer.id(), feat.id()), (0.0, 0))
+            raw = feat.attribute(field)
+            stored = _as_number(raw, NULL)
+            if _is_blank(raw, NULL):
+                if not loops:
+                    continue
+                src = QT_TRANSLATE_NOOP(
+                    'ValidationRules',
+                    "{field} is empty but should equal the {count} slack loop(s) that name this cable ({expected})")
+            elif stored is None or _disagrees(stored, metres, cfg):
+                src = QT_TRANSLATE_NOOP(
+                    'ValidationRules',
+                    "{field} ({stored}) should equal the {count} slack loop(s) that name this cable ({expected})")
+            else:
+                continue
+            hint = QT_TRANSLATE_NOOP(
+                'ValidationRules',
+                "FiberQ totals the cable again when one of its slack loops is added, deleted, given another length "
+                "or moved to another cable and the slack layer is saved, except in a project that uses transaction "
+                "groups. Or type the sum into {field}, and update total_len_m to match.")
+            cable = layer.getFeature(feat.id())
+            yield ValidationIssue(
+                rule_id="D4", severity=Severity.WARNING, category=_CAT_DOMAIN,
+                message=_safe_format(
+                    QCoreApplication.translate('ValidationRules', src), src,
+                    field=field, stored=_fmt(raw if stored is None else stored), count=loops,
+                    expected=_fmt(metres)),
+                layer_name=layer.name(), layer_id=layer.id(),
+                feature_id=feat.id(), fiberq_uuid=_uuid_of(cable),
+                where=_feature_xy(cable),
+                details={"field": field, "stored": stored, "expected": metres, "loops": loops},
+                fix_hint=_safe_format(QCoreApplication.translate('ValidationRules', hint), hint, field=field),
+            )
+
+
+# ---------------------------------------------------------------------------
 # E1 -- CRS consistency
 # ---------------------------------------------------------------------------
 
@@ -1350,6 +1484,14 @@ RULES = [
         default_severity=Severity.WARNING,
         check=_check_length_coherence,
         applies_to=tuple(_STORED_LENGTH_FIELD),
+    ),
+    ValidationRule(
+        id="D4",
+        title=QT_TRANSLATE_NOOP('ValidationRules', "Cable slack totals agree with their slack loops"),
+        category=_CAT_DOMAIN,
+        default_severity=Severity.WARNING,
+        check=_check_slack_totals,
+        applies_to=_CABLE_LAYERS,
     ),
     ValidationRule(
         id="E1",

@@ -18,13 +18,13 @@ generated — see [Regenerating](#regenerating).
 
 1. Open `demo_project.qgz` in QGIS with the FiberQ plugin installed.
 2. **Plugins → FiberQ → Validate project**.
-3. You should see **4 errors, 9 warnings and 1 info** — matching
+3. You should see **4 errors, 10 warnings and 1 info** — matching
    [`demo-validation.html`](demo-validation.html).
 4. Double-click any row to jump to it on the map.
 5. **Export report…** to write your own copy.
 
 Then try **Plugins → FiberQ → Recalculate lengths…** and validate again: the D3
-finding disappears and the warning count drops to 8.
+finding disappears and the warning count drops to 9.
 
 ## The example bundle
 
@@ -70,7 +70,7 @@ really uses, and it is where the length rules have something to say.
 
 ## The planted faults
 
-Twelve of the fourteen rules fire, each from exactly one planted fault. Nothing
+Thirteen of the fifteen rules fire, each from exactly one planted fault. Nothing
 else fires — that is asserted by `tests/test_sample_report.py`, so a rule that
 starts reporting something new here fails the build rather than quietly changing
 the published sample.
@@ -88,6 +88,7 @@ the published sample.
 | **D1** | Warning | `UC-2` is in state `Someday`, which is not a permitted value. |
 | **D2** | Warning | `AC-2` claims 9999 fibres. |
 | **D3** | Warning | Route `R-3` stores 210 m against a real ground length of ~145 m. |
+| **D4** | Warning | Underground cable `UC-1` stores a slack of 0 m while its slack loops `SL-1` and `SL-3` add up to 30 m. |
 | **A2** | Info | Aerial cable `AC-3` starts 7 map units (about 5 m on the ground) from the third pole: outside the 5-unit tolerance (about 3.6 m here), close enough that it was plainly meant to connect. A2 refines A1 rather than replacing it, so that endpoint appears in both. |
 
 **Two rules are not demonstrated here, and cannot be.** Each needs the project

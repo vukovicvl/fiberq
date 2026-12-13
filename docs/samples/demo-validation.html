@@ -64,16 +64,16 @@ footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #e6e6e6;
 <p class="verdict fail">Errors found — not ready to hand over</p>
 <div class="cards">
 <div class="card"><span class="n">4</span><span class="k">Errors</span></div>
-<div class="card"><span class="n">9</span><span class="k">Warnings</span></div>
+<div class="card"><span class="n">10</span><span class="k">Warnings</span></div>
 <div class="card"><span class="n">1</span><span class="k">Info</span></div>
-<div class="card"><span class="n">14</span><span class="k">Total</span></div>
+<div class="card"><span class="n">15</span><span class="k">Total</span></div>
 </div>
 <h2>Run</h2><div class="meta"><dl>
 <dt>Coordinate system</dt><dd>EPSG:3857</dd>
 <dt>Schema version</dt><dd>1.0</dd>
-<dt>Plugin version</dt><dd>1.5.0</dd>
+<dt>Plugin version</dt><dd>1.7.0</dd>
 <dt>Run at</dt><dd>2026-07-30T22:00:00</dd>
-<dt>Rules run</dt><dd>14</dd>
+<dt>Rules run</dt><dd>15</dd>
 </dl></div>
 <h2>Issues</h2>
 <div class="scroll"><table><thead><tr>
@@ -96,13 +96,14 @@ footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #e6e6e6;
 <tr><td class="sev" style="color:#c88c1e">Warning</td><td class="rule">D1</td><td>Underground cables</td><td class="num">2</td><td>Field stanje_kabla: value Someday is not one of the allowed values (Existing, Planned, Postojeće, Projektovano, U izgradnji, Under construction)</td></tr>
 <tr><td class="sev" style="color:#c88c1e">Warning</td><td class="rule">D2</td><td>Aerial cables</td><td class="num">1</td><td>Field broj_vlakana: 9999 is out of range (expected &gt; 0 and &lt;= 1152)</td></tr>
 <tr><td class="sev" style="color:#c88c1e">Warning</td><td class="rule">D3</td><td>Route</td><td class="num">3</td><td>Stored duzina (210) does not match the drawn geometry (144.61)</td></tr>
+<tr><td class="sev" style="color:#c88c1e">Warning</td><td class="rule">D4</td><td>Underground cables</td><td class="num">1</td><td>slack_m (0) should equal the 2 slack loop(s) that name this cable (30)<span class="hint">FiberQ totals the cable again when one of its slack loops is added, deleted, given another length or moved to another cable and the slack layer is saved, except in a project that uses transaction groups. Or type the sum into slack_m, and update total_len_m to match.</span></td></tr>
 <tr><td class="sev" style="color:#5a8cc8">Info</td><td class="rule">A2</td><td>Aerial cables</td><td class="num">2</td><td>Cable endpoint is 7 from Poles -- just outside the 5 snapping tolerance; it probably should connect</td></tr>
 </tbody></table></div>
 <h2>Issues by layer</h2><div class="scroll"><table><thead><tr><th>Layer</th><th>Issues</th></tr></thead><tbody>
 <tr><td>Aerial cables</td><td class="num">5</td></tr>
 <tr><td>Poles</td><td class="num">3</td></tr>
+<tr><td>Underground cables</td><td class="num">3</td></tr>
 <tr><td>Optical slack</td><td class="num">2</td></tr>
-<tr><td>Underground cables</td><td class="num">2</td></tr>
 <tr><td>Fiber break</td><td class="num">1</td></tr>
 <tr><td>Route</td><td class="num">1</td></tr>
 </tbody></table></div>

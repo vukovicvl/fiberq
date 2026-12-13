@@ -1,7 +1,7 @@
 # FiberQ validation rules
 
 FiberQ can audit a fibre design before it leaves your desk. **Plugins → FiberQ →
-Validate project** runs fourteen rules over the project and lists what it finds in
+Validate project** runs fifteen rules over the project and lists what it finds in
 a dockable panel; from there you can jump to any issue on the map or export the
 whole run as HTML, JSON or CSV.
 
@@ -314,6 +314,46 @@ the ellipsoid the CRS itself names — so D3 works in a geographic CRS too. Only
 CRS that names no ellipsoid at all is skipped, and D3 says so rather than
 comparing metres to map units.
 
+### D4 — Cable slack totals agree with their slack loops
+**Warning · Aerial cables, Underground cables**
+
+From FiberQ 1.8.0. The slack a cable stores (`slack_m`, or `slack` or `slacks_m`
+on an older layer) is the sum of the lengths of the slack loops that name it,
+within the same tolerance as D3. It is part of the cable you order: `total_len_m`
+is the laid length plus the slack, and the bill of materials adds it up.
+
+The loops are counted as FiberQ's own slack totals count them, so a total FiberQ
+has just written is one D4 reads as right. They are the loops in the slack layers
+stored with the cable layer (in the same GeoPackage, say) and in the layer the
+slack tools place loops in; a copy of the slack layer in another data source,
+such as the Preview Map's, is not counted beside the one stored with the cables.
+Each loop counts toward the cable its Cable FiberQ UUID names, or, when it has
+none, the cable its `cable_layer_id` + `cable_fid` name. Every loop counts, two
+that share a FiberQ ID after a copy and paste included. For example: "slack_m (0)
+should equal the 2 slack loop(s) that name this cable (30)". An empty `slack_m` is
+fine on a cable no loop names; on one that loops name, D4 reports it as empty.
+
+D4 leaves alone what it cannot judge, and adds nothing to the project:
+
+- a project with no slack layer: there is nothing to sum, and none is made;
+- the cables of a layer whose slack layers lack a length column or the cable
+  reference columns, which FiberQ's slack totals do not sum either;
+- a cable whose FiberQ ID another cable holds too (B4), unless that other cable
+  is a copy in a second data source under the same FiberQ name, as the Preview
+  Map's database copy is;
+- a loop whose cable reference does not resolve (B1).
+
+**Typical causes:** a loop added, deleted, measured again or moved to another
+cable with QGIS's own tools in a FiberQ older than 1.8.0, or in a project that
+uses transaction groups (Project Properties → Data Sources); a slack typed by
+hand; a project assembled from parts.
+
+**What to do:** FiberQ totals the cable again when one of its slack loops is
+added, deleted, given another length or moved to another cable and the slack
+layer is saved, except in a project that uses transaction groups. Or type the sum
+into `slack_m`, and update `total_len_m` to match. **Recalculate lengths** never
+changes slack.
+
 ---
 
 ## E — Coordinate systems and geometry health
@@ -391,7 +431,7 @@ project validates it the same way. A project that has none uses the defaults:
 | Setting | Default | Meaning |
 |---|---|---|
 | `tol` | `5.0` | snap tolerance, in map units, for the A-rules and B3 |
-| `length_rel_tol` | `0.01` | a stored length agrees with the geometry within this fraction of it (D3, and **Recalculate lengths**)… |
+| `length_rel_tol` | `0.01` | a stored length agrees with the geometry within this fraction of it (D3, and **Recalculate lengths**), and a cable's slack total with its loops (D4)… |
 | `length_abs_tol` | `0.5` | …or within this many metres, whichever is larger |
 | `disabled_rules` | none | rule ids that do not run; the panel names them under its summary, as "Skipped by this project's settings: A2, B2", and a report lists them as **Rules skipped** (HTML) or `run.rules_skipped` (JSON) |
 | `severity_overrides` | none | rule id → `error`, `warning` or `info`, for every issue that rule reports |

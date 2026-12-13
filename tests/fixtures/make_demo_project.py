@@ -13,7 +13,7 @@ and the .qgz differ), and GeoPackage stamps ``gpkg_contents.last_change``. Neith
 is content; ``tests/test_sample_report.py`` compares rules, severities and issue
 order rather than bytes.
 
-The network is deliberately imperfect. Twelve of the fourteen validation rules are
+The network is deliberately imperfect. Thirteen of the fifteen validation rules are
 meant to fire, each from exactly one planted fault, so the sample report shows
 what a real audit looks like instead of an empty table. See ``FAULTS`` below for
 the catalogue; ``docs/samples/README.md`` repeats it for readers of the report.
@@ -67,6 +67,7 @@ FAULTS = {
     "D1": "Underground cable 'UC-2' is in state 'Someday', not a permitted value.",
     "D2": "Aerial cable 'AC-2' claims 9999 fibres.",
     "D3": "Route 'R-3' stores 210.0 m against a real ground length of ~145 m.",
+    "D4": "Underground cable 'UC-1' stores slack_m 0 while its slack loops SL-1 and SL-3 add up to 30 m.",
     "E2": "The fifth pole has no geometry, as an attribute-table edit leaves it.",
 }
 

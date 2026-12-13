@@ -14,7 +14,7 @@ Some topics have their own guides, which this one links instead of repeating:
 
 - [Project versioning guide](project-versioning-guide.md): how FiberQ upgrades projects made with
   older versions, and the permanent identity every feature gets.
-- [Validation guide](validation-guide.md) and [validation rules](validation-rules.md): the fourteen
+- [Validation guide](validation-guide.md) and [validation rules](validation-rules.md): the fifteen
   checks, the results panel and the report.
 - [Interchange guide](interchange-guide.md): moving a design to another tool and back.
 - [Schema reference](schema.md): every FiberQ layer and field.
@@ -801,13 +801,13 @@ lay a cable.
 
 ## 5. Checking the design: Validate project
 
-**Validate project** (on the FiberQ Toolbar and in **Plugins → FiberQ**) runs fourteen checks over
-the whole project: topology, references between features, feature identity, required attributes,
-allowed values, length coherence, coordinate systems and geometry health. It only reads your
-project, so it is safe to run at any time.
+**Validate project** (on the FiberQ Toolbar and in **Plugins → FiberQ**) runs fifteen checks
+(fourteen before FiberQ 1.8.0) over the whole project: topology, references between features,
+feature identity, required attributes, allowed values, length coherence, coordinate systems and
+geometry health. It only reads your project, so it is safe to run at any time.
 
 1. Click **Validate project**. The **FiberQ validation** panel opens on the right, and the message bar
-   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no issues (14 rules,
+   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no issues (15 rules,
    5 layers)."
 2. Each row is one finding: Severity, Rule, Layer, Feature and Message. Filter by severity, layer or
    rule. Double-click a row to centre the map on the finding.
@@ -815,7 +815,7 @@ project, so it is safe to run at any time.
 4. **Export report…** saves the result as HTML (for a hand-over), JSON (for tools) or CSV (for
    spreadsheets).
 
-![The FiberQ validation panel after validating the demo project: 4 errors, 9 warnings and 1 info](images/validation-demo.png)
+![The FiberQ validation panel after validating the demo project: 4 errors, 10 warnings and 1 info](images/validation-demo.png)
 
 The [demo project](samples/README.md) has faults planted on purpose; validating it gives the panel
 above.
@@ -1009,7 +1009,7 @@ From Locator to the end of the toolbar:
 | Branch info | What passes a point | 4.15 |
 | Show shortcuts | Out of date in 1.7.0; use the buttons | 9 |
 | BOM report (XLSX/CSV) | Bill of materials | 6.1 |
-| Validate project | The fourteen checks | 5 |
+| Validate project | The fifteen checks | 5 |
 | Settings | FiberQ's settings | 2.4 |
 | Change element type | Turns an element into another type | 4.7 |
 | Move elements | Moves one feature | 4.7 |

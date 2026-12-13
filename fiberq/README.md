@@ -74,11 +74,11 @@ and the [specification](https://github.com/vukovicvl/fiberq/blob/main/docs/inter
 
 ## What's New in v1.4.0 — Project Validation
 
-**Validate project** runs fourteen checks over the whole design and lists what it
-finds in a dockable panel — filter by severity, layer or rule, and double-click any
-issue to jump straight to it on the map.
+**Validate project** runs fifteen checks (fourteen before FiberQ 1.8.0) over the
+whole design and lists what it finds in a dockable panel — filter by severity,
+layer or rule, and double-click any issue to jump straight to it on the map.
 
-- **Fourteen rules** — topology and connectivity, referential integrity, feature
+- **Fifteen rules** — topology and connectivity, referential integrity, feature
   identity, required attributes, value domains, length coherence, CRS consistency
   and geometry health. Every rule is documented in
   [docs/validation-rules.md](https://github.com/vukovicvl/fiberq/blob/main/docs/validation-rules.md),
@@ -216,7 +216,7 @@ fiberq/
 - Relations management
 - Fiber break tracking
 - Infrastructure cut tools
-- Validate project (fourteen checks) and Recalculate lengths
+- Validate project (fifteen checks) and Recalculate lengths
 - Export and import interchange bundles (an open format)
 
 ### Productivity Features (v1.2)

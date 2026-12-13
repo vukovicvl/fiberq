@@ -414,7 +414,7 @@ class FiberQPlugin:
                 '%n rule(s) failed to run; the rules that did found no issues',
                 '', len(result.rule_errors)))
         else:
-            # Name the scope: "no issues" from fourteen rules and "no issues"
+            # Name the scope: "no issues" from fifteen rules and "no issues"
             # from a project the rules found nothing to check in read alike.
             src = QT_TRANSLATE_NOOP(
                 'FiberQPlugin', 'Validation found no issues ({rules} rules, {layers} layers).')

@@ -35,7 +35,7 @@ from ..i18n import safe_format
 # write to the modern name on such a layer raises KeyError rather than missing
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
-from .cable_links import CableIndex, link_fields, rows_of_cable, slack_layers_of, write_link
+from .cable_links import CableIndex, link_fields, rows_of_cable, slack_layers_of, slack_total_field, write_link
 from .layer_manager import find_slack_layer
 from .link_sync import fiberq_retotals, note_retotalled
 # Phase 5.2: Logging
@@ -326,9 +326,7 @@ class SlackManager:
         slack = self._slack_total(slack_layers, cable_layer, cable_f, errors,
                                   excluding, pick.id() if pick is not None else None)
 
-        fld_slack = next(
-            (name for name in ("slack_m", "slack", "slacks_m")
-             if cable_layer.fields().indexOf(name) != -1), None)
+        fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         if fld_slack is None and not has_total:
             return False
@@ -421,8 +419,7 @@ class SlackManager:
         slack_layers = slack_layers_of(QgsProject.instance(), cable_layer)
         if not slack_layers or not self._can_total(slack_layers, held):
             return None
-        fld_slack = next((name for name in ("slack_m", "slack", "slacks_m")
-                          if cable_layer.fields().indexOf(name) != -1), None)
+        fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         if fld_slack is None and not has_total:
             return 0
@@ -824,8 +821,7 @@ class SlackManager:
         slack_layers = slack_layers_of(QgsProject.instance(), cable_layer)
         if not slack_layers or not self._can_total(slack_layers, held):
             return False
-        fld_slack = next((name for name in ("slack_m", "slack", "slacks_m")
-                          if cable_layer.fields().indexOf(name) != -1), None)
+        fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         opened = False
         updated = False

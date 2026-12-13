@@ -82,7 +82,7 @@ PICTURES = (
 BAND = 120
 
 #: What validating docs/samples/demo_project.qgz finds, as docs/samples/README.md says.
-DEMO_COUNTS = {"error": 4, "warning": 9, "info": 1}
+DEMO_COUNTS = {"error": 4, "warning": 10, "info": 1}
 
 #: The checks of the start, in the order it records them.
 IDS = (
@@ -526,7 +526,7 @@ def validate(r):
            counts=found.counts_by_severity() if found is not None else None, message_bar=bar_text(r))
     r.check("ran", [], found.rule_errors if found is not None else ["no validation result"],
             what="every rule ran (the result's rule errors), within 10 s")
-    r.check("message", "Validation found no issues (14 rules, 6 layers).", bar_text(r),
+    r.check("message", "Validation found no issues (15 rules, 6 layers).", bar_text(r),
             what="the headline on the message bar, as step 9 of the quickstart quotes it")
     panel = getattr(plugin, "_validation_panel", None)
     r.check("panel_shown", True, panel is not None and panel.isVisible(), what="the FiberQ validation panel is shown")

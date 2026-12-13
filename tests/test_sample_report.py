@@ -77,7 +77,7 @@ def test_every_registered_rule_actually_runs(demo):
 
 def test_the_headline_numbers_are_what_the_docs_promise(demo):
     counts = demo.counts_by_severity()
-    assert (counts["error"], counts["warning"], counts["info"]) == (4, 9, 1)
+    assert (counts["error"], counts["warning"], counts["info"]) == (4, 10, 1)
 
 
 def test_the_demo_demonstrates_every_rule_it_can(demo):

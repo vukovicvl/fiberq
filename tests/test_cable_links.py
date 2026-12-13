@@ -9,7 +9,7 @@ loop. From FiberQ 1.8.0 a loop and a break also keep the cable's FiberQ ID, in t
 FiberQ UUID") that a project open adds to GeoPackage and memory layers (``core/cable_links.py``). Place slack,
 Generate and the fibre break tool write it where it names the cable alone; the save keeps a row's two references
 together (``core/link_sync.py``, a hook of the commit dispatcher); and the slack totals, Validate's B1-B3 and the
-bundle export and import follow the ID first.
+bundle export and import follow the ID first. Validate's D4 counts the loops the slack totals count.
 
 Nothing is guessed. An ID no cable holds, or more than one does, leaves the row as it is, for B1 and B2 to report;
 and a copy of the cables in another data source, such as the Preview Map's, does not count against the cables of
@@ -586,6 +586,134 @@ def test_loops_in_a_slack_layer_of_another_geopackage_are_counted(instance, tmp_
             (_point(100.0), _loop(cables.id(), 1, None, 30.0, "s-2"))])
     _open(instance, b, "Optical_slack", "Optical slack")
     assert _recompute(cables, 1) == (50.0, [])
+
+
+# ---------------------------------------------------------------------------
+# Validate's rule D4: the loops the slack totals count, toward the same cables
+# ---------------------------------------------------------------------------
+
+#: D4's message for a stored total its loops disagree with.
+D4_DIFFERS = "slack_m ({stored}) should equal the {count} slack loop(s) that name this cable ({expected})"
+
+
+def _d4(project):
+    """Validate's rule D4: ``[(layer id, fid, message)]``, sorted. Validate adds no layer to the project
+    (asserted)."""
+    from fiberq.core import validation_manager as vm
+    from fiberq.core import validation_rules as vr
+
+    rules = [rule for rule in vr.RULES if rule.id == "D4"]
+    assert rules, "Validate has no rule D4"
+    layers = sorted(project.mapLayers())
+    result = vm.run_validation(project, rules=rules)
+    assert not result.rule_errors, result.rule_errors
+    assert sorted(project.mapLayers()) == layers, "Validate added a layer"
+    return sorted((issue.layer_id, issue.feature_id, issue.message) for issue in result.issues)
+
+
+def test_d4_reads_a_loop_in_fiberq_s_memory_slack_layer_beside_geopackage_cables(instance, tmp_path):
+    """GeoPackage cables and no slack layer: Place slack makes FiberQ's memory "Optical slacks" and the total
+    counts its loop. Validate counts it too, and adds no layer (new API; mutant: the slack layers of the cable's
+    own data source only, while the project has a slack layer, which reads a total of 0)."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.slack_manager import SlackManager
+
+    cables = _cables(instance, str(tmp_path / "a.gpkg"))
+    _place_slack(cables, 1, manager=SlackManager(FakeIface()))
+    assert _recompute(cables, 1) == (20.0, []), "premise: the slack total counts the loop"
+    assert len(instance.mapLayers()) == 2
+    assert _d4(instance) == []
+
+
+def test_d4_reads_loops_in_a_slack_layer_of_another_geopackage(instance, tmp_path):
+    """The slack layer in a GeoPackage of its own, the only one in the project: the total and Validate both
+    count its loops (new API; mutant: the slack layers of the cable's own data source only)."""
+    cables = _cables(instance, str(tmp_path / "a.gpkg"))
+    b = str(tmp_path / "b.gpkg")
+    _table(b, "Optical_slack", "Point", SLACK_FIELDS,
+           [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+            (_point(100.0), _loop(cables.id(), 1, None, 30.0, "s-2"))])
+    _open(instance, b, "Optical_slack", "Optical slack")
+    assert _d4(instance) == [(cables.id(), 1, D4_DIFFERS.format(stored="0", count=2, expected="50"))]
+    assert _recompute(cables, 1) == (50.0, [])
+    assert _d4(instance) == []
+
+
+def test_d4_does_not_count_a_namesake_copy_of_the_slack_layer(instance, tmp_path):
+    """A copy of the slack layer in another data source, holding the same loops: the total counts each loop
+    once, from the cable's own data source, and Validate does too (new API; mutant: every slack layer of the
+    project summed, which reads 100 m)."""
+    a, b = str(tmp_path / "a.gpkg"), str(tmp_path / "copy.gpkg")
+    cables = _cables(instance, a)
+    rows = [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+            (_point(100.0), _loop(cables.id(), 1, "u-c1", 30.0, "s-2"))]
+    _table(a, "Opticke_rezerve", "Point", SLACK_FIELDS, rows)
+    _table(b, "Optical_slacks", "Point", SLACK_FIELDS, rows)
+    _open(instance, a, "Opticke_rezerve", "Opticke_rezerve")
+    _open(instance, b, "Optical_slacks", "Optical slacks")
+    assert _recompute(cables, 1) == (50.0, [])
+    assert _d4(instance) == []
+
+
+def test_d4_checks_a_cable_beside_a_namesake_copy_of_its_layer(instance, tmp_path):
+    """A copy of the cables in another data source holds every FiberQ ID, as the Preview Map's does. That does
+    not make the ID of the cable a loop names shared: D4 still finds its stale total, and reads the copy's cable,
+    which no loop names, as right at 0 m (new API; mutant: every cable holding the ID counted, copies too, which
+    leaves the cable unchecked)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+    _cables(instance, str(tmp_path / "copy.gpkg"))
+    assert _d4(instance) == [(cables.id(), 1, D4_DIFFERS.format(stored="0", count=1, expected="20"))]
+
+
+def test_d4_is_silent_once_fiberq_has_totalled_every_cable(instance, tmp_path):
+    """Loops of every kind in one GeoPackage: one whose Cable FiberQ UUID and stale pair name two cables, one
+    named by its pair alone, one whose ID no cable holds, two pasted loops sharing their own FiberQ ID, one
+    whose pair names no feature, one with no pair, and one on a cable whose ID another cable holds. Validate
+    finds the totals FiberQ has not written yet, and once FiberQ has totalled each cable it finds none: both
+    count the same loops toward the same cables (new API; mutants: the pair alone; loops counted once by their
+    own FiberQ ID)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a, rows=(("C-1", "u-c1", 0.0), ("C-2", "u-c2", 100.0), ("C-3", "u-c3", 200.0),
+                                        ("C-4", "u-dup", 300.0), ("C-5", "u-dup", 400.0)))
+    layer_id = cables.id()
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [
+        (_point(0.0), _loop(layer_id, 2, "u-c1", 20.0, "s-1")),
+        (_point(5.0), _loop(layer_id, 1, None, 5.0, "s-2")),
+        (_point(10.0), _loop(layer_id, 2, "u-c2", 7.0, "s-3")),
+        (_point(15.0), _loop(layer_id, 2, "u-gone", 11.0, "s-4")),
+        (_point(20.0), _loop(layer_id, 3, "u-c3", 15.0, "s-5")),
+        (_point(25.0), _loop(layer_id, 3, "u-c3", 15.0, "s-5")),
+        (_point(30.0), _loop(layer_id, 99, "u-c3", 4.0, "s-6")),
+        (_point(35.0), _loop(None, None, "u-c2", 3.0, "s-7")),
+        (_point(40.0), _loop(layer_id, 4, "u-dup", 9.0, "s-8"))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+
+    assert _d4(instance) == [(layer_id, 1, D4_DIFFERS.format(stored="0", count=2, expected="25")),
+                             (layer_id, 2, D4_DIFFERS.format(stored="0", count=2, expected="10")),
+                             (layer_id, 3, D4_DIFFERS.format(stored="0", count=3, expected="34"))]
+    totals = [_recompute(cables, fid) for fid in (1, 2, 3, 4, 5)]
+    assert totals == [(25.0, []), (10.0, []), (34.0, []), (9.0, []), (0.0, [])]
+    assert _d4(instance) == []
+
+
+def test_d4_counts_a_loop_toward_both_cables_its_id_and_pair_name_across_a_namesake_copy(instance, tmp_path):
+    """A loop beside the cables whose Cable FiberQ UUID names the cable there, and whose pair names that cable's
+    namesake copy in another GeoPackage: the slack totals count it toward both, and so does Validate, so it is
+    silent once both are totalled (new API; mutant: the loop counted only toward the cable its ID names)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    copy = _cables(instance, str(tmp_path / "copy.gpkg"))
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(copy.id(), 1, "u-c1", 20.0))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+
+    stale = D4_DIFFERS.format(stored="0", count=1, expected="20")
+    assert _d4(instance) == sorted([(cables.id(), 1, stale), (copy.id(), 1, stale)])
+    assert (_recompute(cables, 1), _recompute(copy, 1)) == ((20.0, []), (20.0, []))
+    assert _d4(instance) == []
 
 
 # ---------------------------------------------------------------------------

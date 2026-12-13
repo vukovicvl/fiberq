@@ -5,10 +5,11 @@ For rule-by-rule detail, see the [validation rules reference](validation-rules.m
 For the field-by-field data model, see the [schema reference](schema.md).
 
 FiberQ 1.4.0 lets you **audit a fibre design before it leaves your desk**. One
-command runs fourteen checks over the whole project — topology, referential
-integrity, feature identity, required attributes, value domains, length
-coherence, coordinate systems and geometry health — and lists what it finds in a
-dockable panel you can filter, click through, and export as a report.
+command runs fifteen checks (fourteen before FiberQ 1.8.0) over the whole
+project — topology, referential integrity, feature identity, required
+attributes, value domains, length coherence, coordinate systems and geometry
+health — and lists what it finds in a dockable panel you can filter, click
+through, and export as a report.
 
 It also fixes how FiberQ measures. Routes and cables used to store their length
 in **map units**; they now store **true ground metres**, and a repair command
@@ -29,16 +30,16 @@ The **FiberQ validation** panel opens with the results, and the QGIS message bar
 gives you the headline:
 
 ```
-FiberQ: 4 error(s), 9 warning(s), 1 info
+FiberQ: 4 error(s), 10 warning(s), 1 info
 ```
 
 A clean project says so, and says what it looked at:
 
 ```
-FiberQ: Validation found no issues (14 rules, 15 layers).
+FiberQ: Validation found no issues (15 rules, 15 layers).
 ```
 
-That second half matters. "No issues" from fourteen rules across fifteen layers
+That second half matters. "No issues" from fifteen rules across fifteen layers
 and "no issues" because there was nothing to check read identically otherwise —
 and only one of them is good news.
 
@@ -80,7 +81,7 @@ Rule ids (`A1`, `D3`, …) are **stable and untranslated** everywhere — panel,
 exports, this document — so you can filter on them, quote them in a ticket, and
 have them mean the same thing in every language.
 
-## 3. The fourteen rules
+## 3. The fifteen rules
 
 Full detail, including causes and what to do about each finding, is in the
 [validation rules reference](validation-rules.md). At a glance:
@@ -99,6 +100,7 @@ Full detail, including causes and what to do about each finding, is in the
 | **D** | D1 | Warning | Values come from the allowed domain |
 | *Attributes* | D2 | Warning | Numbers are physically plausible |
 | | D3 | Warning | Stored lengths agree with the drawn geometry |
+| | D4 | Warning | A cable's stored slack is the sum of the slack loops that name it |
 | **E** | E1 | Warning | The project has a CRS, and layers share it |
 | *Geometry* | E2 | Error / Warning | Geometry present and non-empty (Error); lines and polygons well formed (Warning) |
 
@@ -210,16 +212,16 @@ tools can key on them; only the prose is translated. The JSON carries a
 ## 6. Try it on the demo project
 
 The repository ships a small, deliberately imperfect design in
-[`docs/samples/`](samples/) — twelve of the fourteen rules fire, each from exactly
+[`docs/samples/`](samples/) — thirteen of the fifteen rules fire, each from exactly
 one planted fault, alongside the report it produces.
 
 1. Open `docs/samples/demo_project.qgz`.
 2. **Plugins → FiberQ → Validate project**.
-3. You should see **4 errors, 9 warnings and 1 info**, matching the committed
+3. You should see **4 errors, 10 warnings and 1 info**, matching the committed
    `demo-validation.html`.
 4. Double-click a row to jump to it.
 5. **Plugins → FiberQ → Recalculate lengths…**, then validate again: the D3
-   finding goes away and the warning count drops to 8.
+   finding goes away and the warning count drops to 9.
 
 The data is synthetic — invented coordinates in an empty stretch of the Adriatic,
 at a European latitude so the Web Mercator scale factor is realistic. No real
