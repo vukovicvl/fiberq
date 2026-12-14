@@ -97,10 +97,15 @@ class CutPlan:
 
 
 def _closest(geometry, point):
-    """``(distance, closest point, the number of the vertex after it)`` on ``geometry``, or None."""
+    """``(distance, closest point, the number of the vertex after it)`` on ``geometry``, or None.
+
+    The search takes no segment as touching the point unless it does: QGIS's
+    default counts every segment within 1e-4 map units as at distance 0, which
+    in degrees is about 11 m north-south, so the first of two lines or parts
+    that close was taken whichever was nearer."""
     if geometry is None or geometry.isNull() or geometry.isEmpty():
         return None
-    squared, closest, after, _left = geometry.closestSegmentWithContext(QgsPointXY(point))
+    squared, closest, after, _left = geometry.closestSegmentWithContext(QgsPointXY(point), 0.0)
     if squared < 0 or after < 0:
         return None
     return math.sqrt(squared), QgsPointXY(closest), after

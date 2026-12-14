@@ -194,6 +194,31 @@ def _ground(layer, feature, project):
 
 
 # ---------------------------------------------------------------------------
+# The line a click finds
+# ---------------------------------------------------------------------------
+
+def test_in_degrees_a_click_finds_the_nearer_of_two_cables_2_m_apart(instance, tool, monkeypatch):
+    """Two cables along one street in EPSG:4326 at 44.81 N, 2 m apart, the farther one read first (fid 1): a click
+    0.5 m from the nearer one finds the nearer one, and the cross sits on it. QGIS's closest-segment search counts a
+    segment within 1e-4 map units as at distance 0 unless told otherwise, about 11 m north-south in degrees: both
+    cables were 0 from the click, and the one read first, the farther, was found and cut."""
+    instance.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    layer = QgsVectorLayer("LineString?crs=EPSG:4326&field=naziv:string", "Underground cables", "memory")
+    rows = [(QgsGeometry.fromPolylineXY([QgsPointXY(20.0, y), QgsPointXY(20.002, y)]), {"naziv": name})
+            for y, name in ((44.809982, "far"), (44.81, "near"))]
+    assert layer.dataProvider().addFeatures([_feature(layer, geometry, **attrs) for geometry, attrs in rows])[0]
+    instance.addMapLayer(layer)
+    monkeypatch.setattr(tool, "_map_tol", lambda: 0.0005)
+    assert layer.getFeature(1)["naziv"] == "far", "premise: the farther cable is read first"
+    found = tool._find_nearest_on_layers(QgsPointXY(20.001, 44.8100045))
+    assert found is not None
+    _layer, feature, point, distance = found
+    assert feature["naziv"] == "near", "the click found the cable 2.5 m away, not the one 0.5 m away"
+    assert (round(point.x(), 9), round(point.y(), 9)) == (20.001, 44.81)
+    assert distance == pytest.approx(0.0000045)
+
+
+# ---------------------------------------------------------------------------
 # The identity stays on the longer part
 # ---------------------------------------------------------------------------
 

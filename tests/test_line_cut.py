@@ -137,6 +137,26 @@ def test_the_preview_finds_the_nearest_point_over_every_part():
     assert line_cut.nearest_on(QgsGeometry(), QgsPointXY(0.0, 0.0), 2.0) is None
 
 
+#: Two parts of a cable in EPSG:4326 degrees at 44.81 N, along one street 2 m apart (1.8e-5 degrees north-south).
+TWO_PARTS_IN_DEGREES = "MultiLineString ((20 44.809982, 20.002 44.809982), (20 44.81, 20.002 44.81))"
+
+
+def test_in_degrees_the_part_clicked_is_cut_not_another_within_11_m():
+    """A click on the second of two parts 2 m apart cuts the second part, at the click, and keeps both; the cross
+    sits on it too. QGIS's closest-segment search counts a segment within 1e-4 map units as at distance 0 unless
+    told otherwise, about 11 m north-south in degrees, so the first part was taken: the cut fell on it, 2 m from
+    the click (mutant: the default epsilon)."""
+    plan = _plan(TWO_PARTS_IN_DEGREES, 20.0015, 44.81, tolerance=0.0005, wkb_type=_type("MultiLineString"))
+    assert isinstance(plan, line_cut.CutPlan), plan
+    assert _xy(plan.cut_point) == (20.0015, 44.81)
+    assert plan.first.constGet().numGeometries() == 2 and plan.second.constGet().numGeometries() == 1
+    assert _xy(QgsPointXY(plan.first.constGet().geometryN(0).endPoint())) == (20.002, 44.809982)
+    assert plan.first.length() + plan.second.length() == pytest.approx(0.004)
+    point, distance = line_cut.nearest_on(QgsGeometry.fromWkt(TWO_PARTS_IN_DEGREES), QgsPointXY(20.001, 44.8100045),
+                                          0.0005)
+    assert _xy(point) == (20.001, 44.81) and distance == pytest.approx(0.0000045)
+
+
 def test_a_point_counts_toward_the_half_it_is_nearer():
     """Slack loops are given to the half they are nearer; a tie stays with the half that keeps the feature (mutant:
     a tie goes to the new half)."""
