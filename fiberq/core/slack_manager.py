@@ -399,11 +399,14 @@ class SlackManager:
         stored ``slack_m`` and ``total_len_m`` already read them is left alone.
         The others are written per cable layer: into the session the user has
         open on it, unsaved and in one edit command, or else in one session of
-        this method's own, committed and restyled once. A layer that refuses
-        anything is put back as it was, and its cables are re-totalled one at a
-        time by :meth:`recompute_slack_for_cable`, which says what went wrong in
-        its own words, as Generate terminal slacks falls back. Nothing here
-        creates a slack layer or adds a column.
+        this method's own, committed once. A memory cable layer is then
+        restyled once, for the labels QGIS leaves stale on one; any other cable
+        layer keeps its style, and its labels read the new totals when it is
+        next drawn. A layer that refuses anything is put back as it was, and
+        its cables are re-totalled one at a time by
+        :meth:`recompute_slack_for_cable`, which says what went wrong in its
+        own words, as Generate terminal slacks falls back. Nothing here creates
+        a slack layer or adds a column.
         """
         project = QgsProject.instance()
         by_layer = {}
@@ -465,7 +468,9 @@ class SlackManager:
             if not all(cable_layer.updateFeature(cable_f) for cable_f in changed) or not cable_layer.commitChanges():
                 cable_layer.rollBack()
                 return None
-        if self._stylize_cable_layer_callback:
+        # The memory layer workaround of _total_slack_onto_cable only: any other layer's labels read the new
+        # total when it is drawn, and its style stays the one the user gave it.
+        if self._stylize_cable_layer_callback and cable_layer.providerType() == "memory":
             try:
                 self._stylize_cable_layer_callback(cable_layer)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:

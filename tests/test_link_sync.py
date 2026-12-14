@@ -28,7 +28,8 @@ import sqlite3
 
 import pytest
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
-                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+                       QgsLineSymbol, QgsPointXY, QgsProject, QgsSingleSymbolRenderer, QgsVectorFileWriter,
+                       QgsVectorLayer)
 from qgis.PyQt.QtWidgets import QMessageBox
 
 from support.child import run_driver
@@ -287,6 +288,62 @@ def test_a_loop_deleted_with_qgis_retotals_its_cable_at_the_save(network):
     assert network.on_disk("C-1") == _figures((40.0, C1 + 40.0))
     assert network.on_disk("C-2") == _figures((0.0, C2)), "the other cable is left alone"
     assert len(network.cable_commits) == 1
+
+
+def _restyled_as_the_plugin_does(plugin):
+    """The plugin's slack manager restyles a cable layer after it writes a slack total, as the plugin's constructor
+    sets it up."""
+    from fiberq.core.cable_manager import CableManager
+    from fiberq.core.style_manager import StyleManager
+
+    cable_manager = CableManager(plugin.iface, StyleManager(plugin.iface))
+    plugin.slack_manager.set_cable_style_callback(cable_manager.stylize_cable_layer)
+
+
+def _own_style(layer):
+    """A style of the user's own on ``layer``: a single red line, no labels."""
+    layer.setRenderer(QgsSingleSymbolRenderer(QgsLineSymbol.createSimple({"color": "255,0,0", "width": "1.3"})))
+    layer.setLabelsEnabled(False)
+
+
+def _style(layer):
+    """``(renderer class, its colour or None, labels on)`` of ``layer``."""
+    renderer = layer.renderer()
+    symbol = renderer.symbol() if isinstance(renderer, QgsSingleSymbolRenderer) else None
+    return (type(renderer).__name__, symbol.color().name() if symbol is not None else None, layer.labelsEnabled())
+
+
+def test_a_qgis_save_of_a_slack_edit_leaves_the_users_own_cable_style(hooked, network):
+    """The cable layer drawn with a style of the user's own, a single red line with no labels, and the plugin's
+    cable restyle set up as the plugin sets it: the 30 m loop deleted with QGIS and saved re-totals C-1 and leaves
+    the style as it was (before, every such save gave the layer FiberQ's own cable style and labels)."""
+    _restyled_as_the_plugin_does(hooked)
+    _own_style(network.cables)
+    assert network.slacks.startEditing()
+    _delete(network.slacks, network.loop("s-30"))
+    _save(network.slacks)
+
+    assert network.on_disk("C-1") == _figures((40.0, C1 + 40.0)), "premise: the save re-totals C-1"
+    assert _style(network.cables) == ("QgsSingleSymbolRenderer", "#ff0000", False)
+
+
+def test_a_qgis_save_of_a_slack_edit_still_restyles_a_memory_cable_layer(instance, hooked):
+    """The same in memory layers: the re-total of C-1 restyles the cable layer once after it, as FiberQ's own
+    slack commands restyle a memory layer for its labels, so the layer has FiberQ's cable style and labels."""
+    _restyled_as_the_plugin_does(hooked)
+    cables = _memory(instance, "Underground cables", "LineString", CABLE_FIELDS,
+                     [_cable("C-1", 0.0, C1, 70.0, "u-c1"), _cable("C-2", 500.0, C2, 0.0, "u-c2")])
+    slacks = _memory(instance, "Optical slacks", "Point", SLACK_FIELDS,
+                     [_loop(cables, 1, "u-c1", 40.0, "s-40"), _loop(cables, 1, "u-c1", 30.0, "s-30", x=C1)])
+    _own_style(cables)
+    (fid,) = [feature.id() for feature in slacks.getFeatures() if feature["fiberq_uuid"] == "s-30"]
+    assert slacks.startEditing()
+    _delete(slacks, fid)
+    _save(slacks)
+
+    (c1,) = [feature for feature in cables.getFeatures() if feature["naziv"] == "C-1"]
+    assert (c1["slack_m"], c1["total_len_m"]) == _figures((40.0, C1 + 40.0)), "premise: the save re-totals C-1"
+    assert _style(cables) == ("QgsCategorizedSymbolRenderer", None, True)
 
 
 def test_a_loop_measured_again_with_qgis_retotals_its_cable(network):
