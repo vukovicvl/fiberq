@@ -37,7 +37,7 @@ import bench_common as common  # noqa: E402
 
 #: Wall-clock ceiling for one harness subprocess. The suite has no timeout
 #: plugin, so without this a wedged worker would run until the CI job's own
-#: limit. Generous: the whole smoke pass is about 39 s on the 3.40 and 4.2 images.
+#: limit. Generous: the whole smoke pass is about 47 s on the 3.40 and 4.2 images.
 TIMEOUT_S = 900
 
 #: Cables for the three ``slack_generate`` rows. The benchmark measures 50; two
@@ -68,8 +68,8 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
 
     Marked slow for the sake of ``-m 'not slow'``, which is a developer's
     shortcut and not a CI setting: the suite runs plain ``pytest``, so this does
-    run on both images. It is about 39 s of them (3.40 and 4.2 images), which is
-    what one pass over 55 scenarios costs; ``--k 2`` is what keeps the slack
+    run on both images. It is about 47 s of them (3.40 and 4.2 images), which is
+    what one pass over 61 scenarios costs; ``--k 2`` is what keeps the slack
     rows short.
     """
     from bench_scenarios import REGISTRY
@@ -117,6 +117,23 @@ def test_every_scenario_runs_once_on_the_xs_dataset(city_xs_dataset, tmp_path):
     assert report["counts"]["errors"] == 0
     assert report["status"] == "ok"
     assert code == 0, output[-4000:]
+
+
+def test_the_controls_are_the_four_rows_fairness_rule_10_names():
+    """Fairness rule 10: ``save_gpkg``, ``bom_open``, ``branch_offset`` and ``plan_recalculation`` are the noise
+    controls. ``run_validation`` and ``project_open`` were controls too, until FiberQ 1.8.0 changed what they run;
+    they are measured rows since. Read from the scenarios' own decorators, so that no QGIS is needed."""
+    import ast
+
+    controls = []
+    for node in ast.walk(ast.parse((BENCH / "bench_scenarios.py").read_text(encoding="utf-8"))):
+        for decorator in getattr(node, "decorator_list", []):
+            if not isinstance(decorator, ast.Call) or getattr(decorator.func, "id", None) != "scenario":
+                continue
+            flags = {keyword.arg: getattr(keyword.value, "value", None) for keyword in decorator.keywords}
+            if flags.get("control") is True:
+                controls.append(decorator.args[0].value)
+    assert sorted(controls) == ["bom_open", "branch_offset", "plan_recalculation", "save_gpkg"]
 
 
 #: A smoke run in which the hooked rows fail one after the other, each after it attached the commit-time hooks: the
