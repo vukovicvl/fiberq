@@ -368,13 +368,23 @@ class LinkSync:
     def _cables(self, pending, done, moves, errors) -> set:
         """``{(cable layer id, cable fid)}`` the references of ``pending``, ``[(slack layer id, references)]``,
         name now, less those in ``done`` (:func:`note_retotalled`). A reference by feature number alone follows
-        ``moves`` (:func:`note_moves`). A cable that is gone is left out; one held twice is reported."""
+        ``moves`` (:func:`note_moves`).
+
+        A reference whose FiberQ ID is in ``done``, or one without an ID whose
+        pair is, is left out before anything is resolved. Any other is
+        resolved: one whose cable is gone is left out, one whose ID more than
+        one cable holds is reported, and one whose cable is in ``done`` is left
+        out, so a pair that has gone stale still leads to the cable the
+        reference's ID names.
+        """
         links, lost = {}, 0
         for layer_id, references in pending:
             for reference in sorted(references, key=str):
                 followed = _followed(reference, moves)
                 if followed is None:
                     lost += 1
+                    continue
+                if _named_done(followed, done):
                     continue
                 links.setdefault(layer_id, set()).add(followed)
         if lost:
@@ -461,6 +471,15 @@ def _key(kind, *parts) -> tuple:
     if kind == "uuid":
         return ("uuid", _text(parts[0]))
     return ("pair", _text(parts[0]), int(parts[1]))
+
+
+def _named_done(reference, done) -> bool:
+    """True for ``reference``, ``(cable FiberQ ID, cable layer id, cable fid)``, when ``done`` holds its FiberQ ID,
+    or, for a reference without one, its pair."""
+    value, layer_id, number = reference
+    if _text(value):
+        return _key("uuid", value) in done
+    return number is not None and _key("pair", layer_id, number) in done
 
 
 def _followed(reference, moves):

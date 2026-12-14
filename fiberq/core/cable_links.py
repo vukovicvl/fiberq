@@ -1194,19 +1194,36 @@ def _touched(layer, fields, record):
 
 
 def _read_rows(layer, fields, fids) -> dict:
-    """``{fid: (cable layer id, cable fid, cable FiberQ ID)}`` of ``fids`` as they are now, read through the layer."""
+    """``{fid: (cable layer id, cable fid, cable FiberQ ID)}`` of ``fids`` as they are now.
+
+    A row the edit buffer adds is taken from the buffer, which holds it as it
+    is now, as a read through the layer gives it too, in an ordinary buffer and
+    in a transaction group's alike; the others are read through the layer, in
+    one request, which opens the data source only when there are any.
+    """
     names = layer.fields()
-    indexes = [names.indexOf(name) for name in (fields.layer_id, fields.fid, fields.uuid) if name]
-    request = (QgsFeatureRequest().setFilterFids(sorted(fids)).setFlags(QgsFeatureRequest.Flag.NoGeometry)
-               .setSubsetOfAttributes(indexes))
-    rows = {}
-    for feature in layer.getFeatures(request):
-        if feature.id() in rows:
-            continue
-        rows[feature.id()] = (feature[fields.layer_id] if fields.layer_id else None,
-                              feature[fields.fid] if fields.fid else None,
-                              feature[fields.uuid] if fields.uuid else None)
+    indexes = [names.indexOf(name) if name else -1 for name in (fields.layer_id, fields.fid, fields.uuid)]
+    buffer = layer.editBuffer()
+    added = buffer.addedFeatures() if buffer is not None else {}
+    rows, others = {}, []
+    for fid in fids:
+        feature = added.get(fid)
+        if feature is None:
+            others.append(fid)
+        else:
+            rows[fid] = _values(feature, indexes)
+    if others:
+        request = (QgsFeatureRequest().setFilterFids(sorted(others)).setFlags(QgsFeatureRequest.Flag.NoGeometry)
+                   .setSubsetOfAttributes([index for index in indexes if index >= 0]))
+        for feature in layer.getFeatures(request):
+            rows.setdefault(feature.id(), _values(feature, indexes))
     return rows
+
+
+def _values(feature, indexes) -> tuple:
+    """The attributes of ``feature`` at ``indexes``; None for an index of -1."""
+    attributes = feature.attributes()
+    return tuple(attributes[index] if 0 <= index < len(attributes) else None for index in indexes)
 
 
 def keep_links_in_buffer(layer, project, errors=None, record=None) -> int:

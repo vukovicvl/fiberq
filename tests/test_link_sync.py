@@ -27,9 +27,9 @@ import os
 import sqlite3
 
 import pytest
-from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
-                       QgsLineSymbol, QgsPointXY, QgsProject, QgsSingleSymbolRenderer, QgsVectorFileWriter,
-                       QgsVectorLayer)
+from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsFeatureRequest, QgsGeometry, QgsLineSymbol, QgsPointXY, QgsProject, QgsSingleSymbolRenderer,
+                       QgsVectorFileWriter, QgsVectorLayer)
 from qgis.PyQt.QtWidgets import QMessageBox
 
 from support.child import run_driver
@@ -380,6 +380,30 @@ def test_a_loop_added_with_qgis_retotals_its_cable(network):
     assert network.on_disk("C-1") == _figures((80.0, C1 + 80.0))
 
 
+def test_a_qgis_save_of_added_loops_reads_none_of_them_back_through_the_layer(network, monkeypatch):
+    """Loops of 15 m and 20 m added to C-2 with QGIS's Add Feature and saved: the save keeps their cable references
+    and notes C-2 from the rows as the edit buffer holds them, and reads none of the added rows back through the
+    layer, a request that opens the data source (before, both steps read them so). C-2 holds 35 m."""
+    assert network.slacks.startEditing()
+    for metres, own in ((15.0, "s-15"), (20.0, "s-20")):
+        _add(network.slacks, _point(500.0), tip="Terminal", duzina_m=metres, cable_layer_id=network.cables.id(),
+             cable_fid=network.cable("C-2").id(), cable_uuid="u-c2", fiberq_uuid=own)
+    reads = []
+    real = QgsVectorLayer.getFeatures
+
+    def counted(self, *args, **kwargs):
+        if args and isinstance(args[0], QgsFeatureRequest) and args[0].filterFids():
+            reads.append((self.id(), sorted(args[0].filterFids())))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(QgsVectorLayer, "getFeatures", counted)
+    _save(network.slacks)
+    monkeypatch.undo()
+
+    assert network.on_disk("C-2") == _figures((35.0, C2 + 35.0)), "premise: the save re-totals C-2"
+    assert [fids for layer_id, fids in reads if layer_id == network.slacks.id() and min(fids) < 0] == []
+
+
 def test_a_reference_changed_to_name_the_same_cable_retotals_no_cable(network, retotals):
     """A loop's Cable FiberQ UUID cleared, its note changed and its point moved: its layer and feature number still
     name C-1, so the save changed no slack total and no cable is re-totalled."""
@@ -578,6 +602,28 @@ def test_generate_terminal_slacks_retotals_each_cable_once(hooked, network, reto
     assert network.on_disk("C-2") == _figures((40.0, C2 + 40.0))
     assert len(network.cable_commits) == 1
     assert retotals == []
+
+
+def test_generate_terminal_slacks_resolves_no_reference_to_a_cable_it_retotalled(hooked, network, monkeypatch):
+    """Generate terminal slacks on both cables re-totals C-1 and C-2 itself, and its save notes references to them
+    by their FiberQ IDs: when it closes, none of those is resolved again (before, each was resolved first and only
+    then left out)."""
+    from fiberq.core import cable_links
+
+    resolved = []
+    real = cable_links.resolve_links
+
+    def counted(project, links, *args, **kwargs):
+        resolved.extend(links.values())
+        return real(project, links, *args, **kwargs)
+
+    monkeypatch.setattr(cable_links, "resolve_links", counted)
+    network.cables.selectAll()
+
+    hooked.slack_manager.generate_terminal_slack_for_selected()
+
+    assert network.on_disk("C-2") == _figures((40.0, C2 + 40.0)), "premise: Generate re-totals C-2 itself"
+    assert sorted(link for link in resolved if link[0] in ("u-c1", "u-c2")) == []
 
 
 def test_delete_selected_retotals_its_cable_once(hooked, network, retotals):
@@ -857,6 +903,32 @@ def test_the_caller_context_retotals_when_the_outermost_one_closes(hooked, netwo
         _save(network.slacks)
         note_retotalled(network.cables.id(), network.cable("C-1").id(), "u-c1")
     assert network.on_disk("C-1") == _figures((40.0, C1 + 40.0)), "noted as done"
+
+
+def test_a_stale_pair_of_a_retotalled_cable_still_retotals_the_cable_its_id_names(instance, hooked, tmp_path):
+    """C-2 with loops of 20 m and 15 m, 35 m, the 20 m loop's stored pair still naming C-1 (feature 1) and its Cable
+    FiberQ UUID C-2. Inside ``fiberq_retotals()``, with C-1 noted as re-totalled, that loop deleted with QGIS and
+    saved: when the context closes, C-2, which the loop's FiberQ ID names, holds 15 m. A reference is left out
+    unresolved only for its own FiberQ ID, or for its pair when it has none."""
+    from fiberq.core.link_sync import fiberq_retotals, note_retotalled
+
+    network = Network(instance, tmp_path / "stale.gpkg",
+                      cables=[_cable("C-1", 0.0, C1, 70.0, "u-c1"), _cable("C-2", 500.0, C2, 35.0, "u-c2")],
+                      loops=lambda cables: [_loop(cables, 1, "u-c1", 40.0, "s-40"),
+                                            _loop(cables, 1, "u-c1", 30.0, "s-30", x=C1),
+                                            _loop(cables, 1, "u-c2", 20.0, "s-20", x=500.0),
+                                            _loop(cables, 2, "u-c2", 15.0, "s-15", x=500.0 + C2)])
+    assert network.cable("C-1").id() == 1, "premise: the 20 m loop's pair names C-1"
+
+    with fiberq_retotals():
+        note_retotalled(network.cables.id(), network.cable("C-1").id(), "u-c1")
+        assert network.slacks.startEditing()
+        _delete(network.slacks, network.loop("s-20"))
+        _save(network.slacks)
+        assert network.on_disk("C-2") == _figures((35.0, C2 + 35.0)), "still inside"
+
+    assert network.on_disk("C-2") == _figures((15.0, C2 + 15.0))
+    assert network.on_disk("C-1") == _figures((70.0, C1 + 70.0))
 
 
 def test_the_caller_context_closes_whatever_its_block_raises(hooked, network):
