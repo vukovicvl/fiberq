@@ -827,12 +827,19 @@ class InterchangeBundleWriter:
         # in a pass of their own, and a column of the user's that wants one
         # keeps its values in fq_extra_json under its own name: what a reader
         # does with an attribute it has no column for. (A slack or fibre break
-        # layer's `cable_uuid` is FiberQ's own column from 1.8.0, and written.)
+        # layer's `cable_uuid` is FiberQ's own column from 1.8.0, and written;
+        # a column of that name the user made, which FiberQ does not read, is
+        # kept as before 1.8.0: cable_links.owns_link_column.)
         claimed = {name.lower() for name in wanted} | {"geom"}
         for source in source_fields:
             canonical_name = fm.canonical_field(roster, source.name()) if roster else None
             if canonical_name:
                 claimed.add(canonical_name.lower())
+        users_column = ""
+        if roster and fm.canonical_field(roster, fm.CABLE_REFERENCE_FIELD):
+            from .cable_links import owns_link_column
+            if source_fields.indexOf(fm.CABLE_REFERENCE_FIELD) >= 0 and not owns_link_column(layer):
+                users_column = fm.CABLE_REFERENCE_FIELD
 
         fields = QgsFields()
         plan = []  # (source index, destination index, canonical name)
@@ -844,7 +851,7 @@ class InterchangeBundleWriter:
             name = source.name()
             if fm.modern_field(name) in fm.STRUCTURAL_FIELDS:
                 continue
-            canonical_name = fm.canonical_field(roster, name) if roster else None
+            canonical_name = fm.canonical_field(roster, name) if roster and name != users_column else None
             if canonical_name is None and not self._keeps_column(
                     source, claimed, taken, src_index in primary):
                 carried.append((src_index, name))

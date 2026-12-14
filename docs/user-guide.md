@@ -599,6 +599,13 @@ From FiberQ 1.8.0:
   is being edited then gets it at the next open. A layer in a database such as PostgreSQL, or one
   that cannot be changed, keeps naming its cable by the cable's layer and feature number only, as in
   1.7.0.
+- A column named `cable_uuid` that a slack or fibre break layer already has is FiberQ's Cable FiberQ
+  UUID when FiberQ made it, or when it is a text column that is empty or holds the FiberQ ID of a
+  cable in the project. Any other, such as a column of your own made before 1.8.0, stays as it is:
+  FiberQ neither reads nor writes it and gives it no alias, the layer keeps naming its cables by
+  their layer and feature number, as in 1.7.0, and the interchange bundle keeps its values in
+  `fq_extra_json`. The **Log Messages** panel, tab **FiberQ**, says so once each time the project is
+  opened.
 - The cable's slack total, Validate project and the interchange bundle follow that FiberQ ID first.
   A loop keeps naming its cable when the cable layer is removed and added again, and when the cable
   was drawn with QGIS's own tools and saved after the loop was placed on it.

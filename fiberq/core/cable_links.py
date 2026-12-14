@@ -14,6 +14,16 @@ The pair is local to one project and one edit session: a layer removed and
 added again, Save all, and a cable saved from an edit buffer give the cable
 another layer id or feature number. The FiberQ ID stays with the cable.
 
+**Whose column it is** (:func:`owns_link_column`). A slack or fibre break
+layer can have a ``cable_uuid`` column of the user's own, made before FiberQ
+used the name. Only a text column can be FiberQ's. It is FiberQ's when FiberQ
+added it, made the layer with it or imported the layer, all of which mark the
+layer (:data:`LINK_COLUMN_MARK`); else when it holds no value, and FiberQ then
+marks it; else when a cable holds at least one of its values. Any other
+column of that name is the user's: FiberQ neither reads nor writes it, gives
+it no alias, and names the layer's cables by the pair, as before 1.8.0. The
+log names such a column once per project open.
+
 **Which cable a row names** (:class:`CableIndex`, :func:`resolve_links`).
 A row with a Cable FiberQ UUID names a cable that holds that ID, looked for in
 the cable layers through their edit buffers:
@@ -320,23 +330,119 @@ def is_slack_layer(layer) -> bool:
     return _fiberq_layer(layer, (SLACK_LAYER_NAME,), _is_point)
 
 
+#: The custom property FiberQ sets on a slack or fibre break layer whose ``cable_uuid`` column it made: added to
+#: the data source, in a layer it made or imported, or found empty and taken. The column is then FiberQ's,
+#: whatever it holds.
+LINK_COLUMN_MARK = "fiberq/cable_uuid_column"
+
+#: ``{layer id: True when its cable_uuid column is FiberQ's}``, judged by :func:`owns_link_column` on first use
+#: and dropped at each project open and when layers are added (:func:`forget_link_columns`).
+_OWNERS = {}
+
+#: The layers whose ``cable_uuid`` column of the user's own the log has named since the project was opened.
+_NAMED = set()
+
+#: How many of a column's values one look among the cables takes (:func:`_judged`): a cable holds one of the
+#: first values of FiberQ's own column, so a large column is not read whole against every cable layer.
+_JUDGED_AT_ONCE = 500
+
+
+def forget_link_columns(opened=False) -> None:
+    """Drop what :func:`owns_link_column` judged: when layers are added, and at each project open (``opened``),
+    after which the log names a column of the user's own again."""
+    _OWNERS.clear()
+    if opened:
+        _NAMED.clear()
+
+
+def mark_link_column(layer) -> None:
+    """Mark ``layer``'s ``cable_uuid`` column as FiberQ's (:data:`LINK_COLUMN_MARK`): FiberQ made it."""
+    layer.setCustomProperty(LINK_COLUMN_MARK, True)
+    _OWNERS.pop(layer.id(), None)
+
+
+def _marked(layer) -> bool:
+    value = layer.customProperty(LINK_COLUMN_MARK)
+    return value is True or str(value).strip().lower() in ("true", "1")
+
+
+def _judged(layer, field, index) -> bool:
+    """Whose the ``cable_uuid`` column ``field`` (at ``index``) of ``layer`` is, judged now: True for FiberQ's.
+
+    One read of the column's values, through the edit buffer, and, when it
+    holds any, a look for them among the cable layers' FiberQ IDs, a part of
+    the values at a time, which ends at the first part a cable holds a value
+    of.
+    """
+    if field.type() != FieldType.String:
+        return False
+    if _marked(layer):
+        return True
+    values = sorted({_text(value) for value in layer.uniqueValues(index)} - {""})
+    if not values:
+        mark_link_column(layer)
+        return True
+    project = _project_of(layer)
+    cables = cable_layers(project)
+    for start in range(0, len(values), _JUDGED_AT_ONCE):
+        found = holders_of(project, values[start:start + _JUDGED_AT_ONCE], layers=cables,
+                           stop=lambda _value, _holder: True)
+        if any(found.values()):
+            return True
+    return False
+
+
+def owns_link_column(layer) -> bool:
+    """True when the ``cable_uuid`` column of ``layer``, a slack or fibre break layer, is FiberQ's (the module
+    docstring); False for a column of the user's own, or none.
+
+    Only a text column can be FiberQ's. A marked one is; an unmarked one is
+    when it holds no value (then it is marked), or when a cable holds at least
+    one of its values. Any other is the user's: one WARNING in the log names
+    the layer and the column. Judged once per layer, on first use;
+    :func:`forget_link_columns` drops the judgements.
+    """
+    try:
+        fields = layer.fields()
+        index = fields.indexOf(CABLE_UUID_FIELD)
+        if index < 0:
+            return False
+        layer_id = layer.id()
+        owned = _OWNERS.get(layer_id)
+        if owned is None:
+            owned = _OWNERS[layer_id] = _judged(layer, fields.at(index), index)
+            if not owned and layer_id not in _NAMED:
+                _NAMED.add(layer_id)
+                logger.warning(f"'{layer.name()}' has a {CABLE_UUID_FIELD} column of the user's own, so FiberQ "
+                               f"leaves it as it is and names the layer's cables by their layer and feature number")
+        return owned
+    except RuntimeError as exc:
+        # A layer whose C++ object is already gone.
+        logger.warning(f"could not check the {CABLE_UUID_FIELD} column: {exc}")
+        return False
+
+
 def link_fields(layer) -> LinkFields:
-    """The cable reference columns of ``layer``: '' for one it does not have; the pair both or neither."""
+    """The cable reference columns of ``layer``: '' for one it does not have; the pair both or neither. A
+    ``cable_uuid`` column of the user's own (:func:`owns_link_column`) is one it does not have."""
     names = layer.fields().names()
     layer_id, fid = fm.cable_link_fields(names)
-    return LinkFields(CABLE_UUID_FIELD if CABLE_UUID_FIELD in names else "", layer_id, fid)
+    own = CABLE_UUID_FIELD in names and owns_link_column(layer)
+    return LinkFields(CABLE_UUID_FIELD if own else "", layer_id, fid)
 
 
 def ensure_link_field(layer) -> bool:
-    """True when ``layer``'s data source has the ``cable_uuid`` column, added here when it can be.
+    """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
     Only on a file or a memory layer: a database table is never altered when a
     project is opened. Straight to the provider, as
     :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
-    session is started or committed. A layer being edited is left for the next
-    open: a column added there would join the user's open session. Each
-    refusal is one WARNING in the log, never a message: the layer keeps naming
-    its cables by the pair alone.
+    session is started or committed, and marked as FiberQ's. A layer being
+    edited is left for the next open: a column added there would join the
+    user's open session. Each refusal is one WARNING in the log, never a
+    message: the layer keeps naming its cables by the pair alone. A column of
+    that name the user made (:func:`owns_link_column`) is left as it is, with
+    no alias.
     """
     if not isinstance(layer, QgsVectorLayer):
         return False
@@ -357,6 +463,9 @@ def ensure_link_field(layer) -> bool:
             if provider.fields().indexOf(CABLE_UUID_FIELD) < 0:
                 logger.warning(f"'{layer.name()}' did not keep its new {CABLE_UUID_FIELD} column")
                 return False
+            mark_link_column(layer)
+        if not owns_link_column(layer):
+            return False
         index = layer.fields().indexOf(CABLE_UUID_FIELD)
         if index >= 0 and layer.attributeAlias(index) != CABLE_UUID_ALIAS:
             layer.setFieldAlias(index, CABLE_UUID_ALIAS)
@@ -368,7 +477,9 @@ def ensure_link_field(layer) -> bool:
 
 
 def ensure_link_fields(project) -> int:
-    """:func:`ensure_link_field` for every slack and fibre break layer of ``project``; how many have the column."""
+    """:func:`ensure_link_field` for every slack and fibre break layer of ``project``; how many have FiberQ's
+    column. Run at each project open, so whose column each layer has is judged again first."""
+    forget_link_columns(opened=True)
     return sum(1 for layer in link_layers(project) if ensure_link_field(layer))
 
 
@@ -1525,9 +1636,10 @@ def keep_links_across_renumber(project, errors, layers, kept=()):
 
 
 __all__ = [
-    "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LinkFields", "Resolution",
-    "cable_layers", "ensure_link_field", "ensure_link_fields", "is_cable_layer", "is_fiberq_point_layer",
-    "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields",
-    "link_layers", "link_uuid", "links_a_save_changes", "near_link_layers", "resolve_links", "rows_of_cable",
-    "same_link", "slack_layers_of", "slack_total_field", "write_link",
+    "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LINK_COLUMN_MARK", "LinkFields", "Resolution",
+    "cable_layers", "ensure_link_field", "ensure_link_fields", "forget_link_columns", "is_cable_layer",
+    "is_fiberq_point_layer", "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer",
+    "link_fields", "link_layers", "link_uuid", "links_a_save_changes", "mark_link_column", "near_link_layers",
+    "owns_link_column", "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "slack_total_field",
+    "write_link",
 ]

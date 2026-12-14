@@ -526,8 +526,11 @@ def _fk_rows(ctx, canonical):
     carrying a populated cable reference: the pair, or (on a layer with the
     ``cable_uuid`` column) the cable's FiberQ ID. Rows with no reference at all
     are skipped -- an unlinked slack is incomplete (C1's concern), not a broken
-    link."""
+    link. A ``cable_uuid`` column of the user's own is not read
+    (:func:`~fiberq.core.cable_links.owns_link_column`)."""
     from qgis.core import NULL
+
+    from .cable_links import owns_link_column
 
     for layer in ctx.layers_for(canonical):
         names = set(layer.fields().names())
@@ -535,7 +538,8 @@ def _fk_rows(ctx, canonical):
         fid_field = _actual_field(names, "cable_fid")
         if not (layer_id_field and fid_field):
             continue
-        uuid_field = fm.CABLE_REFERENCE_FIELD if fm.CABLE_REFERENCE_FIELD in names else ""
+        own = fm.CABLE_REFERENCE_FIELD in names and owns_link_column(layer)
+        uuid_field = fm.CABLE_REFERENCE_FIELD if own else ""
         # Read whole first: the checks read the feature a row's pair names, in this layer when it names its own,
         # and in an automatic transaction group whose layers edit, that read started this one over, endlessly.
         for feat in list(layer.getFeatures()):

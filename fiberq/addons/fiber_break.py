@@ -18,7 +18,7 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapTool, QgsVertexMarker
 
-from ..core.cable_links import link_fields, write_link
+from ..core.cable_links import LINK_COLUMN_MARK, link_fields, mark_link_column, owns_link_column, write_link
 from ..i18n import safe_format
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import get_logger
@@ -135,6 +135,9 @@ class FiberBreakTool(QgsMapTool):
                 "vreme": "Time",
             }
             fields = layer.fields()
+            if fields.indexOf("cable_uuid") != -1 and not owns_link_column(layer):
+                # A column of the user's own (core/cable_links.py): left as it is.
+                del alias_map["cable_uuid"]
             for field_name, alias in alias_map.items():
                 idx = fields.indexOf(field_name)
                 if idx != -1:
@@ -169,7 +172,12 @@ class FiberBreakTool(QgsMapTool):
             plugin_dir = os.path.dirname(os.path.dirname(__file__))
             qml_path = os.path.join(plugin_dir, "styles", "Fiber break.qml")
             if os.path.exists(qml_path):
+                # The QML's custom properties replace the layer's: FiberQ's
+                # mark on its cable_uuid column (core/cable_links.py) is kept.
+                mark = layer.customProperty(LINK_COLUMN_MARK)
                 layer.loadNamedStyle(qml_path)
+                if mark is not None:
+                    layer.setCustomProperty(LINK_COLUMN_MARK, mark)
                 layer.triggerRepaint()
                 return
         except Exception as e:
@@ -261,6 +269,7 @@ class FiberBreakTool(QgsMapTool):
             ]
         )
         vl.updateFields()
+        mark_link_column(vl)
 
         proj.addMapLayer(vl)
         self._apply_break_style(vl)

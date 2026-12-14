@@ -2918,7 +2918,8 @@ class FiberQPlugin:
         # keeps its cable's FiberQ ID in (core/cable_links.py), added to
         # GeoPackage and memory layers only, and never to a layer being edited.
         # A refusal is one WARNING in the log, never a message: the layer then
-        # names its cables by the pair alone, as before 1.8.0.
+        # names its cables by the pair alone, as before 1.8.0. So does a layer
+        # with a column of that name the user made, which is left as it is.
         try:
             from .core.cable_links import ensure_link_fields
             ensure_link_fields(prj)
@@ -3226,6 +3227,12 @@ class FiberQPlugin:
         from .utils.field_aliases import WrongFidAliasWatch, clear_wrong_fid_alias
 
         cable_names = {"Aerial cables", "Underground cables", "Kablovi_vazdusni", "Kablovi_podzemni"}
+
+        # Whose cable_uuid column each slack and fibre break layer has is
+        # judged again at its next use: a layer added may hold the cables its
+        # values name, or be such a layer itself (core/cable_links.py).
+        from .core.cable_links import forget_link_columns
+        forget_link_columns()
 
         # QGIS's own Add Layer loads the default style only after this hook has
         # run, so the clear below is repeated on each style load (unload deletes it).

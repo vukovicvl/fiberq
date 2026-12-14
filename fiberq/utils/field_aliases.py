@@ -499,6 +499,17 @@ def apply_manhole_field_aliases(layer: QgsVectorLayer) -> None:
         logger.debug(f"Error in apply_manhole_field_aliases: {e}")
 
 
+def _link_aliases(layer: QgsVectorLayer, alias_map: Dict[str, str]) -> Dict[str, str]:
+    """``alias_map`` for a slack or fibre break layer: without ``cable_uuid`` when the layer's column of that
+    name is the user's own (:func:`fiberq.core.cable_links.owns_link_column`), which FiberQ leaves as it is."""
+    if layer is None or not layer.isValid() or layer.fields().indexOf("cable_uuid") < 0:
+        return alias_map
+    from ..core.cable_links import owns_link_column
+    if owns_link_column(layer):
+        return alias_map
+    return {name: alias for name, alias in alias_map.items() if name != "cable_uuid"}
+
+
 def apply_slack_field_aliases(layer: QgsVectorLayer) -> None:
     """
     Apply English field aliases and value maps to a slack layer.
@@ -507,7 +518,7 @@ def apply_slack_field_aliases(layer: QgsVectorLayer) -> None:
         layer: Optical slack layer
     """
     # Apply aliases
-    apply_field_aliases(layer, SLACK_FIELD_ALIASES)
+    apply_field_aliases(layer, _link_aliases(layer, SLACK_FIELD_ALIASES))
 
     # Apply value maps
     apply_value_map(layer, "lokacija", SLACK_LOCATION_VALUE_MAP)
@@ -689,7 +700,7 @@ def apply_fiber_break_aliases(layer: QgsVectorLayer) -> None:
     Args:
         layer: Fiber break layer
     """
-    apply_field_aliases(layer, FIBER_BREAK_FIELD_ALIASES)
+    apply_field_aliases(layer, _link_aliases(layer, FIBER_BREAK_FIELD_ALIASES))
 
     try:
         layer.updateFields()

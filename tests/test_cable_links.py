@@ -13,7 +13,9 @@ bundle export and import follow the ID first. Validate's D4 counts the loops the
 
 Nothing is guessed. An ID no cable holds, or more than one does, leaves the row as it is, for B1 and B2 to report;
 and a copy of the cables in another data source, such as the Preview Map's, does not count against the cables of
-the row's own data source.
+the row's own data source. Nor is a column the user made: a ``cable_uuid`` column is FiberQ's when FiberQ made it,
+or when it is a text column that is empty or holds a cable's FiberQ ID, and any other is left as it is, the layer
+naming its cables by the pair as in 1.7.0.
 
 The edits run as QGIS's tools make them, each inside an edit command. The cases with the plugin started as QGIS
 starts it (``initGui`` with ``FakeIface``), in a transaction group or with an undo, run in a child process each: a
@@ -23,6 +25,7 @@ only: headless, in an automatic group, it hangs on QGIS 3.40, 4.2 and 4.4 with n
 """
 import contextlib
 import inspect
+import json
 import logging
 import os
 import sqlite3
@@ -833,6 +836,430 @@ def test_no_column_is_added_to_a_database_table_at_the_open(project, tmp_path):
         assert cable_links.ensure_link_fields(project) == 0
     assert slack.fields().indexOf("cable_uuid") < 0 and "cable_uuid" not in _columns(a, "Optical_slack")
     assert lines == []
+
+
+# ---------------------------------------------------------------------------
+# A column of the user's own named cable_uuid
+# ---------------------------------------------------------------------------
+
+#: The custom property FiberQ marks a layer with when the layer's cable_uuid column is its own. The test's own copy,
+#: so it runs on any tree.
+MARK = "fiberq/cable_uuid_column"
+#: A cable_uuid column a 1.7.0 slack or fibre break layer can have of the user's own: its type in a layer URI and
+#: the value a row of it holds. No cable holds the UUID-shaped one as its FiberQ ID.
+USERS_COLUMNS = {"text": ("string", "K-17"), "uuid-shaped": ("string", "0b5e7c1a-4f7d-4e8a-9d65-2f3c4b5a6d7e"),
+                 "integer": ("integer", 17), "real": ("double", 17.5)}
+#: A 1.7.0 fibre break layer with every column the fibre break tool writes.
+TOOL_BREAK_FIELDS = OLD_BREAK_FIELDS + "&field=segments_hit:integer&field=vreme:string"
+
+
+def _disk(path, sql):
+    """The rows ``sql`` reads from the GeoPackage at ``path``, read-only."""
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return db.execute(sql).fetchall()
+
+
+def _alias(layer):
+    return layer.attributeAlias(layer.fields().indexOf("cable_uuid"))
+
+
+def _users_layer(project, path, cables, which, value, column_type="string"):
+    """A 1.7.0 slack ("Optical slack") or fibre break ("Fiber break") layer of the GeoPackage at ``path`` with a
+    ``cable_uuid`` column of the user's own of ``column_type``: one row on C-1, named by its pair, holding
+    ``value`` there (a 20 m loop, or a break 50 m along). Opened in ``project``."""
+    if which == "Optical slack":
+        table, fields = "Optical_slack", OLD_SLACK_FIELDS
+        row = dict(_loop(cables.id(), 1, value), fiberq_uuid="s-1")
+    else:
+        table, fields = "Fiber_break", TOOL_BREAK_FIELDS
+        row = {"naziv": "Fiber break", "cable_layer_id": cables.id(), "cable_fid": 1, "cable_uuid": value,
+               "distance_m": 50.0, "segments_hit": 1, "fiberq_uuid": "b-1"}
+    at = _point(0.0) if table == "Optical_slack" else _point(50.0)
+    _table(path, table, "Point", fields + "&field=cable_uuid:" + column_type, [(at, row)])
+    return _open(project, path, table, which)
+
+
+def _users_slack(project, path, kind):
+    """GeoPackage cables C-1 and C-2, C-1's slack total 20 m, and a 1.7.0 slack layer whose ``cable_uuid`` column
+    is the user's (``USERS_COLUMNS[kind]``), with the 20 m loop on C-1: ``(cables, slack layer, the loop's value)``."""
+    cables = _cables(project, path)
+    assert cables.dataProvider().changeAttributeValues({1: {cables.fields().indexOf("slack_m"): 20.0}})
+    column_type, value = USERS_COLUMNS[kind]
+    return cables, _users_layer(project, path, cables, "Optical slack", value, column_type), value
+
+
+def _opened(monkeypatch):
+    """The plugin of :func:`_open_project`, after it opened the project: its open step and its layersAdded hook."""
+    from support.core_env import CoreIface, wired_plugin
+
+    iface = CoreIface(units_per_pixel=1.0)
+    monkeypatch.setattr("qgis.utils.iface", iface)
+    plugin = wired_plugin(iface)
+    plugin._run_schema_migrations()
+    return plugin
+
+
+def _record_break(monkeypatch, x, y):
+    """FiberQ's fibre break tool, a click at (x, y) on a cable: the break goes to the project's Fiber break layer, or
+    to one it makes, and is saved (asserted)."""
+    from unittest import mock
+
+    from qgis.PyQt.QtWidgets import QMessageBox
+    from support.core_env import CoreIface
+
+    from fiberq.addons.fiber_break import FiberBreakTool
+    from fiberq.utils.errors import OperationErrors
+
+    for name in ("information", "warning"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *args, **kwargs: pytest.fail(str(args[-1]))))
+    tool = FiberBreakTool.__new__(FiberBreakTool)
+    tool.iface = CoreIface()
+    tool.canvas = tool.iface.mapCanvas()
+    tool.snap_marker = mock.MagicMock()
+    with OperationErrors("Fiber break", tool.iface) as errors:
+        tool._record_break(QgsPointXY(x, y), errors)
+    assert not errors.problems, errors.problems
+
+
+def _bundle(project, path, layers):
+    """FiberQ's bundle export of ``layers`` to ``path``: its warnings."""
+    from fiberq.core.interchange_bundle import InterchangeBundleWriter
+
+    result = InterchangeBundleWriter(project).write(str(path), layers=layers)
+    assert result.ok, result.errors
+    return result.warnings
+
+
+@pytest.mark.parametrize("kind", sorted(USERS_COLUMNS))
+def test_the_open_leaves_a_cable_uuid_column_of_the_user_s_own_as_it_is(kind, instance, tmp_path, monkeypatch):
+    """A 1.7.0 slack layer with a cable_uuid column the user made: K-17, a UUID no cable holds, an integer or a real
+    number. The open gives it no alias and no mark, changes nothing in the file, and says so in one WARNING in the
+    log, no message; a layer added later and the reads after it add none (new API; mutant: the log names the
+    column at every judgement). In the parent FiberQ took any column of that name for its own and gave it its
+    alias."""
+    from fiberq.core.cable_links import link_fields
+
+    a = str(tmp_path / "a.gpkg")
+    cables, slack, value = _users_slack(instance, a, kind)
+    before = _schema_version(a)
+
+    with _warnings("fiberq.core.cable_links", "fiberq.utils.errors", "fiberq.main_plugin") as lines:
+        plugin = _opened(monkeypatch)
+        assert _alias(slack) != "Cable FiberQ UUID"
+        assert link_fields(slack).uuid == ""
+        other = _memory(instance, "Poles", "Point", "field=tip:string")
+        plugin._on_layers_added([other])
+        assert link_fields(slack).uuid == ""
+        assert _validate(instance) == []
+    about = [line for line in lines if "cable_uuid" in line]
+    assert len(about) == 1 and "'Optical slack'" in about[0] and "user's own" in about[0], lines
+    assert not [text for _method, text in plugin.iface.messageBar().messages if "cable_uuid" in text]
+    assert slack.customProperty(MARK) is None
+    assert _schema_version(a) == before, "the open changed the file's tables"
+    assert _disk(a, 'SELECT cable_uuid FROM "Optical_slack"') == [(value,)]
+
+
+@pytest.mark.parametrize("kind", sorted(USERS_COLUMNS))
+def test_validate_the_totals_and_place_slack_name_the_cables_of_a_user_s_column_s_layer_by_the_pair(
+        kind, instance, tmp_path, monkeypatch):
+    """The layer names its cables by the pair, as in 1.7.0: no B1-B3, D4 silent, C-1's slack total still 20 m, and
+    Place slack names C-2 by its pair and leaves the user's column empty on its loop, the old loop's value as it
+    was. In the parent B1 reported the user's value as a FiberQ ID no cable holds, D4 and the total dropped the
+    loop, and Place slack wrote C-2's ID into the column (QGIS 4 refused that in a number column at the save, and
+    QGIS 3.22 stored 0)."""
+    a = str(tmp_path / "a.gpkg")
+    cables, slack, value = _users_slack(instance, a, kind)
+    _open_project(monkeypatch)
+
+    assert _validate(instance) == []
+    assert _d4(instance) == []
+    assert _recompute(cables, 1) == (20.0, [])
+    _place_slack(cables, 2, side="do")
+    assert _disk(a, 'SELECT cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack" ORDER BY fid') == [
+        (cables.id(), 1, value), (cables.id(), 2, None)]
+    assert _validate(instance) == []
+
+
+@pytest.mark.parametrize("kind", ["text", "integer"])
+def test_generate_saves_its_loops_beside_a_user_s_cable_uuid_column(kind, instance, tmp_path, monkeypatch):
+    """Generate on C-2 saves its two loops, named by the pair, with the user's column left empty on them and
+    without FiberQ's alias. In the parent it wrote C-2's FiberQ ID into a text column, and an integer column failed
+    the save: "Created 0 slacks." on QGIS 4, 0 stored on QGIS 3.22."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+    from support.core_env import CoreIface
+
+    from fiberq.core.slack_manager import SlackManager
+
+    a = str(tmp_path / "a.gpkg")
+    cables, slack, value = _users_slack(instance, a, kind)
+    _open_project(monkeypatch)
+    said = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args, **kwargs: said.append(str(args[-1]))))
+    cables.selectByIds([2])
+
+    SlackManager(CoreIface()).generate_terminal_slack_for_selected()
+    assert said == ["Created 2 slacks."]
+    assert _disk(a, 'SELECT cable_fid, cable_uuid FROM "Optical_slack" ORDER BY fid') == [
+        (1, value), (2, None), (2, None)]
+    assert _alias(slack) != "Cable FiberQ UUID"
+    assert _validate(instance) == []
+
+
+@pytest.mark.parametrize("which", ["Optical slack", "Fiber break"])
+def test_the_bundle_keeps_the_values_of_a_user_s_cable_uuid_column_in_fq_extra_json(which, instance, tmp_path,
+                                                                                    monkeypatch):
+    """A slack or fibre break layer whose cable_uuid column is the user's, holding W-17: the bundle names the cable
+    by its FiberQ ID, found from the pair, and keeps W-17 in fq_extra_json under the column's name, with the
+    warning that says so, as 1.7.0 wrote it. In the parent the bundle took W-17 for the cable's FiberQ ID."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    link = _users_layer(instance, a, cables, which, "W-17")
+    _open_project(monkeypatch)
+
+    warnings = _bundle(instance, tmp_path / "b.gpkg", [cables, link])
+    ((cable_uuid, extra),) = _disk(str(tmp_path / "b.gpkg"), 'SELECT cable_uuid, fq_extra_json FROM "%s"' % which)
+    assert (cable_uuid, json.loads(extra) if extra else None) == ("u-c1", {"cable_uuid": "W-17"})
+    assert any(("fq_extra_json under their own names: %s.cable_uuid" % which) in line for line in warnings), warnings
+
+
+@pytest.mark.parametrize("kind", ["integer", "real"])
+def test_an_empty_number_column_named_cable_uuid_stays_the_user_s(kind, instance, tmp_path, monkeypatch):
+    """A number column can hold no FiberQ ID: an empty one is not taken at the open, has no mark and no alias, and
+    Place slack leaves it empty (new API; mutant: the column's type not asked, which takes the empty column). In
+    the parent Place slack wrote C-1's FiberQ ID into it, which QGIS 4 refused at the save and QGIS 3.22 stored as
+    0."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    column_type = USERS_COLUMNS[kind][0]
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS + "&field=cable_uuid:" + column_type, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    _open_project(monkeypatch)
+
+    _place_slack(cables, 1)
+    assert _disk(a, 'SELECT cable_fid, cable_uuid FROM "Optical_slack"') == [(1, None)]
+    assert slack.customProperty(MARK) is None
+    assert _alias(slack) != "Cable FiberQ UUID"
+
+
+@pytest.mark.parametrize("orphans", [1, 500])
+def test_fiberq_s_own_column_with_orphan_rows_and_no_mark_stays_fiberq_s(orphans, instance, tmp_path, monkeypatch):
+    """A 1.8.0 slack layer loaded into another project, so without FiberQ's mark: one loop names C-1 by its FiberQ
+    ID, and one, or 500 that sort before it, an ID no cable holds any more. A cable holds one of the column's
+    values, so the column is FiberQ's: it keeps its alias, B1 names the orphans by their FiberQ IDs, and Place
+    slack writes C-2's (mutants: every value held by a cable, which takes the column for the user's; the first 500
+    values looked for alone)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    gone = ["a-gone-%03d" % number for number in range(orphans)]
+    rows = [(_point(0.0), _loop(cables.id(), 1, "u-c1", own="s-1"))]
+    rows += [(_point(5.0), _loop(cables.id(), 2, value, own="s-%s" % value)) for value in gone]
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, rows)
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    _open_project(monkeypatch)
+
+    assert _alias(slack) == "Cable FiberQ UUID"
+    assert sorted(message for _rule, _layer, _fid, message in _validate(instance)) == [
+        GONE.format(uuid=value) for value in gone]
+    _place_slack(cables, 2, side="do")
+    assert _disk(a, 'SELECT cable_uuid FROM "Optical_slack" ORDER BY fid DESC LIMIT 1') == [("u-c2",)]
+
+
+def test_a_bundle_imported_into_a_layer_with_a_user_s_cable_uuid_column_leaves_the_column_alone(
+        instance, tmp_path, monkeypatch):
+    """A bundle's loop on its cable C-3, imported into a project whose slack layer has a cable_uuid column of the
+    user's own: the loop names C-3 by the pair, and the user's column stays empty on it. In the parent the import
+    wrote C-3's FiberQ ID into that column."""
+    from fiberq.core.interchange_import import InterchangeBundleReader
+
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _users_layer(instance, a, cables, "Optical slack", "K-17")
+    _open_project(monkeypatch)
+    source = QgsProject()
+    source.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    theirs = _cables(source, str(tmp_path / "theirs.gpkg"), rows=(("C-3", "u-c3", 200.0),))
+    loops = _memory(source, "Optical slack", "Point", SLACK_FIELDS, [(_point(0.0, 200.0),
+                                                                     _loop(theirs.id(), 1, "u-c3", own="s-9"))])
+    _bundle(source, tmp_path / "b.gpkg", [theirs, loops])
+    source.removeAllMapLayers()
+
+    assert InterchangeBundleReader(instance).read(str(tmp_path / "b.gpkg")).ok
+    c3 = _numbered(cables, "C-3")
+    assert _disk(a, 'SELECT cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack" ORDER BY fid') == [
+        (cables.id(), 1, "K-17"), (cables.id(), c3, None)]
+    assert _validate(instance) == []
+
+
+def _made(made, instance, tmp_path, monkeypatch):
+    """The layer FiberQ's ``made`` gave a cable_uuid column, with one row naming C-1 of ``cables`` by its FiberQ ID:
+    ``(cables, link layer)``."""
+    from support.core_env import CoreIface, wired_plugin
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.slack_manager import SlackManager
+
+    a = str(tmp_path / "a.gpkg")
+    if made == "a bundle import":
+        from fiberq.core.interchange_import import InterchangeBundleReader
+
+        source = QgsProject()
+        source.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+        cables = _cables(source, a)
+        slack = _memory(source, "Optical slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1"))])
+        _bundle(source, tmp_path / "b.gpkg", [cables, slack])
+        source.removeAllMapLayers()
+        assert InterchangeBundleReader(instance).read(str(tmp_path / "b.gpkg")).ok
+        (cables,) = instance.mapLayersByName("Underground cables")
+        (slack,) = instance.mapLayersByName("Optical slack")
+        return cables, slack
+    cables = _cables(instance, a)
+    if made in ("the open", "the open, the column found empty"):
+        _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS if made == "the open" else SLACK_FIELDS, [])
+        slack = _open(instance, a, "Optical_slack", "Optical slack")
+        _open_project(monkeypatch)
+        _place_slack(cables, 1)
+        return cables, slack
+    if made == "the fibre break tool":
+        _record_break(monkeypatch, 50.0, 0.0)
+        (breaks,) = instance.mapLayersByName("Fiber break")
+        return cables, breaks
+    manager = SlackManager(FakeIface()) if made == "Place slack" else wired_plugin(CoreIface()).slack_manager
+    _place_slack(cables, 1, manager=manager)
+    (slack,) = instance.mapLayersByName("Optical slacks")
+    return cables, slack
+
+
+@pytest.mark.parametrize("made", ["the open", "the open, the column found empty", "Place slack",
+                                  "the plugin's Place slack", "the fibre break tool", "a bundle import"])
+def test_a_column_fiberq_made_or_took_stays_fiberq_s_once_no_cable_holds_its_values(
+        made, instance, tmp_path, monkeypatch):
+    """The cable_uuid column FiberQ added at the open, took there empty, or made with its layer carries FiberQ's mark,
+    so when the cable its row names is deleted the column is still FiberQ's at the next open, and B1 (B2 for a
+    break) names the row by the FiberQ ID (new API: the mark; mutants: the mark not read, and each place's mark
+    left out). Without the mark no cable holds a value of the column, which would make it the user's."""
+    cables, link = _made(made, instance, tmp_path, monkeypatch)
+    assert _value(next(link.getFeatures()), "cable_uuid") == "u-c1", "premise: the row names C-1 by its ID"
+    assert link.customProperty(MARK) in (True, "true"), "no mark"
+
+    assert cables.dataProvider().deleteFeatures([next(cables.getFeatures()).id()])
+    _open_project(monkeypatch)
+    assert _alias(link) == "Cable FiberQ UUID"
+    rows = [(rule, message) for rule, layer, _fid, message in _validate(instance) if layer == link.name()]
+    assert rows == [("B2" if link.name() == "Fiber break" else "B1", GONE.format(uuid="u-c1"))]
+
+
+def test_the_fibre_break_layer_keeps_fiberq_s_mark_through_its_style(instance):
+    """The fibre break tool styles its layer with a QML file at every break, and the QML's custom properties
+    replace the layer's: FiberQ's mark is kept (new API; mutant: the style put over the mark)."""
+    from support.core_env import CoreIface
+
+    from fiberq.addons.fiber_break import FiberBreakTool
+
+    tool = FiberBreakTool.__new__(FiberBreakTool)
+    tool.iface = CoreIface()
+    tool.canvas = tool.iface.mapCanvas()
+    made = tool._ensure_break_layer()
+    assert made.customProperty(MARK) in (True, "true"), "no mark on the new layer"
+    again = tool._ensure_break_layer()
+    assert again.id() == made.id(), "premise: the tool's existing layer, styled again"
+    assert again.customProperty(MARK) in (True, "true"), "the style took the mark off"
+
+
+def test_a_slack_layer_a_bundle_import_makes_carries_fiberq_s_mark(instance, tmp_path):
+    """The import marks the slack layer it makes, before anything reads its column: here its one loop names no
+    cable, so nothing does (new API; mutant: the import's mark left out)."""
+    from fiberq.core.interchange_import import InterchangeBundleReader
+
+    source = QgsProject()
+    source.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    loops = _memory(source, "Optical slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(None, None, None))])
+    _bundle(source, tmp_path / "b.gpkg", [loops])
+    source.removeAllMapLayers()
+
+    assert InterchangeBundleReader(instance).read(str(tmp_path / "b.gpkg")).ok
+    (slack,) = instance.mapLayersByName("Optical slack")
+    assert slack.fields().indexOf("cable_uuid") >= 0
+    assert slack.customProperty(MARK) in (True, "true")
+
+
+def test_whose_column_it_is_is_judged_again_when_a_layer_is_added(instance, tmp_path, monkeypatch):
+    """A slack layer read before the cable layer its loops name by FiberQ ID is in the project: no cable holds its
+    values yet, so its column reads as the user's. Adding the cable layer drops that judgement (main_plugin.py,
+    _on_layers_added) and the next read takes the column for FiberQ's (new API; mutant: the judgement kept until
+    the next open). In the parent any column of that name was FiberQ's."""
+    from fiberq.core.cable_links import link_fields
+
+    a, b = str(tmp_path / "a.gpkg"), str(tmp_path / "b.gpkg")
+    _table(b, "Underground_cables", "LineString", CABLE_FIELDS,
+           [(_line(0.0), {"naziv": "C-1", "duzina_m": 100.0, "slack_m": 0.0, "total_len_m": 100.0,
+                          "fiberq_uuid": "u-c1"})])
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop("elsewhere", 1, "u-c1"))])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    plugin = _opened(monkeypatch)
+    assert link_fields(slack).uuid == ""
+
+    cables = _open(instance, b, "Underground_cables", "Underground cables")
+    plugin._on_layers_added([cables])
+    assert link_fields(slack).uuid == "cable_uuid"
+
+
+@pytest.mark.parametrize("which", ["Optical slack", "Fiber break"])
+def test_a_user_s_cable_uuid_column_stays_the_user_s_after_fiberq_s_tool_a_project_save_and_a_reopen(
+        which, instance, tmp_path, monkeypatch):
+    """Place slack, or the fibre break tool, on C-2 of a layer whose cable_uuid column is the user's, then the project
+    saved, closed and opened again: the column is still the user's, with no mark and no alias, the new row's value
+    empty and the old one's as it was, and Validate finds nothing. In the parent the tool wrote C-2's FiberQ ID
+    into the column."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    table = which.replace(" ", "_")
+    _users_layer(instance, a, cables, which, "K-17")
+    _open_project(monkeypatch)
+    if which == "Optical slack":
+        _place_slack(cables, 2, side="do")
+    else:
+        _record_break(monkeypatch, 50.0, 100.0)
+
+    path = str(tmp_path / "network.qgz")
+    assert instance.write(path)
+    instance.clear()
+    assert instance.read(path)
+    _open_project(monkeypatch)
+    (link,) = instance.mapLayersByName(which)
+    assert link.customProperty(MARK) is None
+    assert _alias(link) != "Cable FiberQ UUID"
+    assert _disk(a, 'SELECT cable_fid, cable_uuid FROM "%s" ORDER BY fid' % table) == [(1, "K-17"), (2, None)]
+    assert _validate(instance) == []
+
+
+@pytest.mark.parametrize("kind", ["text", "integer"])
+@pytest.mark.parametrize("when", ["at the open", "added after the open"])
+def test_the_fibre_break_tool_leaves_a_user_s_cable_uuid_column_alone(when, kind, instance, tmp_path, monkeypatch):
+    """A 1.7.0 fibre break layer whose cable_uuid column is the user's, W-17 or 17 on its one break, in the project at
+    the open or added after it: a break on C-2 is saved, named by the pair, with the column empty; no alias, no B1
+    or B2; and the bundle keeps the user's value in fq_extra_json with the warning. In the parent the tool wrote
+    C-2's FiberQ ID into the column: QGIS 4 refused that in an integer column at the save, and QGIS 3.22 stored
+    0."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    column_type, value = ("string", "W-17") if kind == "text" else ("integer", 17)
+    if when == "at the open":
+        breaks = _users_layer(instance, a, cables, "Fiber break", value, column_type)
+        _open_project(monkeypatch)
+    else:
+        _open_project(monkeypatch)
+        breaks = _users_layer(instance, a, cables, "Fiber break", value, column_type)
+
+    _record_break(monkeypatch, 50.0, 100.0)
+    assert _disk(a, 'SELECT cable_layer_id, cable_fid, cable_uuid FROM "Fiber_break" ORDER BY fid') == [
+        (cables.id(), 1, value), (cables.id(), 2, None)]
+    assert _alias(breaks) != "Cable FiberQ UUID"
+    assert _validate(instance) == []
+    warnings = _bundle(instance, tmp_path / "b.gpkg", [cables, breaks])
+    rows = _disk(str(tmp_path / "b.gpkg"), 'SELECT cable_uuid, fq_extra_json FROM "Fiber break" ORDER BY cable_uuid')
+    assert [(cable_uuid, json.loads(extra) if extra else None) for cable_uuid, extra in rows] == [
+        ("u-c1", {"cable_uuid": value}), ("u-c2", None)]
+    assert any("fq_extra_json under their own names: Fiber break.cable_uuid" in line for line in warnings), warnings
 
 
 # ---------------------------------------------------------------------------

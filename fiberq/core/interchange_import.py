@@ -403,6 +403,11 @@ class InterchangeBundleReader:
             _field(f.key, f.field_type) for f in layer_schema.fields
         ])
         layer.updateFields()
+        if layer.fields().indexOf(fm.CABLE_REFERENCE_FIELD) >= 0:
+            # A slack or fibre break layer made here: its cable_uuid column is
+            # FiberQ's, whatever the bundle puts in it (cable_links).
+            from .cable_links import mark_link_column
+            mark_link_column(layer)
         self.project.addMapLayer(layer)
         result.created.append(canonical)
         return layer
@@ -924,7 +929,10 @@ class InterchangeBundleReader:
                 continue
             changes = {}
             unresolved = 0
-            cable_uuid_idx = layer.fields().indexFromName(fm.CABLE_REFERENCE_FIELD)
+            # FiberQ's column only: one of the user's own is left as it is.
+            from .cable_links import link_fields
+            own = link_fields(layer).uuid
+            cable_uuid_idx = layer.fields().indexFromName(own) if own else -1
             cables = None
             for feature, identity, cable_uuid in referenced:
                 # Only a feature this import added. One already in the project is

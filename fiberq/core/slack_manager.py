@@ -35,7 +35,8 @@ from ..i18n import safe_format
 # write to the modern name on such a layer raises KeyError rather than missing
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
-from .cable_links import CableIndex, link_fields, rows_of_cable, slack_layers_of, slack_total_field, write_link
+from .cable_links import (CableIndex, link_fields, mark_link_column, rows_of_cable, slack_layers_of, slack_total_field,
+                          write_link)
 from .layer_manager import find_slack_layer
 from .link_sync import fiberq_retotals, note_retotalled
 # Phase 5.2: Logging
@@ -198,6 +199,7 @@ class SlackManager:
             new_field("napomena", FieldType.String),
         ])
         vl.updateFields()
+        mark_link_column(vl)
         # WP1b identity invariant: ensure the fiberq_uuid column exists.
         from ..utils.uuid_utils import ensure_uuid_field
         ensure_uuid_field(vl)

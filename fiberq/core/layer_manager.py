@@ -971,6 +971,8 @@ class LayerManager:
             new_field(FIBERQ_UUID_FIELD, FieldType.String),
         ])
         vl.updateFields()
+        from .cable_links import mark_link_column
+        mark_link_column(vl)
 
         self._apply_slack_aliases(vl)
         project.addMapLayer(vl)
