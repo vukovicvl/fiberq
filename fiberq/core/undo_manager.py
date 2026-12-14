@@ -884,6 +884,37 @@ class FiberQUndoManager:
         except Exception as e:
             logger.warning(f"FiberQ Undo could not note a cut in {layer_id}: {e}")
 
+    def relinked(self, link_layer_id, row_uuid, link):
+        """Cut infrastructure moved the slack loop or fibre break holding ``row_uuid`` in the layer
+        ``link_layer_id`` to a part of a cut cable: ``link`` is its cable reference now, ``{column: value}``.
+
+        The Cut's pass after the save calls it for each row it moves
+        (:func:`fiberq.core.cut_links.move_links`). Every operation on either
+        stack that recorded that FiberQ ID for a feature of that layer takes
+        the new values, in the attributes it puts back and in the attributes
+        it puts back on Undo, wherever it recorded the column: FiberQ Redo of
+        the row's add then names the part the row lies on, not the cable it
+        was cut from. A row that is not in the layer when the cut is saved,
+        such as one deleted and waiting on the stack to be put back, is not
+        moved, and keeps the reference it was recorded with.
+        """
+        try:
+            if is_blank(row_uuid) or not link:
+                return
+            value = str(row_uuid)
+            for op in self._ops():
+                if _uuid_of(op) != value or str(op.layer_id) != str(link_layer_id):
+                    continue
+                for recorded in (op.attributes, op.old_attributes):
+                    if not isinstance(recorded, dict):
+                        continue
+                    for column, new in link.items():
+                        if column in recorded:
+                            recorded[column] = new
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow a slack loop or fibre break moved to a part of a cut "
+                           f"cable in {link_layer_id}: {e}")
+
     def mark_of(self, layer):
         """The mark ``layer`` carries for the places recorded in it (:func:`_token`), or None. It gives none.
 

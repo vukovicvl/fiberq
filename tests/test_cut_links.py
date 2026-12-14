@@ -1,0 +1,1051 @@
+"""What names a cut cable follows its parts once the cut is saved.
+
+Cut infrastructure cuts a cable in two inside the cable layer's edit session: the part that is not shorter keeps
+the feature and its FiberQ ID, the other part is a new feature with an ID of its own. Until the cut is saved, what
+names the cable keeps naming the part that kept it, since QGIS's Undo or a discard can still take the cut back. The
+save moved nothing: a slack loop or fibre break lying along the new part still named the other part, so Validate
+found it far from its cable (B3) and both parts' slack totals off their loops (D4); a relation listed one part of
+its cable, and the pass-through elements along the new part stayed in the other part's record. Now, once the cable
+layer's save went through, each loop and break goes to the part it lies nearest to, a break on a part that no
+longer starts where the cable did is measured again from that part's start, in the CRS the cut was made in, each
+new part joins the relations next to the part it was cut from, the pass-through elements along it move to a record
+of its own, and each part's slack total is its own loops, a hand-typed remainder staying on the part that kept the
+cable.
+
+The first part drives the tool on GeoPackage layers of QgsProject.instance(), which the tool reads, with the
+commit-time hooks attached as initGui attaches them and the plugin's queue of cut cables made as the plugin makes
+it; the event loop turns after each save, as it does in QGIS. The second part runs in a child process with the
+plugin started as QGIS starts it, in each edit mode: ordinary edit buffers, automatic transaction groups
+(``autoTransaction`` on QGIS 3.22) and buffered transaction groups (QGIS 3.26+), with another plugin running an
+event loop inside the save, with a save that keeps editing, and at the plugin's unload.
+"""
+import contextlib
+import json
+import logging
+import os
+import sqlite3
+import time
+
+import pytest
+from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtWidgets import QMessageBox
+
+from support.child import run_driver
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+#: Niš latitude in EPSG:3857: C-1's 400 map units are 291.34 m on the ground.
+X, Y = 2437000.0, 5365000.0
+SCOPE = "StuboviPlugin"
+RELATIONS = "Relacije/relations_v1"
+LATENT = "LatentElements/latent_v1"
+
+CABLE_FIELDS = ("field=naziv:string&field=od:string&field=do:string&field=duzina_m:double&field=slack_m:double"
+                "&field=total_len_m:double&field=fiberq_uuid:string")
+SLACK_FIELDS = ("field=tip:string&field=duzina_m:double&field=lokacija:string&field=strana:string"
+                "&field=cable_layer_id:string&field=cable_fid:integer&field=fiberq_uuid:string"
+                "&field=cable_uuid:string")
+BREAK_FIELDS = ("field=naziv:string&field=cable_layer_id:string&field=cable_fid:integer&field=cable_uuid:string"
+                "&field=distance_m:double&field=fiberq_uuid:string")
+POLE_FIELDS = "field=naziv:string&field=fiberq_uuid:string"
+
+#: C-1's slack loops: (map units from its start, metres), each 2 map units off the cable. The cut at ``CUT`` leaves
+#: the first two along the new part, the first 160 map units, and the other two along the part that keeps C-1.
+LOOPS = ((0.0, 20.0), (100.0, 5.0), (250.0, 30.0), (400.0, 10.0))
+#: C-1's fibre breaks and its poles, the pass-through elements of its record: map units from its start.
+BREAKS = (50.0, 300.0)
+POLES = (50.0, 300.0)
+CUT = 160.0
+
+
+@pytest.fixture(autouse=True)
+def empty_registry(monkeypatch):
+    """Every test starts with an empty trust registry, as tests/test_infrastructure_cut.py's do."""
+    from collections import OrderedDict
+
+    from fiberq.utils import uuid_utils
+    monkeypatch.setattr(uuid_utils, "_trusted", OrderedDict(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_sourced", set(), raising=False)
+    monkeypatch.setattr(uuid_utils, "_bound", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def canvas_not_rendering(qgis_canvas):
+    """pytest-qgis's canvas draws the layers of QgsProject.instance() in a worker thread; a draw of a GeoPackage
+    a test has just written can leave the test's own connection unable to read it (tests/test_cable_links.py)."""
+    qgis_canvas.setRenderFlag(False)
+    yield
+    qgis_canvas.setRenderFlag(True)
+
+
+@pytest.fixture(autouse=True)
+def quiet_dialogs(monkeypatch):
+    """Generate terminal slacks ends with a modal, which would wait for a click."""
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+
+
+@pytest.fixture
+def instance(qgis_app):
+    """QgsProject.instance(), which the tool reads, emptied around the test, in EPSG:3857 on a real ellipsoid."""
+    from fiberq.utils.measure import clear_cache
+    project = QgsProject.instance()
+    project.clear()
+    project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    project.setEllipsoid("EPSG:7030")
+    clear_cache()
+    yield project
+    project.clear()
+    clear_cache()
+
+
+def _plugin():
+    """The plugin as FiberQ's commands use it, without initGui: its slack manager, its Undo, and the canvas in the
+    project's CRS. Its queue of cut cables is made on first use, as the plugin makes it."""
+    from fiberq.core.slack_manager import SlackManager
+    from fiberq.core.undo_manager import FiberQUndoManager
+    from fiberq.main_plugin import FiberQPlugin
+    from support.fake_iface import FakeIface
+
+    iface = FakeIface()
+    iface.mapCanvas().setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    plugin = FiberQPlugin.__new__(FiberQPlugin)
+    plugin.iface = iface
+    plugin.slack_manager = SlackManager(iface)
+    plugin.undo_manager = FiberQUndoManager(iface)
+    plugin.slack_manager.undo_manager = plugin.undo_manager
+    return plugin
+
+
+@pytest.fixture
+def hooked(instance):
+    """The commit-time hooks initGui installs, in its order, and the plugin; at the end the plugin's queue of cut
+    cables is detached first, as its unload does."""
+    from fiberq.core.commit_dispatch import CommitDispatch
+    from fiberq.core.identity_sync import IdentitySync
+    from fiberq.core.length_sync import LengthSync
+    from fiberq.core.link_sync import LinkSync
+
+    plugin = _plugin()
+    plugin._link_sync = LinkSync(instance, slack_manager=lambda: plugin.slack_manager)
+    hooks = [IdentitySync(instance), plugin._link_sync, LengthSync(instance)]
+    for hook in hooks:
+        hook.attach()
+    dispatch = CommitDispatch(instance, hooks)
+    dispatch.attach()
+    yield plugin
+    pending = getattr(plugin, "_pending_cuts", None)
+    if pending is not None:
+        pending.detach()
+    dispatch.detach()
+    for hook in reversed(hooks):
+        hook.detach()
+
+
+def _feature(layer, geometry, **attrs):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(geometry)
+    for name, value in attrs.items():
+        feature.setAttribute(name, value)
+    return feature
+
+
+def _table(path, table, geometry, fields, rows):
+    """Write one table of the GeoPackage at ``path`` as QGIS writes one: ``rows`` = [(geometry, attributes)]."""
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), table, "memory")
+    if rows:
+        assert mem.dataProvider().addFeatures([_feature(mem, geom, **attrs) for geom, attrs in rows])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = table
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+
+
+def _open(project, path, table, name):
+    layer = QgsVectorLayer("%s|layername=%s" % (path, table), name, "ogr")
+    assert layer.isValid(), name
+    project.addMapLayer(layer)
+    return layer
+
+
+def _line(*xs, y=0.0):
+    return QgsGeometry.fromPolylineXY([QgsPointXY(X + x, Y + y) for x in xs])
+
+
+def _point(x, y=0.0):
+    return QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + y))
+
+
+def _metres(geometry, project):
+    """Ground metres of a line in EPSG:3857, as FiberQ measures a cable."""
+    from fiberq.utils.measure import ground_length
+    return ground_length(geometry, crs=QgsCoordinateReferenceSystem("EPSG:3857"), project=project)
+
+
+def _settle(seconds=0.5):
+    """Let the event loop turn, as it does in QGIS once a save returns."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+
+
+class Network:
+    """C-1, a 400 map unit cable with a bend at 200, and C-2 far from it, in one GeoPackage of
+    QgsProject.instance(); C-1's slack loops, fibre breaks and poles; the relation R-1, C-2 then C-1, numbered as
+    an import numbers it; and C-1's pass-through record, its two poles. ``stored`` is C-1's slack total, its loops'
+    65 m and any metres typed beyond them."""
+
+    def __init__(self, project, path, stored=65.0, slack=True, loops=LOOPS):
+        self.project, self.path = project, path
+        c1, c2 = _line(0.0, 200.0, 400.0), _line(0.0, 300.0, y=500.0)
+        m1, m2 = _metres(c1, project), _metres(c2, project)
+        _table(path, "Underground_cables", "LineString", CABLE_FIELDS, [
+            (c1, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": m1, "slack_m": stored,
+                  "total_len_m": m1 + stored, "fiberq_uuid": "u-c1"}),
+            (c2, {"naziv": "C-2", "od": "P-3", "do": "P-4", "duzina_m": m2, "slack_m": 0.0, "total_len_m": m2,
+                  "fiberq_uuid": "u-c2"})])
+        self.cables = _open(project, path, "Underground_cables", "Underground cables")
+        link = {"cable_layer_id": self.cables.id(), "cable_fid": 1, "cable_uuid": "u-c1"}
+        self.slack = None
+        if slack:
+            _table(path, "Optical_slack", "Point", SLACK_FIELDS, [
+                (_point(x, 2.0), dict(link, tip="Terminal", duzina_m=metres, lokacija="Objekat", strana="od",
+                                      fiberq_uuid="s-%d" % x)) for x, metres in loops])
+            self.slack = _open(project, path, "Optical_slack", "Optical slack")
+        _table(path, "Fiber_break", "Point", BREAK_FIELDS, [
+            (_point(x, 1.0), dict(link, naziv="Fiber break", distance_m=_metres(_line(0.0, x), project),
+                                  fiberq_uuid="b-%d" % x)) for x in BREAKS])
+        self.breaks = _open(project, path, "Fiber_break", "Fiber break")
+        _table(path, "Poles", "Point", POLE_FIELDS,
+               [(_point(x), {"naziv": "P-%d" % i, "fiberq_uuid": "p-%d" % x}) for i, x in enumerate(POLES, 1)])
+        self.poles = _open(project, path, "Poles", "Poles")
+        project.writeEntry(SCOPE, RELATIONS, json.dumps({"relations": [{"name": "R-1", "cables": [
+            {"layer_id": self.cables.id(), "fid": 2, "member_uuid": "u-c2", "order_index": 1},
+            {"layer_id": self.cables.id(), "fid": 1, "member_uuid": "u-c1", "order_index": 2}]}]}))
+        project.writeEntry(SCOPE, LATENT, json.dumps({"cables": {"%s:1" % self.cables.id(): {
+            "cable_uuid": "u-c1", "elements": [
+                {"layer_id": self.poles.id(), "fid": i, "element_uuid": "p-%d" % x, "latent": True}
+                for i, x in enumerate(POLES, 1)]}}}))
+
+    def on_disk(self, table, columns):
+        """``{fiberq_uuid: (columns...)}`` of ``table`` as saved."""
+        with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % self.path, uri=True)) as db:
+            return {row[0]: tuple(row[1:]) for row in db.execute(
+                'SELECT fiberq_uuid, %s FROM "%s"' % (", ".join('"%s"' % c for c in columns), table))}
+
+    def parts(self):
+        """``{FiberQ ID: (fid, slack_m, total_len_m)}`` of the cables as saved."""
+        return self.on_disk("Underground_cables", ("fid", "slack_m", "total_len_m"))
+
+    def new_part(self):
+        """``(FiberQ ID, fid)`` of the part the cut added, as saved."""
+        new = [(uuid, row[0]) for uuid, row in self.parts().items() if uuid not in ("u-c1", "u-c2")]
+        assert len(new) == 1, self.parts()
+        return new[0]
+
+    def loops(self):
+        """``{loop: (cable layer id, cable fid, cable FiberQ ID)}`` as saved."""
+        return self.on_disk("Optical_slack", ("cable_layer_id", "cable_fid", "cable_uuid"))
+
+    def breaks_saved(self):
+        """``{break: (cable fid, cable FiberQ ID, distance_m)}`` as saved."""
+        return self.on_disk("Fiber_break", ("cable_fid", "cable_uuid", "distance_m"))
+
+    def entry(self, key):
+        return json.loads(self.project.readEntry(SCOPE, key, "")[0])
+
+    def link(self, fid, uuid):
+        return (self.cables.id(), fid, uuid)
+
+
+@pytest.fixture
+def network(hooked, tmp_path):
+    return Network(QgsProject.instance(), str(tmp_path / "network.gpkg"))
+
+
+def _tool(plugin):
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    return InfrastructureCutTool(plugin.iface, plugin)
+
+
+def _cut(tool, layer, x, fid=1):
+    return tool._split_feature_at_point(layer, layer.getFeature(fid), QgsPointXY(X + x, Y))
+
+
+def _save(layer):
+    assert layer.commitChanges(), layer.commitErrors()
+
+
+def _findings(project, *rule_ids):
+    """``[(rule, layer, feature, message)]`` of a Validate run of the rules ``rule_ids``."""
+    from fiberq.core.validation_manager import run_validation
+    from fiberq.core.validation_rules import RULES
+
+    result = run_validation(project, rules=[rule for rule in RULES if rule.id in rule_ids])
+    assert not result.rule_errors, result.rule_errors
+    return [(issue.rule_id, issue.layer_name, issue.feature_id, issue.message) for issue in result.issues]
+
+
+@contextlib.contextmanager
+def _warnings_of_the_pass():
+    """The WARNING lines Cut infrastructure's pass logs inside the block; none on a tree without it."""
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    handler = Lines(logging.WARNING)
+    try:
+        from fiberq.core import cut_links
+    except ImportError:     # a tree without the pass after the save: nothing is logged, and the assertions say so
+        cut_links = None
+    if cut_links is not None:
+        cut_links.logger.addHandler(handler)
+    try:
+        yield lines
+    finally:
+        if cut_links is not None:
+            cut_links.logger.removeHandler(handler)
+
+
+def _said(plugin, push):
+    """The texts pushed through the plugin's message bar with its method ``push``."""
+    return [str(call.args[-1]) for call in getattr(plugin.iface.messageBar(), push).call_args_list]
+
+
+# ---------------------------------------------------------------------------
+# The move, on a GeoPackage
+# ---------------------------------------------------------------------------
+
+def test_loops_breaks_relations_and_pass_through_elements_follow_the_parts_once_the_cut_is_saved(
+        hooked, network, instance):
+    """The cut at 160: the new part is the first 160 map units, before the part that keeps C-1. Once the save went
+    through, the loops and the break along the new part name it by its layer, feature number and FiberQ ID; the
+    break on the part that keeps C-1, which now starts at the cut, is measured again from there; the new part joins
+    R-1 before C-1, each member after it numbered one up; the pole along the new part moves to a record of its
+    own; each part's slack total is its own loops. Validate finds nothing for B1, B2, B3 or D4. Before, everything
+    still named the part that kept C-1. The cut's message said they would follow."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    _save(network.cables)
+    _settle()
+
+    new_uuid, new_fid = network.new_part()
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    breaks = network.breaks_saved()
+    assert breaks["b-50"][:2] == (new_fid, new_uuid)
+    assert breaks["b-50"][2] == pytest.approx(_metres(_line(0.0, 50.0), instance)), "its part starts where C-1 did"
+    assert breaks["b-300"][:2] == (1, "u-c1")
+    assert breaks["b-300"][2] == pytest.approx(_metres(_line(CUT, 200.0, 300.0), instance), abs=1e-3), (
+        "measured again from the cut, where the part that keeps C-1 starts now, to the millimetre as the tool")
+    members = network.entry(RELATIONS)["relations"][0]["cables"]
+    assert [(m["fid"], m.get("member_uuid"), m.get("order_index")) for m in members] == [
+        (2, "u-c2", 1), (new_fid, new_uuid, 2), (1, "u-c1", 3)]
+    records = network.entry(LATENT)["cables"]
+    assert [e["element_uuid"] for e in records["%s:1" % network.cables.id()]["elements"]] == ["p-300"]
+    moved = records["%s:%d" % (network.cables.id(), new_fid)]
+    assert ([e["element_uuid"] for e in moved["elements"]], moved.get("cable_uuid")) == (["p-50"], new_uuid)
+    parts = network.parts()
+    assert parts["u-c1"][1] == pytest.approx(40.0) and parts[new_uuid][1] == pytest.approx(25.0)
+    for uuid in ("u-c1", new_uuid):
+        feature = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] == uuid)
+        assert parts[uuid][2] == pytest.approx(_metres(feature.geometry(), instance) + parts[uuid][1])
+    assert _findings(instance, "B1", "B2", "B3", "D4") == []
+    assert _said(hooked, "pushSuccess")[0].endswith(
+        " Save Underground cables to keep the cut, or take it back with QGIS's Undo. When you save, its slack loops,"
+        " fibre breaks, relations and pass-through elements follow the two parts."), _said(hooked, "pushSuccess")
+
+
+def test_nothing_moves_before_the_save_and_a_discarded_cut_leaves_nothing_queued(hooked, network):
+    """Until the save, QGIS's Undo or a discard can still take the cut back: with the event loop turned, every loop,
+    break, relation member and pass-through record still names C-1. Discarding the edits takes the cut back, and
+    the plugin's queue keeps nothing of it, no family and no connection to the cable layer (new API: the queue;
+    mutant: afterRollBack keeps the cut's family)."""
+    receivers = network.cables.receivers(network.cables.afterCommitChanges)
+    relations, latent = network.entry(RELATIONS), network.entry(LATENT)
+    assert _cut(_tool(hooked), network.cables, CUT)
+    _settle()
+    root = network.link(1, "u-c1")
+    assert {f["fiberq_uuid"]: (f["cable_layer_id"], f["cable_fid"], f["cable_uuid"])
+            for f in network.slack.getFeatures()} == dict.fromkeys(("s-0", "s-100", "s-250", "s-400"), root)
+    assert set(network.loops().values()) == {root}
+    assert (network.entry(RELATIONS), network.entry(LATENT)) == (relations, latent)
+    pending = hooked.pending_cuts()
+    assert pending.family_of(network.cables, "u-c1") is not None, "premise: the cut is queued"
+
+    assert network.cables.rollBack()
+    _settle()
+
+    assert pending.family_of(network.cables, "u-c1") is None
+    assert network.cables.receivers(network.cables.afterCommitChanges) == receivers
+    assert set(network.loops().values()) == {root}
+    assert sorted(network.parts()) == ["u-c1", "u-c2"]
+
+
+def test_a_cut_saved_just_before_the_project_closes_still_moves_its_loops_and_breaks(hooked, network):
+    """The cable layer saved, then the project closed before the event loop turned: the loops and breaks move as
+    the project closes, and the log names the relations and pass-through elements that could not follow, which
+    the closing project's entries keep."""
+    layer_id = network.cables.id()
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), network.cables, CUT)
+        _save(network.cables)
+        QgsProject.instance().clear()
+        _settle()
+    new_uuid, new_fid = network.new_part()
+    root, new = (layer_id, 1, "u-c1"), (layer_id, new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {
+        "b-50": (new_fid, new_uuid), "b-300": (1, "u-c1")}
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 25.0))
+    assert [line for line in lines if "relations and pass-through elements of the cut cable u-c1" in line], lines
+
+
+def test_a_saved_cut_whose_layer_goes_after_the_project_s_entries_still_names_them_in_the_log(hooked, network):
+    """The cable layer saved, then the relations and pass-through entries taken off the project and the cable
+    layer removed before the event loop turned, the order in which QGIS 3.22 clears a project: the loops and
+    breaks move as the layer goes, and the log names the relations and pass-through elements that listed the cable
+    when it was cut (mutant: the log reads only the entries the project still holds)."""
+    project = QgsProject.instance()
+    layer_id = network.cables.id()
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), network.cables, CUT)
+        _save(network.cables)
+        for key in (RELATIONS, LATENT):
+            assert project.removeEntry(SCOPE, key)
+        project.removeMapLayer(layer_id)
+        _settle()
+    new_uuid, new_fid = network.new_part()
+    root, new = (layer_id, 1, "u-c1"), (layer_id, new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    assert [line for line in lines if "relations and pass-through elements of the cut cable u-c1" in line], lines
+
+
+def test_a_part_cut_again_before_the_save_takes_the_loops_nearest_to_it(hooked, network, instance):
+    """The new part (0 to 160) cut again at 60 before the save: its longer piece keeps its FiberQ ID and the first
+    60 map units are a third part. Each loop and break goes to the part nearest to it, R-1 lists the three parts in
+    their order along the cable, and each part's slack total is its own loops: 20 m, 5 m and 40 m (before, the
+    second cut found no loop naming the new part, and kept its 25 m and gave the third part none)."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    middle = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    middle_uuid = middle["fiberq_uuid"]
+    assert _cut(tool, network.cables, 60.0, fid=middle.id())
+    in_edit = {f["fiberq_uuid"]: f["slack_m"] for f in network.cables.getFeatures()}
+    first_uuid = next(uuid for uuid in in_edit if uuid not in ("u-c1", "u-c2", middle_uuid))
+    assert (in_edit["u-c1"], in_edit[middle_uuid], in_edit[first_uuid]) == pytest.approx((40.0, 5.0, 20.0))
+    _save(network.cables)
+    _settle()
+
+    parts = network.parts()
+    first = network.link(parts[first_uuid][0], first_uuid)
+    middle_part = network.link(parts[middle_uuid][0], middle_uuid)
+    root = network.link(1, "u-c1")
+    assert network.loops() == {"s-0": first, "s-100": middle_part, "s-250": root, "s-400": root}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {
+        "b-50": first[1:], "b-300": root[1:]}
+    members = network.entry(RELATIONS)["relations"][0]["cables"]
+    assert [(m.get("member_uuid"), m.get("order_index")) for m in members] == [
+        ("u-c2", 1), (first_uuid, 2), (middle_uuid, 3), ("u-c1", 4)]
+    assert (parts["u-c1"][1], parts[middle_uuid][1], parts[first_uuid][1]) == pytest.approx((40.0, 5.0, 20.0))
+    assert _findings(instance, "B1", "B2", "B3", "D4") == []
+
+
+def test_a_part_taken_back_with_qgis_undo_before_the_save_is_left_out(hooked, network, instance):
+    """The new part (0 to 160) cut again at 60, then QGIS's Undo takes that second cut back before the save: the
+    queue still lists the third part, which is not in the layer. It is left out, and everything moves as after the
+    first cut alone: the loops and the break along the new part go to it, R-1 lists C-2, the new part and C-1, and
+    the slack totals are 25 m and 40 m (mutant: a listed part missing at the save stops the whole move)."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    middle = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    assert _cut(tool, network.cables, 60.0, fid=middle.id())
+    assert network.cables.featureCount() == 4, "premise: the second cut added a third part"
+    network.cables.undoStack().undo()
+    assert network.cables.featureCount() == 3, "premise: QGIS's Undo took the second cut back"
+    _save(network.cables)
+    _settle()
+
+    new_uuid, new_fid = network.new_part()
+    assert new_uuid == middle["fiberq_uuid"]
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {"b-50": new[1:], "b-300": root[1:]}
+    members = network.entry(RELATIONS)["relations"][0]["cables"]
+    assert [(m.get("member_uuid"), m.get("order_index")) for m in members] == [
+        ("u-c2", 1), (new_uuid, 2), ("u-c1", 3)]
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 25.0))
+    assert _findings(instance, "B1", "B2", "B3", "D4") == []
+
+
+@pytest.mark.parametrize("stored, remainder", [(65.0, 0.0), (80.0, 15.0)])
+def test_terminal_slacks_generated_on_both_parts_before_the_save_count_on_the_part_they_lie_on(
+        hooked, instance, tmp_path, stored, remainder):
+    """Cut, Generate terminal slacks on both parts, save: each part's slack total is the loops along it, its 20 m
+    terminal loops included, plus, on the part that keeps C-1, the metres typed beyond C-1's loops. With none,
+    Validate's D4 finds nothing (before, the part that keeps C-1 counted the loops along the new part too); with
+    15 m typed, D4 reports that part alone, as it reported C-1 before the cut."""
+    network = Network(instance, str(tmp_path / "network.gpkg"), stored=stored)
+    assert _cut(_tool(hooked), network.cables, CUT)
+    new_temp = next(f.id() for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    network.cables.selectByIds([1, new_temp])
+    hooked.slack_manager.generate_terminal_slack_for_selected()
+    _save(network.cables)
+    _settle()
+
+    new_uuid, _new_fid = network.new_part()
+    saved = network.on_disk("Optical_slack", ("duzina_m", "cable_uuid"))
+    shapes = {f["fiberq_uuid"]: f.geometry() for f in network.cables.getFeatures()}
+    along = {"u-c1": 0.0, new_uuid: 0.0}
+    for loop in network.slack.getFeatures():
+        metres, cable = saved[loop["fiberq_uuid"]]
+        distances = {uuid: shape.distance(loop.geometry()) for uuid, shape in shapes.items()}
+        assert distances[cable] <= min(distances.values()) + 1e-9, (
+            "%s names a part it does not lie along" % loop["fiberq_uuid"], cable, distances)
+        along[cable] += metres
+    assert len(saved) == 8 and along == pytest.approx({"u-c1": 80.0, new_uuid: 65.0}), (
+        "premise: a 20 m terminal loop at each end of each part", saved)
+    parts = network.parts()
+    assert parts["u-c1"][1] == pytest.approx(along["u-c1"] + remainder)
+    assert parts[new_uuid][1] == pytest.approx(along[new_uuid])
+    found = [(rule, fid) for rule, _layer, fid, _message in _findings(instance, "B3", "D4")]
+    assert found == ([("D4", 1)] if remainder else []), found
+
+
+@pytest.mark.parametrize("then", ["pass", "close"])
+def test_a_break_is_measured_again_in_the_crs_the_cut_was_made_in(hooked, network, instance, then):
+    """The project's CRS switched to EPSG:4326 between the cut and the save: the break on the part that keeps C-1
+    is measured again in EPSG:3857, the CRS of the click, by the pass after the save and by the one when the project
+    closes alike (the distance read in EPSG:4326 would take the map units for degrees)."""
+    assert _cut(_tool(hooked), network.cables, CUT)
+    expected = _metres(_line(CUT, 200.0, 300.0), instance)
+    geographic = QgsCoordinateReferenceSystem("EPSG:4326")
+    instance.setCrs(geographic)
+    hooked.iface.mapCanvas().setDestinationCrs(geographic)
+    _save(network.cables)
+    if then == "close":
+        instance.clear()
+    _settle()
+    breaks = network.breaks_saved()
+    assert breaks["b-300"][:2] == (1, "u-c1")
+    assert breaks["b-300"][2] == pytest.approx(expected, abs=1e-3)
+
+
+def _place_slack(plugin, network, x, metres=20.0):
+    """FiberQ's Place slack on C-1 at ``x`` map units from its start, as a click there places it."""
+    from fiberq.tools.slack_tool import SlackPlaceTool
+    from fiberq.utils.errors import OperationErrors
+
+    tool = SlackPlaceTool.__new__(SlackPlaceTool)
+    tool.iface = plugin.iface
+    tool.plugin = plugin
+    tool.canvas = None
+    tool.params = {"tip": "Terminal", "duzina_m": metres, "lokacija": "Objekat"}
+    cable = network.cables.getFeature(1)
+    place = QgsPointXY(X + x, Y)
+    tool._resolve = lambda point: (network.cables, cable, "od", place)
+    tool._nearest_node = lambda point: (None, None, None)
+    with OperationErrors("Place slack", plugin.iface) as errors:
+        tool._place_slack(place, errors)
+    assert errors.problems == []
+
+
+def test_fiberq_redo_of_a_loop_placed_beyond_the_cut_names_the_part_it_lies_on(hooked, network, instance):
+    """Place slack puts a 20 m loop at C-1's start, the cut leaves it on the new part, and the save moves it there.
+    FiberQ's Undo of the placement then deletes it, and its Redo puts it back naming the new part by its layer,
+    feature number and FiberQ ID: only the new part's slack total counts it, and Validate finds nothing for B3 or
+    D4 (mutant: FiberQ Undo is not told of the move, and the Redo puts the loop back on the part that keeps C-1,
+    80 map units away from it)."""
+    _place_slack(hooked, network, 10.0)
+    placed = next(f["fiberq_uuid"] for f in network.slack.getFeatures()
+                  if f["fiberq_uuid"] not in ("s-0", "s-100", "s-250", "s-400"))
+    assert network.parts()["u-c1"][1] == pytest.approx(85.0), "premise: Place slack re-totals C-1"
+    assert network.cables.startEditing()
+    assert _cut(_tool(hooked), network.cables, CUT)
+    _save(network.cables)
+    _settle()
+    new_uuid, new_fid = network.new_part()
+    new = network.link(new_fid, new_uuid)
+    assert network.loops()[placed] == new
+
+    assert hooked.undo_manager.undo() is True
+    assert placed not in network.loops()
+    assert hooked.undo_manager.redo() is True
+
+    assert network.loops()[placed] == new
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 45.0))
+    assert _findings(instance, "B3", "D4") == []
+
+
+def test_with_no_slack_layer_the_cut_adds_none_and_keeps_the_totals_it_set(hooked, instance, tmp_path):
+    """A project with no slack layer: the break along the new part follows it at the save, no layer or column is
+    added, and both parts keep the slack totals the cut gave them, all 65 m on the part that keeps C-1."""
+    network = Network(instance, str(tmp_path / "network.gpkg"), slack=False)
+    layers = sorted(layer.name() for layer in instance.mapLayers().values())
+    columns = {layer.name(): layer.fields().names() for layer in instance.mapLayers().values()}
+    assert _cut(_tool(hooked), network.cables, CUT)
+    _save(network.cables)
+    _settle()
+    new_uuid, new_fid = network.new_part()
+    assert network.breaks_saved()["b-50"][:2] == (new_fid, new_uuid)
+    assert sorted(layer.name() for layer in instance.mapLayers().values()) == layers
+    assert {layer.name(): layer.fields().names() for layer in instance.mapLayers().values()} == columns
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((65.0, 0.0))
+
+
+# ---------------------------------------------------------------------------
+# Each edit mode, in a child process, with the plugin started as QGIS starts it
+# ---------------------------------------------------------------------------
+
+DRIVER = r'''
+import contextlib
+import gc
+import json
+import os
+import sqlite3
+import sys
+import time
+
+REPO = @@REPO@@
+CFG = json.loads(@@CFG@@)
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+
+from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QEventLoop, QTimer
+from qgis.PyQt.QtWidgets import QMessageBox
+
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+from fiberq.main_plugin import FiberQPlugin
+from fiberq.utils.commit_window import CLOSED_TRANSACTION, commit_window
+from fiberq.utils.measure import ground_length
+
+try:
+    from fiberq.core import cut_links
+except ImportError:     # a tree without the pass after the save: nothing moves, and the test's assertions say so
+    cut_links = None
+
+PATH = os.path.join(os.getcwd(), "network.gpkg")
+X, Y = 2437000.0, 5365000.0
+STATE = {"in_save": 0, "started_in_save": 0}
+PASSES, ORDER, FOREIGN = [], [], []
+CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS, POLE_FIELDS = @@FIELDS@@
+
+
+def table(name, geometry, fields, rows):
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    feats = []
+    for geom, attrs in rows:
+        feat = QgsFeature(mem.fields())
+        feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        feats.append(feat)
+    if feats:
+        assert mem.dataProvider().addFeatures(feats)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(PATH):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, PATH, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+
+
+def point(x, y=0.0):
+    return QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + y))
+
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+project.setEllipsoid("EPSG:7030")
+MODE = CFG["mode"]
+if MODE != "disabled":
+    if hasattr(project, "setTransactionMode"):
+        from qgis.core import Qgis
+        project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups if MODE == "auto"
+                                   else Qgis.TransactionMode.BufferedGroups)
+    else:
+        assert MODE == "auto", "QGIS 3.22 has automatic groups only"
+        project.setAutoTransaction(True)
+
+LINE = QgsGeometry.fromPolylineXY([QgsPointXY(X, Y), QgsPointXY(X + 200.0, Y), QgsPointXY(X + 400.0, Y)])
+METRES = ground_length(LINE, QgsVectorLayer("LineString?crs=EPSG:3857", "probe", "memory"), project=project)
+table("Underground_cables", "LineString", CABLE_FIELDS,
+      [(LINE, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": METRES, "slack_m": 65.0,
+               "total_len_m": METRES + 65.0, "fiberq_uuid": "u-c1"})])
+cables = QgsVectorLayer("%s|layername=Underground_cables" % PATH, "Underground cables", "ogr")
+LINK = {"cable_layer_id": cables.id(), "cable_fid": 1, "cable_uuid": "u-c1"}
+table("Optical_slack", "Point", SLACK_FIELDS,
+      [(point(x, 2.0), dict(LINK, tip="Terminal", duzina_m=metres, lokacija="Objekat", strana="od",
+                            fiberq_uuid="s-%d" % x))
+       for x, metres in ((0, 20.0), (100, 5.0), (250, 30.0), (400, 10.0))])
+table("Fiber_break", "Point", BREAK_FIELDS,
+      [(point(x, 1.0), dict(LINK, naziv="Fiber break", distance_m=float(x), fiberq_uuid="b-%d" % x))
+       for x in (50, 300)])
+table("Poles", "Point", POLE_FIELDS, [(point(x), {"naziv": "P-%d" % x, "fiberq_uuid": "p-%d" % x}) for x in (50, 300)])
+# The cable layer reads its GeoPackage again, now that every table is written, as the layers of a project read from
+# the file do: opened before the other tables were written, it left QGIS 3.22 holding the file twice, and in an
+# automatic transaction group the writes to the slack and fibre break layers were then refused ("database is locked").
+cables.setDataSource("%s|layername=Underground_cables" % PATH, "Underground cables", "ogr")
+slack = QgsVectorLayer("%s|layername=Optical_slack" % PATH, "Optical slack", "ogr")
+breaks = QgsVectorLayer("%s|layername=Fiber_break" % PATH, "Fiber break", "ogr")
+poles = QgsVectorLayer("%s|layername=Poles" % PATH, "Poles", "ogr")
+LAYERS = {"cable": cables, "slack": slack, "breaks": breaks, "poles": poles}
+for layer in LAYERS.values():
+    assert layer.isValid(), layer.name()
+project.addMapLayers(list(LAYERS.values()))
+project.writeEntry("StuboviPlugin", "Relacije/relations_v1", json.dumps({"relations": [{"name": "R-1", "cables": [
+    {"layer_id": cables.id(), "fid": 1, "member_uuid": "u-c1"}]}]}))
+project.writeEntry("StuboviPlugin", "LatentElements/latent_v1", json.dumps({"cables": {"%s:1" % cables.id(): {
+    "cable_uuid": "u-c1", "elements": [{"layer_id": poles.id(), "fid": 1, "element_uuid": "p-50", "latent": True},
+                                       {"layer_id": poles.id(), "fid": 2, "element_uuid": "p-300", "latent": True}]}}}))
+
+
+def receivers():
+    out = {"cable_saved": cables.receivers(cables.afterCommitChanges),
+           "cable_discarded": cables.receivers(cables.afterRollBack),
+           "project_removed": project.receivers(project.layersWillBeRemoved)}
+    if hasattr(project, "aboutToBeCleared"):
+        out["project_cleared"] = project.receivers(project.aboutToBeCleared)
+    return out
+
+
+def python_timers_active():
+    return sum(1 for obj in gc.get_objects()
+               if isinstance(obj, QTimer) and not sip.isdeleted(obj) and obj.isActive())
+
+
+PLAIN = receivers()
+PLAIN_TIMERS = python_timers_active()
+
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = FiberQPlugin(FakeIface())
+plugin.initGui()
+plugin.iface.mapCanvas().setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+
+
+def windows():
+    return {key: commit_window(layer) for key, layer in LAYERS.items() if not sip.isdeleted(layer)}
+
+
+if cut_links is not None:
+    _move_links = cut_links.move_links
+
+    def counted(*args, **kwargs):
+        closed = sorted(key for key, window in windows().items() if window == CLOSED_TRANSACTION)
+        PASSES.append({"in_save": STATE["in_save"], "closed": closed, "entries": kwargs.get("entries", True)})
+        ORDER.append("pass")
+        return _move_links(*args, **kwargs)
+
+    cut_links.move_links = counted
+    _detach = cut_links.PendingCuts.detach
+
+    def detach(self):
+        ORDER.append("PendingCuts")
+        return _detach(self)
+
+    cut_links.PendingCuts.detach = detach
+
+from fiberq.core import commit_dispatch, identity_sync, length_sync, link_sync  # noqa: E402
+for _cls in (length_sync.LengthSync, identity_sync.IdentitySync, link_sync.LinkSync, commit_dispatch.CommitDispatch):
+    def _wrap(cls, real):
+        def detach(self):
+            ORDER.append(cls.__name__)
+            return real(self)
+        return detach
+    _cls.detach = _wrap(_cls, _cls.detach)
+
+
+def started(*_a):
+    if STATE["in_save"]:
+        STATE["started_in_save"] += 1
+
+
+for layer in LAYERS.values():
+    layer.editingStarted.connect(started)
+
+EDIT = ["cable"] + (["slack", "poles"] if CFG.get("edit_others") else [])
+for key in EDIT:
+    if not LAYERS[key].isEditable():
+        assert LAYERS[key].startEditing(), key
+tool = InfrastructureCutTool(plugin.iface, plugin)
+CUT = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+NEW = [f["fiberq_uuid"] for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1"]
+if CFG.get("edit_others"):
+    poles.changeAttributeValue(1, poles.fields().indexOf("naziv"), "P-50 moved")
+AFTER_CUT = receivers()
+
+SIGNALS = {"before": "beforeCommitChanges", "after": "afterCommitChanges", "stopped": "editingStopped"}
+
+
+def foreign(where):
+    def slot(*_a):
+        FOREIGN.append(where)
+        if CFG.get("foreign_kind", "loop") == "loop":
+            loop = QEventLoop()
+            QTimer.singleShot(200, loop.quit)
+            (getattr(loop, "exec", None) or loop.exec_)()
+        else:
+            end = time.time() + 0.2
+            while time.time() < end:
+                APP.processEvents()
+                time.sleep(0.005)
+    return slot
+
+
+for where in CFG.get("foreign", []):
+    key, signal = where.split(".")
+    getattr(LAYERS[key], SIGNALS[signal]).connect(foreign(where))
+
+
+def spin(seconds=1.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        APP.processEvents()
+        time.sleep(0.005)
+
+
+def on_disk():
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % PATH, uri=True)) as db:
+        return {
+            "cables": {r[0]: [r[1], r[2]] for r in db.execute(
+                'SELECT fiberq_uuid, fid, slack_m FROM "Underground_cables"')},
+            "slack": {r[0]: [r[1], r[2], r[3]] for r in db.execute(
+                'SELECT fiberq_uuid, cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack"')},
+            "breaks": {r[0]: [r[1], r[2]] for r in db.execute(
+                'SELECT fiberq_uuid, cable_fid, cable_uuid FROM "Fiber_break"')},
+            "poles": {r[0]: r[1] for r in db.execute('SELECT fiberq_uuid, naziv FROM "Poles"')}}
+
+
+TRIGGER = LAYERS[CFG.get("trigger", "cable")]
+STATE["in_save"] += 1
+SAVED = TRIGGER.commitChanges(CFG.get("stop", True))
+STATE["in_save"] -= 1
+ERRORS = TRIGGER.commitErrors()
+THEN = CFG.get("then", "spin")
+pushes = []
+pending = getattr(plugin, "_pending_cuts", None)
+if THEN == "clear":
+    project.clear()
+    spin()
+elif THEN == "unload":
+    timer = getattr(pending, "_timer", None)
+    plugin.unload()
+    spin()
+else:
+    spin()
+    pushes = [str(call.args[-1]) for call in plugin.iface.messageBar().pushWarning.call_args_list]
+    if THEN == "rollback":
+        for layer in LAYERS.values():
+            if layer.isEditable():
+                layer.rollBack()
+        spin()
+    elif THEN == "save":
+        for layer in LAYERS.values():
+            if layer.isEditable():
+                STATE["in_save"] += 1
+                layer.commitChanges()
+                STATE["in_save"] -= 1
+        spin()
+RESULT = {"cut": CUT, "new": NEW, "saved": SAVED, "errors": ERRORS, "passes": PASSES, "foreign": FOREIGN,
+          "started_in_save": STATE["started_in_save"], "pushes": pushes, "disk": on_disk(), "cable_layer": cables.id()
+          if not sip.isdeleted(cables) else None, "order": ORDER, "has_pass": cut_links is not None}
+if THEN != "clear":
+    RESULT["relations"] = json.loads(project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0])
+    RESULT["latent"] = json.loads(project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0])
+if THEN == "unload":
+    RESULT["receivers"] = {"plain": PLAIN, "cut": AFTER_CUT, "unloaded": receivers()}
+    RESULT["timers"] = {"plain": PLAIN_TIMERS, "unloaded": python_timers_active(),
+                        "queue_timer_active": bool(timer is not None and not sip.isdeleted(timer)
+                                                   and timer.isActive())}
+    RESULT["queue_left"] = repr(getattr(plugin, "_pending_cuts", "absent"))
+    if pending is not None:
+        RESULT["queue_holds"] = [bool(pending._families), bool(pending._layers), bool(pending._project_slots),
+                                 pending._timer is not None]
+print("RESULT " + json.dumps(RESULT, default=str), flush=True)
+if THEN != "unload":
+    plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _drive(tmp_path, **cfg):
+    script = tmp_path / "cut_pass.py"
+    script.write_text(DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CFG@@", repr(json.dumps(cfg)))
+                      .replace("@@FIELDS@@", repr((CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS, POLE_FIELDS))),
+                      encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "the child exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    assert result["cut"] is True and result["saved"] is True, output
+    return result, output
+
+
+def _skip_without(mode):
+    if mode == "buffered" and not hasattr(QgsProject(), "setTransactionMode"):
+        pytest.skip("buffered transaction groups arrived in QGIS 3.26")
+
+
+def _rows(result):
+    """``{table: (rows as the cut's move leaves them, rows still naming C-1)}`` of the loops and breaks on disk; None
+    for both when the cut added no part."""
+    disk = result["disk"]
+    new = [uuid for uuid in disk["cables"] if uuid != "u-c1"]
+    if len(new) != 1:
+        return None
+    new_fid = disk["cables"][new[0]][0]
+    layer = result["cable_layer"] or next(iter(disk["slack"].values()))[0]
+    root, part = [layer, 1, "u-c1"], [layer, new_fid, new[0]]
+    return {"slack": ({"s-0": part, "s-100": part, "s-250": root, "s-400": root}, dict.fromkeys(disk["slack"], root)),
+            "breaks": ({"b-50": part[1:], "b-300": root[1:]}, dict.fromkeys(disk["breaks"], root[1:]))}
+
+
+def _moved(result):
+    """True when the loops and breaks along the new part name it on disk and the others still name C-1."""
+    rows = _rows(result)
+    return rows is not None and all(result["disk"][table] == moved for table, (moved, _kept) in rows.items())
+
+
+def _on_the_kept_part(result):
+    """True when every loop and break still names C-1 on disk."""
+    rows = _rows(result)
+    return rows is not None and all(result["disk"][table] == kept for table, (_moved, kept) in rows.items())
+
+
+MODES = ["disabled", "auto", "buffered"]
+
+
+@pytest.mark.parametrize("then", ["spin", "clear"])
+@pytest.mark.parametrize("mode", MODES)
+def test_every_edit_mode_moves_a_saved_cut_once(tmp_path, mode, then):
+    """Ordinary edit buffers, an automatic transaction group and a buffered one, with every commit-time hook
+    attached: the cable layer saved, then the event loop turned or the project closed at once. One pass moves the
+    loops and breaks along the new part to it, and the child exits normally; after the event loop turned, the new
+    part is in R-1 and has its pole in a record of its own, and each part's total is its own loops."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, then=then)
+    assert len(result["passes"]) == 1, output
+    assert _moved(result), output
+    assert result["passes"][0]["closed"] == [], "the pass wrote while a transaction was closed\n" + output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+    if then == "spin":
+        members = result["relations"]["relations"][0]["cables"]
+        assert [m.get("member_uuid") for m in members] == [new_uuid, "u-c1"], output
+        records = result["latent"]["cables"]
+        new_key = "%s:%d" % (result["cable_layer"], cables[new_uuid][0])
+        assert [e["element_uuid"] for e in records[new_key]["elements"]] == ["p-50"], output
+
+
+_FOREIGN = [("slack.after", "loop", "cable"), ("cable.after", "loop", "cable"), ("cable.stopped", "events", "cable"),
+            ("cable.after", "loop", "poles")]
+_FOREIGN_CASES = [*(("auto",) + case for case in _FOREIGN), ("auto", "poles.before", "loop", "poles"),
+                  *(("buffered",) + case for case in _FOREIGN)]
+
+
+@pytest.mark.parametrize("mode, where, kind, trigger", _FOREIGN_CASES)
+def test_another_plugin_s_event_loop_inside_the_save_does_not_run_the_pass_too_soon(
+        tmp_path, mode, where, kind, trigger):
+    """Another plugin runs an event loop, or processes events, inside the save: at a group layer's
+    afterCommitChanges, at the cable layer's own after the queue's slot, or at its editingStopped, the save
+    started from the cable layer or from another layer of the group; in an automatic group also at the
+    beforeCommitChanges of the layer the save started from, after the group committed the others. The pass runs
+    once, never while a transaction of the group is closed (a write then crashes QGIS in an automatic group), and
+    moves the loops and breaks. It runs after the call returned and opens no session inside the save, which would
+    start or save the whole group again: in a buffered group, and in an automatic group unless the event loop
+    runs at the afterCommitChanges or editingStopped of the layer whose save it is, once the group's
+    transaction has ended (mutants: no wait while a transaction is closed, or only while one of the layers it
+    writes is; no wait while a buffered save that stops editing runs; no new look after a wait)."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, foreign=[where], foreign_kind=kind, edit_others=True,
+                            trigger=trigger)
+    assert result["foreign"], "premise: the other plugin's slot ran\n" + output
+    assert len(result["passes"]) == 1, output
+    assert result["passes"][0]["closed"] == [], "the pass ran while a transaction was closed\n" + output
+    assert _moved(result), output
+    assert result["disk"]["poles"]["p-50"] == "P-50 moved", "the user's edit was not saved\n" + output
+    layer, signal = where.split(".")
+    if mode == "buffered" or layer != trigger or signal not in ("after", "stopped"):
+        assert result["passes"][0]["in_save"] == 0, "the pass ran inside the save\n" + output
+        assert result["started_in_save"] == 0, "a session was opened inside the save\n" + output
+
+
+@pytest.mark.parametrize("where", ["slack.after", "breaks.after", "cable.after"])
+def test_a_buffered_save_that_keeps_editing_moves_once_and_loses_none_of_the_user_s_edits(tmp_path, where):
+    """Save Layer Edits in a buffered transaction group, another plugin running an event loop at a layer's
+    afterCommitChanges, then the user saves again: the pass runs once and opens no session inside the save, and
+    the user's edits are saved. In each layer the loops or breaks follow the new part, or, when the pass ran inside
+    the first save and that layer's turn came later, all still name C-1, which Validate's D4 then reports; never a
+    cable that is not there."""
+    _skip_without("buffered")
+    result, output = _drive(tmp_path, mode="buffered", stop=False, then="save", foreign=[where],
+                            edit_others=True)
+    assert result["foreign"], "premise: the other plugin's slot ran\n" + output
+    assert len(result["passes"]) == 1, output
+    assert result["started_in_save"] == 0, "a session was opened inside a save\n" + output
+    assert sorted(result["disk"]["cables"]) == sorted(["u-c1"] + result["new"]), output
+    assert result["disk"]["poles"]["p-50"] == "P-50 moved", output
+    for table, (moved, kept) in _rows(result).items():
+        assert result["disk"][table] in (moved, kept), table + "\n" + output
+
+
+@pytest.mark.parametrize("mode", ["auto", "buffered"])
+def test_save_layer_edits_then_rollback_leaves_the_rows_on_the_part_that_kept_the_cable_and_says_so(tmp_path, mode):
+    """Save Layer Edits in a transaction group keeps the layers editing: the pass writes into the user's sessions
+    at once and the message bar names the layers to save. Their Rollback then takes the moves back with their
+    other edits, and on disk every loop and break still names C-1 (mutant: the pass waits for every new part's
+    feature number, which an automatic group lists as an add until the session ends)."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, stop=False, then="rollback", edit_others=True)
+    assert len(result["passes"]) == 1, output
+    assert any(text.startswith("The slack loops, fibre breaks and slack totals of the cut cable now follow its parts"
+                               " in your unsaved edits of ") for text in result["pushes"]), output
+    assert _on_the_kept_part(result), output
+    assert sorted(result["disk"]["cables"]) == sorted(["u-c1"] + result["new"]), "the cut was saved\n" + output
+
+
+def test_unload_moves_a_saved_cut_first_and_leaves_no_connection_or_timer(tmp_path):
+    """The plugin unloaded right after the save, before the event loop turned: the queue is detached first, and
+    its pass moves the loops, breaks, relation and pass-through record while every commit-time hook is still
+    attached; afterwards the cable layer and the project have the receivers they had before initGui, and no
+    timer of the queue runs."""
+    result, output = _drive(tmp_path, mode="disabled", then="unload")
+    assert _moved(result), output
+    assert result["order"][:2] == ["PendingCuts", "pass"], output
+    assert result["order"].index("pass") < min(result["order"].index(name) for name in (
+        "LengthSync", "IdentitySync", "LinkSync", "CommitDispatch")), output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert [m.get("member_uuid") for m in result["relations"]["relations"][0]["cables"]] == [new_uuid, "u-c1"], (
+        output)
+    receivers = result["receivers"]
+    assert receivers["cut"]["cable_saved"] > receivers["plain"]["cable_saved"], "premise: the queue connected"
+    assert receivers["unloaded"] == receivers["plain"], output
+    assert result["timers"]["unloaded"] <= result["timers"]["plain"], output
+    assert result["timers"]["queue_timer_active"] is False, output
+    assert result["queue_left"] == "None" and result["queue_holds"] == [False, False, False, False], output

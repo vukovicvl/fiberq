@@ -17,6 +17,11 @@ layers of one GeoPackage share one ``QgsTransaction`` object, and a second file
 has its own. It compares the objects themselves, so no connection string is
 parsed.
 
+``still_saving`` tells a write queued for after a save that the save may still
+be writing the layer, so the write waits: what FiberQ Undo waits for, and Cut
+infrastructure's pass after the save of a cut cable, which also waits while
+``buffered_save_running`` sees a buffered group's save that stops editing.
+
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -26,7 +31,7 @@ Foundation, either version 3 of the License, or (at your option) any later
 version.
 """
 
-from qgis.core import Qgis, QgsVectorLayerEditPassthrough
+from qgis.core import Qgis, QgsProject, QgsVectorLayerEditPassthrough
 from qgis.PyQt import sip
 
 #: The layer has no edit buffer: it is not being edited.
@@ -93,3 +98,53 @@ def uses_buffered_groups(project) -> bool:
     if not hasattr(project, "transactionMode"):
         return False  # QGIS 3.22 has no transaction modes, buffered or otherwise
     return project.transactionMode() == Qgis.TransactionMode.BufferedGroups
+
+
+def still_saving(layer, fids) -> bool:
+    """True while a save of ``layer`` may still be writing it: a write queued for after the save waits.
+
+    In buffered transaction groups, while ``layer``'s provider holds the
+    group's transaction: the save is writing the edit buffers through it. And
+    while one of ``fids``, temporary feature numbers of adds, is still an add
+    in ``layer``'s edit buffer: the save has not written the adds yet. Code
+    that runs an event loop inside a save can run a queued write there. The
+    rule FiberQ Undo waits by (``fiberq.core.undo_manager``).
+    """
+    provider = layer.dataProvider()
+    if provider is not None and provider.transaction() is not None and uses_buffered_groups(QgsProject.instance()):
+        return True
+    buffer = layer.editBuffer()
+    return buffer is not None and any(buffer.isFeatureAdded(fid) for fid in fids)
+
+
+def buffered_save_running(project, layers) -> bool:
+    """True while a save of ``project``'s buffered transaction group that stops editing is still running, as
+    one of ``layers`` shows it: a write into one of them now would be lost or would save the group again.
+
+    In buffered groups QGIS releases the group's transaction first and then,
+    layer by layer in no fixed order, clears each layer's edit buffer and
+    emits its ``afterCommitChanges``; a save that stops editing deletes the
+    buffer and emits ``editingStopped`` too. The edit buffer group stays
+    editing until the last layer is done (measured on QGIS 3.40, 4.2 and
+    4.4), so a layer of the group that is no longer editable while the group
+    still edits is one this save has already stopped. Code that runs an event
+    loop at one of those signals can run a write queued for after the save
+    before the save has finished: a write into a layer whose turn has not
+    come is cleared at its turn, and a session opened then starts and saves
+    the whole group again. A layer added to the project while the group edits
+    is a member that stays out of editing until the group's session ends
+    (measured on 4.4): a write waits for that end too, as it could not open
+    that layer before it. A read-only layer is no member.
+
+    What it cannot see: a save that keeps editing (Save Layer Edits) leaves
+    every layer editable when it emits their ``afterCommitChanges``, so there
+    such a save looks like no save at all. False outside buffered groups, and
+    on QGIS 3.22, which has none.
+    """
+    if not uses_buffered_groups(project):
+        return False
+    group = project.editBufferGroup()
+    if group is None or not group.isEditing():
+        return False
+    members = {member.id() for member in group.layers()}
+    return any(layer.id() in members and not layer.isEditable() for layer in layers)

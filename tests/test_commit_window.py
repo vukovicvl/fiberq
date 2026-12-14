@@ -226,3 +226,153 @@ def test_a_buffered_group_is_an_ordinary_buffer(tmp_path):
     assert result["passthrough"] == [False, False, False], output
     assert result["same"] == [False] * 5, output
     assert result["has_id"] == [False, False, False], output
+
+
+# ---------------------------------------------------------------------------
+# A write queued for after a save waits while the save still writes
+# ---------------------------------------------------------------------------
+
+def test_still_saving_answers_as_fiberq_undo_s_wait_does():
+    """Cut infrastructure's pass after the save waits by FiberQ Undo's rule, which ``still_saving`` states once
+    more for any caller: on the same layer in the same state both answer alike. An add still in the edit buffer
+    is being saved; so is a layer whose provider holds a transaction in buffered transaction groups, and not in
+    automatic ones, where it holds one for the whole session (new API: ``still_saving``; mutant: without the
+    buffered groups' clause)."""
+    from fiberq.core.undo_manager import _still_saving
+    from fiberq.utils.commit_window import still_saving
+
+    layer = _memory()
+    states = []
+
+    def both(fids):
+        moves = [((layer.id(), layer.name(), fid, None), "u-%d" % fid) for fid in fids]
+        states.append((list(fids), still_saving(layer, fids), _still_saving(layer, moves)))
+
+    both([-1])
+    assert layer.startEditing()
+    added = QgsFeature(layer.fields())
+    added.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(0, 0), QgsPointXY(5, 0)]))
+    assert layer.addFeature(added)
+    temporary = next(fid for fid in (f.id() for f in layer.getFeatures()) if fid < 0)
+    both([temporary])
+    both([temporary - 7])
+    both([])
+    project = QgsProject.instance()
+    if hasattr(project, "setTransactionMode"):
+        from qgis.core import Qgis
+        provider = layer.dataProvider()
+        provider.transaction = lambda: object()
+        try:
+            for mode in (Qgis.TransactionMode.BufferedGroups, Qgis.TransactionMode.AutomaticGroups):
+                project.setTransactionMode(mode)
+                both([])
+        finally:
+            project.setTransactionMode(Qgis.TransactionMode.Disabled)
+            del provider.transaction
+    assert layer.commitChanges()
+    both([temporary])
+    answers = [(fids, mine) for fids, mine, _undo in states]
+    assert answers == [([-1], False), ([temporary], True), ([temporary - 7], False), ([], False)] + (
+        [([], True), ([], False)] if hasattr(project, "setTransactionMode") else []) + [([temporary], False)]
+    assert all(mine == undo for _fids, mine, undo in states), states
+
+
+SAVE_DRIVER = r'''
+import json
+import os
+import sys
+
+sys.path.insert(0, @@REPO@@)
+
+from qgis.core import (QgsApplication, QgsCoordinateTransformContext, QgsFeature, QgsGeometry, QgsPointXY,
+                       QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], False)
+APP.initQgis()
+
+from qgis.core import Qgis
+from fiberq.utils.commit_window import buffered_save_running
+
+MODE, STOP = @@MODE@@, @@STOP@@
+
+
+def table(path, name, first):
+    mem = QgsVectorLayer("LineString?crs=EPSG:3857&field=naziv:string", name, "memory")
+    feat = QgsFeature(mem.fields())
+    feat.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(0, 0), QgsPointXY(100, 0)]))
+    assert mem.dataProvider().addFeatures([feat])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if not first:
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+    layer = QgsVectorLayer("%s|layername=%s" % (path, name), name, "ogr")
+    assert layer.isValid()
+    return layer
+
+
+project = QgsProject.instance()
+project.setTransactionMode(Qgis.TransactionMode.BufferedGroups if MODE == "buffered"
+                           else Qgis.TransactionMode.AutomaticGroups)
+a = os.path.join(os.getcwd(), "a.gpkg")
+t1, t2 = table(a, "t1", True), table(a, "t2", False)
+project.addMapLayers([t1, t2])
+SEEN = []
+
+
+def probe(layer, signal):
+    def slot(*_a):
+        SEEN.append([layer.name(), signal, buffered_save_running(project, [layer]),
+                     buffered_save_running(project, [t1, t2])])
+    return slot
+
+
+for layer in (t1, t2):
+    layer.afterCommitChanges.connect(probe(layer, "afterCommitChanges"))
+    layer.editingStopped.connect(probe(layer, "editingStopped"))
+
+out = {"before": buffered_save_running(project, [t1, t2])}
+assert t1.startEditing()
+for layer in (t1, t2):
+    if not layer.isEditable():
+        assert layer.startEditing()
+    assert layer.changeAttributeValue(1, layer.fields().indexOf("naziv"), "changed")
+out["editing"] = buffered_save_running(project, [t1, t2])
+out["saved"] = t1.commitChanges(STOP)
+out["seen"] = SEEN
+out["after"] = buffered_save_running(project, [t1, t2])
+for layer in (t1, t2):
+    if layer.isEditable():
+        layer.rollBack()
+print("RESULT " + json.dumps(out), flush=True)
+os._exit(0)
+'''
+
+
+@pytest.mark.parametrize("mode, stop", [("buffered", True), ("buffered", False), ("automatic", True)])
+def test_a_buffered_save_that_stops_editing_runs_until_its_last_layer_is_done(tmp_path, mode, stop):
+    """In a buffered group's save that stops editing, QGIS stops each layer in turn, emitting its
+    afterCommitChanges and editingStopped, while the group itself still edits: at each of them a layer of the
+    group is no longer editable, and a write queued for after the save waits. A save that keeps editing (Save
+    Layer Edits) leaves every layer editable at its afterCommitChanges, where ``buffered_save_running`` cannot
+    see it; where QGIS stops a layer's editing for a moment, at its editingStopped, it sees it too. Before and
+    after the save, and in an automatic group, it sees nothing (new API: ``buffered_save_running``; mutants:
+    without the group's editing state, without the layers' own)."""
+    if not hasattr(QgsProject(), "setTransactionMode"):
+        pytest.skip("transaction modes arrived in QGIS 3.26")
+    script = tmp_path / ("saving_%s_%s.py" % (mode, stop))
+    script.write_text(SAVE_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@MODE@@", repr(mode))
+                      .replace("@@STOP@@", repr(stop)), encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, output
+    assert result["saved"] is True, output
+    assert (result["before"], result["editing"], result["after"]) == (False, False, False), output
+    seen = result["seen"]
+    assert {(name, signal) for name, signal, _own, _both in seen} >= (
+        {("t1", "afterCommitChanges"), ("t2", "afterCommitChanges")}), output
+    for _name, signal, own, both in seen:
+        running = mode == "buffered" and (stop or signal == "editingStopped")
+        assert (own, both) == (running, running), output

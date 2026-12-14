@@ -33,14 +33,23 @@ cable (:func:`fiberq.core.cable_links.rows_of_cable`, over the slack layers
 counts toward the part it is nearer. The new part's slack total is its loops;
 the part that keeps the feature keeps the rest of the stored total, a
 hand-typed remainder included, or its own loops when the stored total is
-smaller than the new part's loops. The loops keep naming the part that keeps
-the feature.
+smaller than the new part's loops. A part of a cable cut earlier and not saved
+since counts the loops that still name the cable and lie nearer to it than to
+the cable's other parts.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
 command back and says what was refused. The tool never saves: the layer stays
 in edit mode, QGIS's Undo takes the cut back in one step, and saving the layer
 keeps it. FiberQ Undo is told of the cut (``FiberQUndoManager.cut``).
+
+**What names the cable follows at the save.** Until then the slack loops,
+fibre breaks, relations and pass-through elements keep naming the part that
+keeps the feature. A cable that something names is queued with the plugin's
+:class:`fiberq.core.cut_links.PendingCuts`, which moves each of them to its
+part once the cable layer's save went through; the message says so. A cable
+whose FiberQ ID another feature holds too is not queued, and a tool built
+without the plugin cuts without moving anything.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -54,16 +63,17 @@ version.
 import re
 import unicodedata
 
-from qgis.core import (QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsPointXY, QgsProject, QgsRectangle,
-                       QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
+from qgis.core import (QgsExpression, QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsPointXY, QgsProject,
+                       QgsRectangle, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
 from qgis.gui import QgsMapTool, QgsVertexMarker
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, Qt
 from qgis.PyQt.QtGui import QColor, QCursor
 
 from ..core import interchange_fields as fm
-from ..core import line_cut
-from ..core.cable_links import (is_cable_layer, link_fields, other_holders, rows_of_cable, slack_layers_of,
-                                slack_total_field)
+from ..core import line_cut, link_entries
+from ..core.cable_links import (is_cable_layer, link_fields, link_layers, other_holders, rows_of_cable,
+                                slack_layers_of, slack_total_field)
+from ..core.cut_links import nearest_part
 from ..core.identity_sync import describe_holders
 from ..core.route_ends import feature_label
 from ..i18n import safe_format
@@ -92,10 +102,14 @@ _DONE_PLAIN = QT_TRANSLATE_NOOP(
     'FiberQCut',
     "{what} was cut: the {kept} part keeps the feature and the {new} part is a new feature. Save {layer} to keep"
     " the cut, or take it back with QGIS's Undo.")
+_FOLLOW = QT_TRANSLATE_NOOP(
+    'FiberQCut', "When you save, its slack loops, fibre breaks, relations and pass-through elements follow the two"
+    " parts.")
 _SHARED = QT_TRANSLATE_NOOP(
     'FiberQCut',
-    "{what} was cut, but its FiberQ ID is also used by {holders}, so all of its slack stays on the part that"
-    " keeps the ID. See Validate rule B4.")
+    "{what} was cut, but its FiberQ ID is also used by {holders}, so all of its slack, and its slack loops,"
+    " fibre breaks, relations and pass-through elements, stay on the part that keeps the ID. See Validate rule"
+    " B4.")
 _AT_END = QT_TRANSLATE_NOOP('FiberQCut', "Click away from the ends of the line to cut it.")
 _GONE = QT_TRANSLATE_NOOP('FiberQCut', "{what} is no longer in {layer}, so nothing was cut.")
 _EMPTY = QT_TRANSLATE_NOOP('FiberQCut', "{what} has no shape to cut, so nothing was cut.")
@@ -302,7 +316,7 @@ class InfrastructureCutTool(QgsMapTool):
         numbered = self._numbered(layer)
         if numbered:
             new.setAttribute(numbered[0], None)
-        self._share_slack(project, layer, current, plan, keep, new, shared=bool(others))
+        remainder = self._share_slack(project, layer, current, plan, keep, new, shared=bool(others))
         self._update_length_fields(layer, keep)
         self._update_length_fields(layer, new)
         new_uuid = generate_uuid() if uuid_index >= 0 else None
@@ -331,8 +345,12 @@ class InfrastructureCutTool(QgsMapTool):
         undo = getattr(self.plugin, "undo_manager", None)
         if undo is not None:
             undo.cut(layer.id(), current.id(), new_uuid)
+        queued = False
+        if not others and uuid_index >= 0:
+            queued = self._queue(project, layer, current, keep.attribute(uuid_index), new, new_uuid, plan, remainder)
         layer.triggerRepaint()
-        self._say_cut(layer, what, plan, others, kept_id=uuid_index >= 0 and not is_blank(parent_uuid))
+        self._say_cut(layer, what, plan, others, kept_id=uuid_index >= 0 and not is_blank(parent_uuid),
+                      queued=queued)
         return True
 
     @staticmethod
@@ -380,7 +398,9 @@ class InfrastructureCutTool(QgsMapTool):
         return ", ".join(problems)
 
     def _share_slack(self, project, layer, current, plan, keep, new, shared):
-        """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one.
+        """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one;
+        the metres of the stored total no loop accounts for, which the part that keeps the feature keeps, or None
+        when there is no slack total to share.
 
         ``shared``: another feature holds the cable's FiberQ ID, so the part
         that keeps it keeps the stored total and the new part gets 0. So it
@@ -390,7 +410,7 @@ class InfrastructureCutTool(QgsMapTool):
         """
         field = slack_total_field(layer) if is_cable_layer(layer) else ""
         if not field:
-            return
+            return None
         index = layer.fields().indexOf(field)
         column = layer.fields()[index]
         stored = _number(current.attribute(index))
@@ -398,29 +418,40 @@ class InfrastructureCutTool(QgsMapTool):
         if loops is None:
             if stored is not None:
                 new.setAttribute(index, self._fitted(column, 0.0))
-            return
+            return None
         keep_loops, new_loops = loops
         if stored is None and not new_loops:
-            return
+            return 0.0
         rest = (stored or 0.0) - new_loops
         kept = max(rest, 0.0) if rest > -_ROUNDING else keep_loops
         keep.setAttribute(index, self._fitted(column, kept))
         new.setAttribute(index, self._fitted(column, new_loops))
+        return max(kept - keep_loops, 0.0)
 
-    @staticmethod
-    def _loops_by_side(project, layer, current, plan):
+    def _loops_by_side(self, project, layer, current, plan):
         """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part)``, of the
         loops that name ``current``; None when a slack layer has no cable reference or length columns.
 
-        A loop whose length is blank counts 0; one no number reads from is
-        left out, as the slack totals leave it out.
+        For a part of a cable cut earlier and not saved since (a family of the
+        plugin's queue), the loops still name the cable: those that lie
+        nearer to ``current`` than to the cable's other parts count. A loop
+        whose length is blank counts 0; one no number reads from is left out,
+        as the slack totals leave it out.
         """
+        source, parts = current, None
+        family = self._family(layer, current)
+        if family is not None:
+            found = self._family_parts(layer, family)
+            if found and any(part.id() == current.id() for part in found):
+                source, parts = found[0], found
         keep_metres = new_metres = 0.0
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
             if not length or not link_fields(slack_layer).layer_id:
                 return None
-            for loop in rows_of_cable(slack_layer, layer, current):
+            for loop in rows_of_cable(slack_layer, layer, source):
+                if parts is not None and parts[nearest_part(loop.geometry(), parts)].id() != current.id():
+                    continue
                 value = loop.attribute(length)
                 metres = _number(value)
                 if metres is None and not is_blank(value):
@@ -430,6 +461,72 @@ class InfrastructureCutTool(QgsMapTool):
                 else:
                     keep_metres += metres or 0.0
         return keep_metres, new_metres
+
+    def _pending(self):
+        """The plugin's queue of cut cables waiting for their save, or None for a tool built without the plugin."""
+        make = getattr(self.plugin, "pending_cuts", None)
+        return make() if callable(make) else None
+
+    def _family(self, layer, feature):
+        """The queued family ``feature`` of ``layer`` belongs to, as its root or a new part; or None."""
+        index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+        if index < 0 or is_blank(feature.attribute(index)) or not is_cable_layer(layer):
+            return None
+        pending = self._pending()
+        return pending.family_of(layer, str(feature.attribute(index))) if pending is not None else None
+
+    @staticmethod
+    def _family_parts(layer, family):
+        """``[root, part, ...]``: the parts of ``family`` as ``layer`` holds them now, its edit buffer included, the
+        root first; [] when the root is not held once."""
+        values = [family.root] + family.members
+        expression = "%s IN (%s)" % (QgsExpression.quotedColumnRef(FIBERQ_UUID_FIELD),
+                                     ", ".join(QgsExpression.quotedString(value) for value in values))
+        held = {}
+        for feature in layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression)):
+            held.setdefault(str(feature[FIBERQ_UUID_FIELD]), []).append(feature)
+        if len(held.get(family.root, [])) != 1:
+            return []
+        return [held[family.root][0]] + [held[value][0] for value in family.members if len(held.get(value, [])) == 1]
+
+    def _queue(self, project, layer, current, root, new, new_uuid, plan, remainder) -> bool:
+        """Queue the cut with the plugin's :class:`~fiberq.core.cut_links.PendingCuts` when something names the
+        cable, or it is a part of a cable queued already: True when queued.
+
+        ``root`` is the FiberQ ID of the part that keeps the feature, ``new``
+        the new part and ``new_uuid`` its FiberQ ID; the family keeps the point
+        the cable starts at and the canvas's CRS now, the CRS a fibre break is
+        measured in again, and ``remainder``, the slack no loop accounts for.
+        """
+        if not is_cable_layer(layer) or is_blank(root) or is_blank(new_uuid):
+            return False
+        pending = self._pending()
+        if pending is None:
+            return False
+        if pending.family_of(layer, str(root)) is None and not self._named(project, layer, current):
+            return False
+        pending.add(layer, str(root), str(new_uuid), new.id(), plan.keep_is_first, plan.original_start,
+                    self.canvas.mapSettings().destinationCrs(), remainder)
+        return True
+
+    @staticmethod
+    def _named(project, layer, feature) -> bool:
+        """True when a slack loop or fibre break, a relation or a pass-through record names ``feature`` of
+        ``layer``."""
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        for link_layer in link_layers(project):
+            for _row in rows_of_cable(link_layer, layer, feature, request):
+                return True
+        index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+        value = feature.attribute(index) if index >= 0 else None
+        relations, latent = link_entries.read_entries(project)
+        for relation in (relations or {}).get("relations") or []:
+            members = relation.get("cables") if isinstance(relation, dict) else None
+            if any(link_entries.member_matches(member, layer.id(), feature.id(), value)
+                   for member in members or []):
+                return True
+        return latent is not None and link_entries.latent_record_key(
+            latent, layer.id(), feature.id(), value) is not None
 
     @staticmethod
     def _change(layer, fid, keep):
@@ -450,10 +547,12 @@ class InfrastructureCutTool(QgsMapTool):
                 return safe_format(_tr(_REFUSED_VALUE), _REFUSED_VALUE, field=layer.fields().at(index).name())
         return None
 
-    def _say_cut(self, layer, what, plan, others, kept_id):
+    def _say_cut(self, layer, what, plan, others, kept_id, queued=False):
         """Say the cut was made, with the lengths of its parts; name the other holders of a shared FiberQ ID.
 
-        ``kept_id``: the part that keeps the feature keeps the FiberQ ID the line had.
+        ``kept_id``: the part that keeps the feature keeps the FiberQ ID the
+        line had; ``queued``: what names the cable follows the parts at the
+        save.
         """
         if others:
             self._flash(safe_format(_tr(_SHARED), _SHARED, what=what, holders=describe_holders(others)))
@@ -464,6 +563,8 @@ class InfrastructureCutTool(QgsMapTool):
             text = safe_format(_tr(_DONE), _DONE, what=what, kept=kept, new=new, layer=layer.name())
         else:
             text = safe_format(_tr(_DONE_PLAIN), _DONE_PLAIN, what=what, kept=kept, new=new, layer=layer.name())
+        if queued:
+            text = text + " " + _tr(_FOLLOW)
         self._say(text, "pushSuccess")
 
     @staticmethod

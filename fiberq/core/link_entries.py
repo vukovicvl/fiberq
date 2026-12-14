@@ -54,6 +54,11 @@ Pairs compare as :func:`fiberq.core.cable_links.same_link` compares them:
 layer ids as stripped text, feature numbers as whole numbers (3, 3.0 and '3'
 are one), so a heal of healed entries writes nothing.
 
+**A cut cable** (:mod:`fiberq.core.cut_links`, once the cut is saved): each
+new part joins the relations of the cable next to the part it was cut from
+(:func:`add_member_next_to`), and the elements along it leave the cable's
+record for one of its own (:func:`split_latent_record`).
+
 The rules are plain Python, with no QGIS import at module level, so the pure
 test stage runs them; the functions after them read the project through QGIS
 and import it inside.
@@ -479,6 +484,72 @@ def rename_layers(relations_data, latent_data, renamed) -> bool:
     return changed
 
 
+def add_member_next_to(relation, anchor, member, after) -> bool:
+    """Put ``member``, a new member of ``relation``, next to ``anchor``, one of its members: after it when
+    ``after``, else before it; True when it was put there.
+
+    Cut infrastructure adds the parts of a cut cable to the relations the
+    cable is in, each beside the part that kept the cable, in their order
+    along it. In a relation whose anchor carries an ``order_index`` (a
+    relation an import numbered), ``member`` takes the anchor's index when it
+    goes before it and the next one when it goes after it, and every member
+    numbered from there on, kept members included, moves one up. In any other
+    relation no index is written: the members' order is the list's.
+    ``member`` also takes the anchor's ``role`` where the anchor has one.
+    """
+    members = relation.get("cables") if isinstance(relation, dict) else None
+    if not isinstance(members, list) or not isinstance(member, dict):
+        return False
+    position = next((index for index, found in enumerate(members) if found is anchor), None)
+    if position is None:
+        return False
+    number = _whole(anchor.get("order_index"))
+    if isinstance(number, int):
+        taken = number + 1 if after else number
+        kept = relation.get("kept_members")
+        for other in members + (kept if isinstance(kept, list) else []):
+            if not isinstance(other, dict):
+                continue
+            found = _whole(other.get("order_index"))
+            if isinstance(found, int) and found >= taken:
+                other["order_index"] = found + 1
+        member["order_index"] = taken
+    if "role" in anchor and "role" not in member:
+        member["role"] = anchor["role"]
+    members.insert(position + 1 if after else position, member)
+    return True
+
+
+def split_latent_record(record, part_of) -> Tuple[object, Dict[object, list]]:
+    """Share the pass-through elements of ``record`` out among the parts of a cut cable.
+
+    ``part_of(element)`` names the part an element goes to, or None for the
+    part that kept the cable: an element at the cut, and one whose feature
+    cannot be named, stay there. Each part's elements keep their order. The
+    answer is ``(record, {part: [elements]})``: ``record`` with the elements
+    that stay, in its own shape (a v1.5.0 list stays a list), and the
+    elements of each other part, as stored (not copies). An element that is
+    not a feature's entry, as the readers skip it, stays.
+    """
+    listed = record.get("elements") if isinstance(record, dict) else record
+    if not isinstance(listed, list):
+        return record, {}
+    staying, moving = [], {}
+    for element in listed:
+        part = part_of(element) if isinstance(element, dict) else None
+        if part is None:
+            staying.append(element)
+        else:
+            moving.setdefault(part, []).append(element)
+    if not moving:
+        return record, {}
+    if isinstance(record, dict):
+        kept = dict(record)
+        kept["elements"] = staying
+        return kept, moving
+    return staying, moving
+
+
 def retarget_element(data, old_pair, new_pair, element_uuid, store=True) -> bool:
     """Point the pass-through elements that name the element at ``old_pair`` at its new place; True when one
     changed.
@@ -535,6 +606,15 @@ def _entries_unreadable(project) -> bool:
     from .project_compat import opened_a_newer_project
 
     return opened_a_newer_project(project.lastSaveVersion().majorVersion(), QGIS_VERSION_INT // 10000, True)
+
+
+def read_entries(project):
+    """``(relations, pass-through)``: the two entries of ``project``, parsed, each None when it is absent,
+    unreadable or of another shape, both None when a newer QGIS than this one saved them. What Cut
+    infrastructure's pass after the save changes and writes back."""
+    if _entries_unreadable(project):
+        return None, None
+    return _read(project, RELATIONS_KEY, "relations"), _read(project, LATENT_KEY, "cables")
 
 
 def point_layers(project) -> list:
@@ -796,8 +876,9 @@ def layers_named(project) -> set:
 
 __all__ = [
     "ELEMENT_UUID", "LATENT_KEY", "LISTED_UUID", "MEMBER_UUID", "RECORD_UUID", "RELATIONS_KEY", "SCOPE",
-    "cable_key", "element_matches", "element_uuid", "entries_changed", "heal_entries", "heal_latent",
-    "heal_relations", "key_pair", "latent_keys_by_uuid", "latent_record_key", "layers_named", "listed_cables",
-    "member_matches", "member_uuid", "pair_of", "point_layers", "record_uuid", "relation_names", "rename_layers",
-    "retarget_element", "same_pair", "storable_uuids", "unwatch", "uuid_text", "watch",
+    "add_member_next_to", "cable_key", "element_matches", "element_uuid", "entries_changed", "heal_entries",
+    "heal_latent", "heal_relations", "key_pair", "latent_keys_by_uuid", "latent_record_key", "layers_named",
+    "listed_cables", "member_matches", "member_uuid", "pair_of", "point_layers", "read_entries", "record_uuid",
+    "relation_names", "rename_layers", "retarget_element", "same_pair", "split_latent_record", "storable_uuids",
+    "unwatch", "uuid_text", "watch",
 ]

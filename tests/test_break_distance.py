@@ -37,6 +37,7 @@ import os
 
 import pytest
 from qgis.core import (
+    QgsCoordinateReferenceSystem,
     QgsField,
     QgsGeometry,
     QgsPointXY,
@@ -139,24 +140,26 @@ def test_left_of_flips_with_the_side_the_click_is_on(qgis_app):
 # The distance the tool records
 # ---------------------------------------------------------------------------
 
-def _break_tool(monkeypatch, iface):
-    from fiberq.addons.fiber_break import FiberBreakTool
+def _break_tool(monkeypatch, iface, crs=None):
+    """The fibre break tool, its canvas in ``crs``; with no ``crs``, measuring in plain cartesian metres."""
+    from fiberq.addons import fiber_break
 
-    tool = FiberBreakTool.__new__(FiberBreakTool)
+    tool = fiber_break.FiberBreakTool.__new__(fiber_break.FiberBreakTool)
     tool.iface = iface
-    monkeypatch.setattr(tool, "_flatten_polyline", lambda g: list(VERTICES))
-    monkeypatch.setattr(tool, "_measure_line", lambda pts: (30.0, Planar()))
+    tool.canvas = _FakeCanvas(crs or QgsCoordinateReferenceSystem("EPSG:3857"))
+    if crs is None:
+        monkeypatch.setattr(fiber_break, "_measurer", lambda crs: Planar())
     tool.snap_marker = _FakeMarker()
     return tool
 
 
-def _cable(project):
+def _cable(project, vertices=VERTICES):
     layer = QgsVectorLayer("LineString?crs=EPSG:3857", "Aerial cables", "memory")
     layer.dataProvider().addAttributes([QgsField("naziv", QVariant.String)])
     layer.updateFields()
     from qgis.core import QgsFeature
     feat = QgsFeature(layer.fields())
-    feat.setGeometry(QgsGeometry.fromPolylineXY(VERTICES))
+    feat.setGeometry(QgsGeometry.fromPolylineXY(vertices))
     layer.startEditing()
     layer.addFeature(feat)
     layer.commitChanges()
@@ -179,14 +182,14 @@ def _break_layer(project):
     return layer
 
 
-def _record(project, monkeypatch, click):
+def _record(project, monkeypatch, click, crs=None, vertices=VERTICES):
     """Record one break at ``click`` and return the distance stored."""
     from fiberq.utils.errors import OperationErrors
 
-    cable = _cable(project)
+    cable = _cable(project, vertices)
     breaks = _break_layer(project)
     iface = FakeIface()
-    tool = _break_tool(monkeypatch, iface)
+    tool = _break_tool(monkeypatch, iface, crs)
     monkeypatch.setattr(tool, "_iter_line_layers", lambda: [cable])
     monkeypatch.setattr(tool, "_ensure_break_layer", lambda: breaks)
 
@@ -217,6 +220,49 @@ def test_the_break_distance_does_not_depend_on_which_side_was_clicked(
 def test_the_break_distance_is_measured_along_the_cable(project, monkeypatch, click, expected):
     """Walking every segment, not a straight line from an earlier vertex."""
     assert _record(project, monkeypatch, click) == pytest.approx(expected, abs=0.01)
+
+
+#: The same bent cable at Niš latitude in EPSG:3857, where a map unit is 0.73 m on the ground: an ellipsoidal
+#: measure and a planar one tell apart.
+NIS = [QgsPointXY(2437000.0 + p.x() * 10, 5365000.0 + p.y() * 10) for p in VERTICES]
+
+
+def _as_v1_7_0_measured(vertices, click, crs):
+    """The distance v1.7.0's tool recorded for ``click``: the segments up to the clicked one walked, then the
+    stretch to the snapped point, each measured on the ellipsoid of the canvas's CRS ``crs``."""
+    from qgis.core import QgsDistanceArea
+
+    line = QgsGeometry.fromPolylineXY(vertices)
+    _sqr, snapped, index_after, _left_of = line.closestSegmentWithContext(click)
+    seg_index = min(max(int(index_after) - 1, 0), len(vertices) - 2)
+    da = QgsDistanceArea()
+    da.setSourceCrs(crs, QgsProject.instance().transformContext())
+    da.setEllipsoid(crs.ellipsoidAcronym())
+    walked = sum(da.measureLine(vertices[i - 1], vertices[i]) for i in range(1, seg_index + 1))
+    return walked + da.measureLine(vertices[seg_index], snapped)
+
+
+@pytest.mark.parametrize("click", [QgsPointXY(2437110.0, 5365050.0), QgsPointXY(2437190.0, 5365090.0)])
+def test_the_tool_records_the_distance_v1_7_0_recorded_on_the_ellipsoid_of_the_canvas_crs(
+        project, monkeypatch, click):
+    """The tool's measure is a function of its own now, which Cut infrastructure uses to measure a break again
+    on a cut part: for the same click on the same cable the tool records what v1.7.0 recorded, to the
+    millimetre, and the function gives that distance (guard, and new API: ``distance_along``; mutant: the
+    function measures planar, 37 % long here)."""
+    from fiberq.utils.errors import OperationErrors
+
+    crs = QgsCoordinateReferenceSystem("EPSG:3857")
+    line = QgsGeometry.fromPolylineXY(NIS)
+    expected = _as_v1_7_0_measured(NIS, click, crs)
+    planar = line.lineLocatePoint(QgsGeometry.fromPointXY(click))
+    assert 0.7 < expected / planar < 0.75, "premise: on the ground, not in map units"
+    recorded = _record(project, monkeypatch, click, crs=crs, vertices=NIS)
+    assert recorded == pytest.approx(round(expected, 3), abs=1e-9)
+    from fiberq.addons.fiber_break import distance_along
+    with OperationErrors("Fiber break", FakeIface()) as errors:
+        metres, snapped = distance_along(line, click, project.mapLayersByName("Aerial cables")[0], crs, errors)
+    assert metres == pytest.approx(expected, rel=1e-12) and not errors.failed
+    assert line.distance(QgsGeometry.fromPointXY(snapped)) < 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -296,9 +342,20 @@ def test_a_mid_span_slack_lands_on_the_cable(project, monkeypatch):
 
 
 class _FakeCanvas:
+    """The canvas as the tools read it: its scale and the CRS its map settings are in."""
+
+    def __init__(self, crs=None):
+        self.crs = crs
+
     @staticmethod
     def mapUnitsPerPixel():
         return 1.0
+
+    def mapSettings(self):
+        return self
+
+    def destinationCrs(self):
+        return self.crs
 
 
 class _FakeMarker:

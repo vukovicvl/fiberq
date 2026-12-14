@@ -289,6 +289,58 @@ def test_change_element_type_s_move_takes_the_element_s_marks_along():
     assert waiting["cables"]["C:1"]["elements"] == [{"layer_id": "OTB", "fid": 4, "element_uuid": "u-otb1"}]
 
 
+def test_a_cut_cable_s_new_part_joins_a_relation_next_to_the_part_it_was_cut_from():
+    """Cut infrastructure adds a cut cable's new part to each relation, before or after the part it was cut from.
+    In a relation an import numbered, the new member takes the anchor's number or the next, and every member
+    numbered from there on, kept members included, moves one up; it takes the anchor's role. In any other
+    relation the list's order is the order (new API: ``add_member_next_to``; mutants: the side ignored, the kept
+    members not numbered again)."""
+    rules = _rules()
+    first = {"layer_id": "L", "fid": 7, "order_index": 1}
+    anchor = {"layer_id": "L", "fid": 1, "member_uuid": "u-1", "order_index": 2, "role": "feeder"}
+    last = {"layer_id": "L", "fid": 9, "order_index": 3}
+    kept = {"layer_id": "K", "fid": 4, "order_index": 5}
+    relation = {"name": "R", "cables": [first, anchor, last], "kept_members": [kept]}
+    before, after = {"layer_id": "L", "fid": 11}, {"layer_id": "L", "fid": 12, "role": "drop"}
+    assert rules.add_member_next_to(relation, anchor, before, after=False)
+    assert relation["cables"] == [first, before, anchor, last]
+    assert [m["order_index"] for m in relation["cables"]] == [1, 2, 3, 4] and kept["order_index"] == 6
+    assert before["role"] == "feeder"
+    assert rules.add_member_next_to(relation, anchor, after, after=True)
+    assert relation["cables"] == [first, before, anchor, after, last]
+    assert [m["order_index"] for m in relation["cables"]] == [1, 2, 3, 4, 5] and kept["order_index"] == 7
+    assert after["role"] == "drop", "a member's own role stays"
+    plain = {"name": "P", "cables": [{"layer_id": "L", "fid": 1}, {"layer_id": "L", "fid": 2}]}
+    member = {"layer_id": "L", "fid": 3}
+    assert rules.add_member_next_to(plain, plain["cables"][0], member, after=True)
+    assert plain["cables"] == [{"layer_id": "L", "fid": 1}, {"layer_id": "L", "fid": 3}, {"layer_id": "L", "fid": 2}]
+    assert all("order_index" not in m for m in plain["cables"])
+    # Only a member of the relation itself anchors, and only a member is added.
+    assert not rules.add_member_next_to(plain, {"layer_id": "L", "fid": 1}, {"layer_id": "L", "fid": 4}, True)
+    assert not rules.add_member_next_to(plain, plain["cables"][0], "L:4", True)
+    assert not rules.add_member_next_to({"name": "X", "cables": "L:1"}, plain["cables"][0], member, True)
+    assert len(plain["cables"]) == 3
+
+
+def test_a_cut_cable_s_pass_through_elements_are_shared_out_among_its_parts_in_their_order():
+    """The elements along a new part leave the record, each part's in their order; those staying keep the
+    record's shape, a v1.5.0 list included, and the record itself is not changed. An entry that is no element
+    stays (new API: ``split_latent_record``; mutant: the record changed in place)."""
+    rules = _rules()
+    a, b, c, d = ({"layer_id": "P", "fid": fid} for fid in range(1, 5))
+    record = {"cable_uuid": "u-1", "elements": [a, b, c, d]}
+    part = {id(a): 2, id(c): 2, id(d): 1}
+    kept, moving = rules.split_latent_record(record, lambda element: part.get(id(element)))
+    assert kept == {"cable_uuid": "u-1", "elements": [b]}
+    assert moving == {2: [a, c], 1: [d]} and moving[2][0] is a
+    assert record == {"cable_uuid": "u-1", "elements": [a, b, c, d]}
+    listed = [a, "P:9", b]
+    kept, moving = rules.split_latent_record(listed, lambda element: 1 if element is b else None)
+    assert (kept, moving) == ([a, "P:9"], {1: [b]}) and listed == [a, "P:9", b]
+    assert rules.split_latent_record(record, lambda element: None) == (record, {})
+    assert rules.split_latent_record({"elements": "P:1"}, lambda element: 1) == ({"elements": "P:1"}, {})
+
+
 # ---------------------------------------------------------------------------
 # Through QGIS: layers, entries and the hooks
 # ---------------------------------------------------------------------------

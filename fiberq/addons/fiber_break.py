@@ -32,6 +32,71 @@ def _break_operation() -> str:
     return QCoreApplication.translate('FiberQBreak', src)
 
 
+def _first_part(geometry):
+    """The vertices of ``geometry``'s first line part, as QgsPointXY; [] when it has none."""
+    try:
+        if geometry.isMultipart():
+            multi = geometry.asMultiPolyline()
+            return [QgsPointXY(p) for p in multi[0]] if multi else []
+        polyline = geometry.asPolyline()
+        return [QgsPointXY(p) for p in polyline] if polyline else []
+    except (RuntimeError, TypeError, ValueError):
+        return []
+
+
+def _measurer(crs):
+    """What measures a break's distance: metres on the ellipsoid of ``crs``, the CRS the click was made in."""
+    da = QgsDistanceArea()
+    da.setSourceCrs(crs, QgsProject.instance().transformContext())
+    da.setEllipsoid(crs.ellipsoidAcronym())
+    return da
+
+
+def distance_along(geometry, point, layer, crs, errors):
+    """How far along the cable ``geometry`` of ``layer`` the point of it nearest ``point`` lies.
+
+    ``(metres, that point)``: from the start of the cable's first part, walking
+    its segments up to the one the point is on, in metres on the ellipsoid of
+    ``crs``, the CRS the click was made in (the canvas's at the click). A
+    point that cannot be located on the cable is measured from the start,
+    and ``errors`` says so; ``(None, point)`` when the cable has no line part.
+    The fibre break tool records what it gives, and Cut infrastructure
+    measures a break again with it once the break lies on a cut part that
+    does not start where the cable did.
+    """
+    # U16: the call answers (sqrDist, closestPoint, indexOfClosestVertexAfter,
+    # leftOf), and v1.5.0 unpacked the FOURTH value as the segment index:
+    # leftOf, -1 or +1 depending on which SIDE of the cable the user clicked
+    # (measured on 3.44.15 and 4.0.3 against a four-vertex line), so the
+    # distance was measured from the wrong vertex for every click except one
+    # on the first segment, and changed with the side clicked for the same
+    # break. The value is what a splicing crew drives to.
+    try:
+        _, snapped, index_after, _left_of = geometry.closestSegmentWithContext(point)
+        # The closest segment runs from vertex index_after - 1 to vertex
+        # index_after, so the segment's own index is one less.
+        seg_index = int(index_after) - 1
+    except (AttributeError, TypeError, ValueError) as exc:
+        # Measuring from the start is the safe fallback, and it is said out
+        # loud: a silently wrong break distance is the defect above.
+        errors.add(layer.name(), f"could not locate the break along the cable: {describe(exc)}")
+        snapped, seg_index = point, 0
+    pts = _first_part(geometry)
+    if not pts:
+        return None, snapped
+    da = _measurer(crs)
+    seg_index = min(max(seg_index, 0), max(0, len(pts) - 2))
+    total = 0.0
+    for i in range(1, seg_index + 1):
+        total += da.measureLine(pts[i - 1], pts[i])
+    try:
+        partial = da.measureLine(pts[seg_index], snapped)
+    except (IndexError, TypeError, ValueError) as exc:
+        errors.add(layer.name(), f"could not measure the last stretch to the break: {describe(exc)}")
+        partial = 0.0
+    return float(total + partial), snapped
+
+
 class FiberBreakTool(QgsMapTool):
     """
     Klik na kabl upisuje tačku u sloj 'Fiber break' sa atributima:
@@ -225,40 +290,6 @@ class FiberBreakTool(QgsMapTool):
                 logger.debug(f"skipping layer while iterating line layers: {e}")
                 continue
 
-    def _flatten_polyline(self, geom: QgsGeometry):
-        """Return list of QgsPointXY vertices for (Multi)LineString geometry; empty list otherwise."""
-        try:
-            if geom.isMultipart():
-                multi = geom.asMultiPolyline()
-                if multi and len(multi) > 0:
-                    return [QgsPointXY(p) for p in multi[0]]
-                return []
-
-            polyline = geom.asPolyline()
-            return [QgsPointXY(p) for p in polyline] if polyline else []
-        except Exception:
-            return []
-
-    def _measure_line(self, pts):
-        da = QgsDistanceArea()
-        try:
-            da.setSourceCrs(
-                self.canvas.mapSettings().destinationCrs(),
-                QgsProject.instance().transformContext(),
-            )
-        except Exception as exc:
-            logger.debug(f"Error in FiberBreakTool._measure_line: {exc}")
-
-        try:
-            da.setEllipsoid(self.canvas.mapSettings().destinationCrs().ellipsoidAcronym())
-        except Exception as exc:
-            logger.debug(f"Error in FiberBreakTool._measure_line: {exc}")
-
-        total = 0.0
-        for i in range(1, len(pts)):
-            total += da.measureLine(pts[i - 1], pts[i])
-        return total, da
-
     def canvasMoveEvent(self, event):
         point = self.toMapCoordinates(event.pos())
         self.snap_marker.setCenter(point)
@@ -310,56 +341,17 @@ class FiberBreakTool(QgsMapTool):
         lyr, feat = nearest
         geom = feat.geometry()
 
-        # U16: this unpacked the FOURTH value as the segment index. The call
-        # answers (sqrDist, closestPoint, indexOfClosestVertexAfter, leftOf),
-        # so seg_index was getting leftOf -- which is -1 or +1 depending on
-        # which SIDE of the cable the user clicked. Measured on 3.44.15 and
-        # 4.0.3 against a four-vertex line: a click near the third segment
-        # reported leftOf = -1 or +1 while the real index was 3.
-        #
-        # Downstream, -1 was clamped to 0 and +1 was used as-is, so the
-        # recorded break distance was measured from the wrong vertex for every
-        # click except one on the first segment -- and it CHANGED depending on
-        # which side of the line the user clicked, for the same break. The
-        # value is what a splicing crew drives to.
-        try:
-            _, snapped_pt, index_after, _left_of = geom.closestSegmentWithContext(map_pt)
-            # The closest segment runs from pts[index_after - 1] to
-            # pts[index_after], so the segment's own index is one less.
-            seg_index = int(index_after) - 1
-        except (AttributeError, TypeError, ValueError) as exc:
-            # Measuring from the start is the safe fallback, and it is said out
-            # loud: a silently wrong break distance is the defect above.
-            errors.add(lyr.name(), f"could not locate the break along the cable: {describe(exc)}")
-            snapped_pt = map_pt
-            seg_index = 0
-
-        pts = self._flatten_polyline(geom)
-        if not pts:
+        # The distance along the cable, measured in the canvas's CRS as the
+        # click is: Cut infrastructure measures a break again with the same
+        # function, in the CRS its own click was made in.
+        distance_m, snapped_pt = distance_along(geom, map_pt, lyr, self.canvas.mapSettings().destinationCrs(), errors)
+        if distance_m is None:
             QMessageBox.warning(
                 self.iface.mainWindow(),
                 "Fiber break",
                 "Cable geometry is not a line.",
             )
             return
-
-        total_len_to_seg = 0.0
-        _, da = self._measure_line(pts)
-
-        if seg_index is None or seg_index < 0:
-            seg_index = 0
-        seg_index = min(seg_index, max(0, len(pts) - 2))
-
-        for i in range(1, seg_index + 1):
-            total_len_to_seg += da.measureLine(pts[i - 1], pts[i])
-
-        try:
-            seg_start = pts[seg_index]
-            partial = da.measureLine(seg_start, snapped_pt)
-        except Exception:
-            partial = 0.0
-
-        distance_m = float(total_len_to_seg + partial)
 
         ev_layer = self._ensure_break_layer()
         if ev_layer is None:
@@ -417,7 +409,7 @@ class FiberBreakTool(QgsMapTool):
             return
         ev_layer.triggerRepaint()
 
-        seg_count = max(0, len(pts) - 1)
+        seg_count = max(0, len(_first_part(geom)) - 1)
         msg = (
             f"Cable layer: {lyr.name()} • "
             f"Feature #{int(feat.id())} • "

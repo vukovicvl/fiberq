@@ -116,6 +116,10 @@ CRITICAL = {
     "fiberq/addons/fiber_break.py": frozenset({
         "FiberBreakTool._record_break",
         "FiberBreakTool.canvasReleaseEvent",
+        # v1.8.0, unclaimed: the measure _record_break made itself, a function
+        # of its own now, which Cut infrastructure's pass after the save uses
+        # to measure a break on a cut part again.
+        "distance_along",
     }),
     # U9: the link storage R12 depends on -- a picture QGIS 4 can finally open
     # is no use if the QGIS 3 save dropped the link. Same precedent as U6's
@@ -378,6 +382,9 @@ CRITICAL = {
         "FiberQUndoManager.moved_into_geopackage",
         # ... and does not vouch for a re-add beside the add it starts from.
         "_waits_holding",
+        # v1.8.0, unclaimed: what it puts back of a slack loop or fibre break
+        # follows the row to the part of a cut cable it was moved to.
+        "FiberQUndoManager.relinked",
     }),
     # R4
     # R4. _export picks the writer and _measured_length / _note_lines are where
@@ -576,6 +583,26 @@ CRITICAL = {
         # slack layer changes, read from inside that save.
         "links_a_save_changes",
     }),
+    # v1.8.0, unclaimed: Cut infrastructure's pass once a cut is saved, which
+    # rewrites the slack loops, fibre breaks, relations, pass-through records
+    # and slack totals that named the cut cable, and its queue's slots, timer,
+    # flush and detach, from which that pass runs.
+    "fiberq/core/cut_links.py": frozenset({
+        "PendingCuts._committed",
+        "PendingCuts._rolled_back",
+        "PendingCuts._layers_will_be_removed",
+        "PendingCuts._cleared",
+        "PendingCuts._run",
+        "PendingCuts._move",
+        "PendingCuts._flush",
+        "PendingCuts.detach",
+        "move_links",
+        "_move_rows",
+        "_write",
+        "_changed",
+        "_move_entries",
+        "_retotal",
+    }),
 }
 
 #: Silent handlers still standing on a hardened path, with the branch that
@@ -671,8 +698,10 @@ ALLOWED_WRITES = {
 #: that logged at debug level around its hint, the hide of its cross, the
 #: edit-session start and the success message of a click, the FiberQ IDs of
 #: the cut parts, its message helper's fallback and the two of its exit are
-#: gone or log at warning now.
-SILENCE_CEILING = 646
+#: gone or log at warning now. The fibre break tool's measure took two, moved
+#: into fiber_break.distance_along: the handlers that logged at debug level
+#: around the CRS and the ellipsoid of the canvas went with _measure_line.
+SILENCE_CEILING = 644
 
 
 # ---------------------------------------------------------------------------
@@ -1038,9 +1067,18 @@ def test_d_package_wide_silence_does_not_grow():
 #: back until FiberQ's own slack command is over; the slack manager's re-total
 #: of those cables, one write per cable layer (retotal_cables, _retotal_layer);
 #: and core/cable_links.py's reading of what a slack layer's save changes
-#: (links_a_save_changes). No R-row moved.
-HARDENED_FUNCTIONS = 275
-HARDENED_FILES = 31
+#: (links_a_save_changes). No R-row moved. Then sixteen, unclaimed (v1.8.0):
+#: fiber_break.distance_along, the measure _record_break made itself, which
+#: Cut infrastructure's pass after the save uses too; that pass, in
+#: core/cut_links.py, a file of its own (move_links, its moves of the slack
+#: loops and fibre breaks, its write and its changes, its moves of the
+#: relations and pass-through records, its re-total of the parts), with its
+#: queue's slots for the cable layer's save and discard, the project's clear
+#: and a layer's removal, its timer's job, its move, its flush and its detach;
+#: and FiberQ Undo's following of a row the pass moved (relinked). No R-row
+#: moved.
+HARDENED_FUNCTIONS = 291
+HARDENED_FILES = 32
 
 
 def test_the_hardened_set_is_not_quietly_narrowed():

@@ -1347,6 +1347,14 @@ class FiberQPlugin:
         except Exception as e:
             logger.debug(f"Error in FiberQPlugin.ui_move_elements: {e}")
 
+    def pending_cuts(self):
+        """Cut infrastructure's queue of cut cables waiting for their save (core/cut_links.py), made on first use:
+        what names a cut cable follows its parts once the cut is saved. unload() detaches it."""
+        if getattr(self, "_pending_cuts", None) is None:
+            from .core.cut_links import PendingCuts
+            self._pending_cuts = PendingCuts(QgsProject.instance(), self.iface, self)
+        return self._pending_cuts
+
     def activate_infrastructure_cut_tool(self):
         try:
             from .addons.infrastructure_cut import InfrastructureCutTool
@@ -2960,6 +2968,18 @@ class FiberQPlugin:
                 QgsProject.instance().readProject.disconnect(slot)
         except Exception as e:
             logger.debug(f"Could not disconnect schema migration slot: {e}")
+
+        # Cut infrastructure's queue of cut cables first (core/cut_links.py): a
+        # cut saved before the unload moves its slack loops, fibre breaks,
+        # relations and pass-through elements now, with every commit-time hook
+        # below still attached; then it leaves no connection or timer behind.
+        try:
+            pending = getattr(self, "_pending_cuts", None)
+            if pending is not None:
+                pending.detach()
+            self._pending_cuts = None
+        except Exception as e:
+            logger.warning(f"Could not stop Cut infrastructure's queue of saved cuts: {e}")
 
         # Stop following geometry edits, and disconnect every per-layer slot it
         # holds -- a live connection surviving a plugin reload would write the

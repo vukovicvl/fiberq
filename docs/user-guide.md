@@ -670,6 +670,9 @@ only; nothing is drawn on the map.
   layer, save the project once with FiberQ 1.8.0 before you remove the layer: the marks and the
   relations then keep the FiberQ ID of each cable and element they name, when that ID belongs to it
   alone.
+- From FiberQ 1.8.0, when Cut infrastructure cuts a cable and you save the cable layer, the new part
+  joins the cable's relations next to the part it was cut from, and the marks of the elements along
+  the new part move to it (section 4.15). Save the project to keep them.
 - Elements count as "along the cable" within 5 map units of it.
 
 ### 4.11 Buildings: Drawing object
@@ -782,14 +785,28 @@ each part's slack is its own loops; slack typed by hand beyond the loops stays o
 The longer part stays the same feature and keeps its feature number. The shorter part is a new
 feature with every attribute of the line, and gets its feature number when you save. Both have their
 lengths recalculated. A line of several parts keeps all of them, and curves and Z and M values are
-kept. Slack loops, fibre breaks, relations and pass-through marks tied to the cable stay tied to the
-longer part. The message bar gives the length of each part, for example "Underground cables 'C-12'
-(ID 7) was cut: the 120.0 m part keeps its FiberQ ID and the 80.0 m part is a new feature. Save
-Underground cables to keep the cut, or take it back with QGIS's Undo." Nothing is cut when you click
-at an end of the line, when the layer cannot be edited, or when the new part would break a NOT NULL
-or UNIQUE rule of the layer's data source; the message bar says why. When another feature also holds
-the cable's FiberQ ID, all of its slack stays on the longer part, and the message bar names the
-other feature.
+kept. The message bar gives the length of each part, for example "Underground cables 'C-12' (ID 7)
+was cut: the 120.0 m part keeps its FiberQ ID and the 80.0 m part is a new feature. Save Underground
+cables to keep the cut, or take it back with QGIS's Undo." Nothing is cut when you click at an end
+of the line, when the layer cannot be edited, or when the new part would break a NOT NULL or UNIQUE
+rule of the layer's data source; the message bar says why.
+
+From FiberQ 1.8.0 the slack loops, fibre breaks, relations and pass-through marks tied to a cut
+cable follow its parts when you save the cable layer; until then they stay tied to the longer part,
+so QGIS's Undo can still take the cut back. When something is tied to the cable, the message bar
+adds "When you save, its slack loops, fibre breaks, relations and pass-through elements follow the
+two parts." At the save, each slack loop and fibre break moves to the part it lies on (one at the
+cut stays on the longer part), and a fibre break on a part that no longer starts where the cable
+started is measured again from that part's start. The new part joins each relation of the cable,
+next to the part it was cut from, and the pass-through marks along it move with it. Each part's
+slack is then its own loops, the slack typed by hand staying on the longer part. A part you cut
+again before saving counts as a part of the same cable. If you are editing the slack or fibre break
+layer at that moment, the changes join your edits, and the message bar names the layers to save.
+When the save happens as the project closes, the slack loops and fibre breaks still move, but the
+relations and pass-through marks stay with the longer part, and FiberQ's log says so. When another
+feature also holds the cable's FiberQ ID, all of its slack, and its slack loops, fibre breaks,
+relations and pass-through marks, stay on the longer part, and the message bar names the other
+feature.
 
 **Fiber break** marks a fibre fault. Click at the fault: FiberQ adds a point on the nearest cable,
 in the **Fiber break** layer, and reports the cable and the distance along it from its start (the

@@ -1,0 +1,965 @@
+"""
+FiberQ - What names a cut cable follows its parts once the cut is saved
+
+Cut infrastructure cuts a cable in two inside the cable layer's edit session
+(:mod:`fiberq.addons.infrastructure_cut`): the part that is not shorter keeps
+the feature and its FiberQ ID, the other part is a new feature with a FiberQ
+ID of its own. Until the cut is saved, what names the cable keeps naming the
+part that kept the feature, since QGIS's Undo or a discard can still take the
+cut back: its slack loops and fibre breaks, by its layer and feature number
+and by its FiberQ ID (:mod:`fiberq.core.cable_links`), and the optical
+relations and the pass-through record that list it
+(:mod:`fiberq.core.link_entries`). Once the save went through,
+:class:`PendingCuts` moves each of them to the part it belongs to
+(:func:`move_links`).
+
+**Families.** A cut cable is a family: its root, the FiberQ ID the cable had,
+which the part that kept the feature holds, and its new parts, each with the
+part it was cut from and its side of that cut. Cutting a part of the family
+again before the save adds the new part to the family, so every part counts
+at the save. Families are kept per cable layer, by FiberQ ID, never by a
+feature number, which the save changes; a cable whose FiberQ ID another
+feature holds too is never queued (Validate's rule B4).
+
+**When the pass runs.** The cable layer's ``afterCommitChanges`` marks its
+families due and starts a single-shot timer the object owns: a write from the
+signal itself crashes QGIS in an automatic transaction group, and a buffered
+transaction group emits the signal for each of its layers in turn. Before it
+writes anything, the timer's job looks at the project's layers, and while one
+of these holds it writes nothing, opens no session, keeps the families due
+and looks again ``_WAIT_MS`` later, as often as it takes:
+
+* a layer of the project is an automatic group's buffer whose transaction
+  was committed (:data:`~fiberq.utils.commit_window.CLOSED_TRANSACTION`): the
+  group's save is still running, from that layer or another, and a write
+  there crashes QGIS, while a session opened then starts the group again
+  inside its save;
+* a save of a buffered transaction group that stops editing is still running,
+  as the cable layer or a slack or fibre break layer shows it
+  (:func:`~fiberq.utils.commit_window.buffered_save_running`): QGIS clears a
+  layer's edit buffer at its turn, so a write into a layer whose turn has not
+  come is lost, and a session opened then saves the whole group again;
+* the save may still be writing the cable layer
+  (:func:`~fiberq.utils.commit_window.still_saving`, FiberQ Undo's rule), told
+  the new parts' temporary feature numbers of an ordinary edit buffer: in an
+  automatic group a new part has its saved number at once, and the group's
+  buffer lists it as an add until the session ends.
+
+Then the job takes the due families off its list first, since a group's save
+emits the signal again, and moves each one. A cable layer's ``afterRollBack``
+drops its families that are not due: a discarded cut leaves nothing to move.
+What the job cannot see: in a buffered group's save that keeps editing (Save
+Layer Edits), another plugin's event loop at a layer's ``afterCommitChanges``
+can run it inside the save, and a slack or break layer whose turn comes later
+loses the moves. Those rows stay on the part that kept the cable, and
+Validate's rule D4 reports both parts' slack totals. In an automatic group,
+such an event loop at the ``afterCommitChanges`` or ``editingStopped`` of the
+layer whose save it is runs the job there too, once the group's transaction
+has ended: its session starts the group's editing again inside that save, and
+the moves are saved.
+
+**What moves** (:func:`move_links`), into the session the user keeps open on
+a layer, unsaved, with one message-bar line naming the layers to save, or else
+in a session of its own, committed:
+
+* each slack loop and fibre break of the root goes to the part it lies
+  nearest to, the root included (a tie stays on the root), with that part's
+  layer and feature number and its FiberQ ID where the ID names it alone
+  (:func:`~fiberq.core.cable_links.link_uuid`); FiberQ Undo follows the move
+  (:meth:`~fiberq.core.undo_manager.FiberQUndoManager.relinked`);
+* a fibre break whose part does not start where the cable started is measured
+  again from that part's start, with the fibre break tool's own measure
+  (:func:`fiberq.addons.fiber_break.distance_along`), in the CRS the cut was
+  made in;
+* each new part joins every relation that lists the root, next to the part it
+  was cut from, before it or after it
+  (:func:`~fiberq.core.link_entries.add_member_next_to`);
+* the pass-through elements along a new part move to a record of its own,
+  their order kept (:func:`~fiberq.core.link_entries.split_latent_record`); an
+  element at the cut, or one whose feature cannot be found, stays on the root;
+* the slack totals: the root gets its loops plus the slack typed by hand
+  beyond them, as the cut left it, and every other part its own loops, counted
+  in the cable layer's slack layers
+  (:func:`~fiberq.core.cable_links.slack_layers_of`). With no slack layer
+  there, the totals the cut set stay, and no layer or column is added.
+
+A part undone before the save is not there, and is left out; nothing moves
+when the root is not there. Nothing is guessed: a row, an entry or an element
+that cannot be named is left as it is, and the log says so. One log line
+gives the counts.
+
+**When the project is cleared, a layer removed, and at unload.** When the
+project is cleared (``aboutToBeCleared``, or ``layersWillBeRemoved`` on QGIS
+3.22, which lacks it), or a cable layer with families is removed, its due
+families move their slack loops, fibre breaks and slack totals at once, and
+leave the relations and pass-through elements, which the project holds, as
+they are: the log names the cuts whose entries did not move.
+:meth:`PendingCuts.detach`, which the plugin's unload calls before it
+detaches its commit-time hooks, moves the due families with every hook still
+attached, then disconnects everything and stops the timer. Nothing is
+connected until a cut is queued.
+
+Copyright (C) Vladimir Vukovic
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+"""
+
+import functools
+import math
+from collections import Counter
+
+from qgis.core import (QgsCoordinateTransform, QgsExpression, QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsProject,
+                       QgsVectorLayer)
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
+
+from ..i18n import safe_format
+from ..models.schema import canonical_layer_name
+from ..utils.commit_window import CLOSED_TRANSACTION, buffered_save_running, commit_window, still_saving
+from ..utils.errors import OperationErrors, check_commit, describe
+from ..utils.logger import get_logger
+from ..utils.measure import ground_length
+from ..utils.uuid_utils import FIBERQ_UUID_FIELD, is_blank
+from . import interchange_fields as fm
+from . import link_entries
+from .cable_links import link_fields, link_layers, link_uuid, rows_of_cable, slack_layers_of, slack_total_field
+from .identity_sync import holders_of
+from .link_sync import fiberq_retotals, note_retotalled
+from .undo_manager import _STILL_SAVING_MS
+
+logger = get_logger(__name__)
+
+#: How long, in milliseconds, the job waits before it looks again at a save that still writes: FiberQ Undo's wait.
+_WAIT_MS = _STILL_SAVING_MS
+
+#: The title of the pass's messages and the name of its edit commands, as the Cut's own.
+_TITLE = QT_TRANSLATE_NOOP('FiberQCut', "Cut infrastructure")
+_OPEN = QT_TRANSLATE_NOOP(
+    'FiberQCut',
+    "The slack loops, fibre breaks and slack totals of the cut cable now follow its parts in your unsaved edits of"
+    " {layers}: save {layers} to keep them.")
+_NO_SESSION = QT_TRANSLATE_NOOP(
+    'FiberQCut', "it would not start editing, so {count} slack loop(s) or fibre break(s) still name the cut cable")
+_REFUSED = QT_TRANSLATE_NOOP('FiberQCut', "it refused the new cable reference of feature {fid}")
+_TOTALS_REFUSED = QT_TRANSLATE_NOOP(
+    'FiberQCut', "it would not take the new slack totals of the parts of the cut cable")
+_RELATIONS = QT_TRANSLATE_NOOP('FiberQStore', "Optical relations")
+_LATENT = QT_TRANSLATE_NOOP('FiberQStore', "Pass-through elements")
+
+#: The name of the fibre break layer, whose rows carry the distance along their cable.
+_BREAK_LAYER = "Fiber break"
+_DISTANCE_FIELD = "distance_m"
+
+#: How much closer than the root another part must be to take a row: closer by float noise alone is a tie.
+_TIE = 1e-9
+
+
+def _tr(text):
+    return QCoreApplication.translate('FiberQCut', text)
+
+
+def _text(value) -> str:
+    """A FiberQ ID as stripped text; '' for a blank one."""
+    return "" if is_blank(value) else str(value).strip()
+
+
+class Family:
+    """A cut cable and its new parts, from its first cut to the save that keeps them.
+
+    ``root`` is the FiberQ ID the cable had, which the part that kept the
+    feature holds; ``cuts`` lists each cut as ``(FiberQ ID of the part cut,
+    FiberQ ID of the new part, True when the new part is the second)``, in
+    the order they were made; ``temporary`` the new parts' feature numbers at
+    the cut; ``original_start`` the point the cable started at before its
+    first cut, and ``crs`` the canvas's CRS at that cut, in which a fibre
+    break is measured again; ``remainder`` the metres of the cable's slack
+    total no loop accounted for at its latest cut, which the root keeps.
+    :func:`move_links` reads nothing else, so a caller that cuts a cable
+    another way can build one.
+    """
+
+    def __init__(self, layer_id, root, original_start, crs, remainder=0.0):
+        self.layer_id = layer_id
+        self.root = _text(root)
+        self.original_start = QgsPointXY(original_start)
+        self.crs = crs
+        self.remainder = float(remainder or 0.0)
+        self.cuts = []
+        self.temporary = []
+        #: What of 'relations' and 'pass-through elements' named the root when the family was made: what a flush
+        #: names when the project holds neither entry any more (QGIS 3.22 clears them before it removes the layers).
+        self.named = []
+        #: True once the cable layer's save went through.
+        self.due = False
+
+    @property
+    def members(self) -> list:
+        """The new parts' FiberQ IDs, in the order they were cut."""
+        return [child for _parent, child, _after in self.cuts]
+
+    def holds(self, value) -> bool:
+        """True when ``value`` is the root's FiberQ ID or a new part's."""
+        value = _text(value)
+        return bool(value) and (value == self.root or value in self.members)
+
+
+class PendingCuts:
+    """The cut cables of a project waiting for their save, and the pass that moves what names them (the module
+    docstring).
+
+    One instance per plugin load, made on first use by
+    ``FiberQPlugin.pending_cuts()``; :meth:`detach` is safe to call twice.
+    ``plugin`` is read for its FiberQ Undo when a pass runs.
+    """
+
+    def __init__(self, project=None, iface=None, plugin=None):
+        self._project = project
+        self.iface = iface
+        self.plugin = plugin
+        #: layer id -> {root FiberQ ID: Family}
+        self._families = {}
+        #: layer id -> (layer, [(signal name, slot)]), for the cable layers with families.
+        self._layers = {}
+        #: The project signals connected, as (name, slot).
+        self._project_slots = []
+        self._timer = None
+        #: True while the job runs, so that an event loop inside one of its saves cannot run it again.
+        self._running = False
+
+    @property
+    def project(self):
+        if self._project is None:
+            self._project = QgsProject.instance()
+        return self._project
+
+    # --- the families -----------------------------------------------------
+
+    def family_of(self, layer, value):
+        """The family of ``layer`` whose root or new part holds the FiberQ ID ``value``, or None."""
+        for family in self._families.get(layer.id(), {}).values():
+            if family.holds(value):
+                return family
+        return None
+
+    def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None):
+        """Cut infrastructure cut the feature of ``layer`` holding the FiberQ ID ``parent`` in two.
+
+        ``child`` is the FiberQ ID of the new part and ``child_fid`` its feature
+        number now; ``after`` is True when the new part is the second part of
+        the cut. A part of a family already queued joins that family;
+        otherwise ``parent`` is the root of a new one, which takes
+        ``original_start``, the point the cable starts at, and ``crs``, the
+        canvas's CRS at the cut. ``remainder`` is the metres of the stored
+        slack total no loop accounted for: it is kept when ``parent`` is the
+        root.
+        """
+        parent, child = _text(parent), _text(child)
+        if not parent or not child:
+            return
+        family = self.family_of(layer, parent)
+        if family is None:
+            family = Family(layer.id(), parent, original_start, crs, remainder)
+            family.named = _entries_naming(self.project, layer, family)
+            self._families.setdefault(layer.id(), {})[parent] = family
+            self._connect(layer)
+        elif parent == family.root and remainder is not None:
+            family.remainder = float(remainder)
+        family.cuts.append((parent, child, bool(after)))
+        if child_fid is not None:
+            family.temporary.append(int(child_fid))
+
+    def _take(self, layer_id, family):
+        """``family`` off the list: once its pass starts, or when it is dropped."""
+        families = self._families.get(layer_id, {})
+        if families.get(family.root) is family:
+            del families[family.root]
+        if not families:
+            self._families.pop(layer_id, None)
+
+    # --- the connections, made on demand ------------------------------------
+
+    def _connect(self, layer):
+        """Connect ``layer``'s save and discard, and the project's clear and layer removal, once each."""
+        layer_id = layer.id()
+        if layer_id not in self._layers:
+            slots = []
+            for name, method in (("afterCommitChanges", self._committed), ("afterRollBack", self._rolled_back)):
+                slot = functools.partial(method, layer_id)
+                getattr(layer, name).connect(slot)
+                slots.append((name, slot))
+            self._layers[layer_id] = (layer, slots)
+        if not self._project_slots:
+            project = self.project
+            wanted = [("layersWillBeRemoved", self._layers_will_be_removed)]
+            if hasattr(project, "aboutToBeCleared"):
+                wanted.append(("aboutToBeCleared", self._cleared))
+            for name, slot in wanted:
+                getattr(project, name).connect(slot)
+                self._project_slots.append((name, slot))
+
+    def _disconnect(self, layer_id):
+        """Disconnect what :meth:`_connect` connected to the layer ``layer_id``."""
+        layer, slots = self._layers.pop(layer_id, (None, []))
+        if layer is None or sip.isdeleted(layer):
+            return      # a deleted layer took its connections with it
+        for name, slot in slots:
+            try:
+                getattr(layer, name).disconnect(slot)
+            except (RuntimeError, TypeError) as e:
+                logger.warning(f"Cut infrastructure was not connected to {name} of layer {layer_id}: {e}")
+
+    def _tidy(self):
+        """Disconnect each layer with no family left, and the project once no family is left at all."""
+        for layer_id in [layer_id for layer_id in self._layers if layer_id not in self._families]:
+            self._disconnect(layer_id)
+        if self._families or not self._project_slots:
+            return
+        connected, self._project_slots = self._project_slots, []
+        for name, slot in connected:
+            try:
+                getattr(self.project, name).disconnect(slot)
+            except (RuntimeError, TypeError) as e:
+                logger.warning(f"Cut infrastructure could not leave the project's {name}: {e}")
+
+    # --- the slots --------------------------------------------------------
+
+    def _committed(self, layer_id, *_signal_extras):
+        """``afterCommitChanges`` of a cable layer with families: they are due; the job runs once the event loop
+        turns."""
+        try:
+            families = self._families.get(layer_id)
+            if not families:
+                return
+            for family in families.values():
+                family.due = True
+            self._start(0)
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not queue the cable references of a saved cut: {e}")
+
+    def _rolled_back(self, layer_id, *_signal_extras):
+        """``afterRollBack``: the cuts not saved yet were discarded with the rest of the session."""
+        try:
+            for family in [family for family in self._families.get(layer_id, {}).values() if not family.due]:
+                self._take(layer_id, family)
+            self._tidy()
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not forget a discarded cut: {e}")
+
+    def _layers_will_be_removed(self, payload):
+        """``layersWillBeRemoved`` carries layer ids, or layers: a removed cable layer's due families move their
+        rows now (the module docstring), and its families go."""
+        try:
+            removed = set()
+            for item in payload or []:
+                removed.add(item if isinstance(item, str) else item.id())
+            for layer_id in [layer_id for layer_id in self._families if layer_id in removed]:
+                self._flush(layer_id)
+            self._tidy()
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not move the cable references of a removed layer's cuts: {e}")
+
+    def _cleared(self, *_signal_extras):
+        """``aboutToBeCleared``: every due family moves its rows now (the module docstring), and every family
+        goes."""
+        try:
+            for layer_id in list(self._families):
+                self._flush(layer_id)
+            self._tidy()
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not move the cable references of the cuts as the project "
+                           f"closed: {e}")
+
+    # --- the job ------------------------------------------------------------
+
+    def _start(self, msec):
+        """Start the job's timer, made the first time it is needed, to fire in ``msec`` milliseconds."""
+        if self._timer is None:
+            self._timer = QTimer()
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self._run)
+        self._timer.start(msec)
+
+    def _run(self):
+        """The timer's job (the module docstring)."""
+        if self._running:
+            self._start(_WAIT_MS)
+            return
+        self._running = True
+        try:
+            wait = False
+            for layer_id in list(self._families):
+                due = [family for family in self._families.get(layer_id, {}).values() if family.due]
+                if not due:
+                    continue
+                layer = self._layer(layer_id)
+                if layer is None:
+                    for family in due:
+                        self._take(layer_id, family)
+                    continue
+                if self.saving(layer, due):
+                    wait = True
+                    continue
+                for family in due:
+                    self._take(layer_id, family)
+                for family in due:
+                    self._move(layer, family, entries=True)
+            if wait:
+                self._start(_WAIT_MS)
+            self._tidy()
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not move the cable references of a saved cut: {e}")
+        finally:
+            self._running = False
+
+    def saving(self, layer, families) -> str:
+        """Why the pass for ``families`` of the cable layer ``layer`` must wait for a save that still writes, or
+        '' when it need not (the module docstring)."""
+        project = self.project
+        if any(commit_window(other) == CLOSED_TRANSACTION for other in project.mapLayers().values()
+               if isinstance(other, QgsVectorLayer)):
+            return "closed transaction"
+        layers = [layer] + [other for other in link_layers(project) if other.id() != layer.id()]
+        if buffered_save_running(project, layers):
+            return "buffered save"
+        temporary = [fid for family in families for fid in family.temporary if fid < 0]
+        if still_saving(layer, temporary):
+            return "still saving"
+        return ""
+
+    def _layer(self, layer_id):
+        """The cable layer ``layer_id``, or None when it is gone."""
+        entry = self._layers.get(layer_id)
+        layer = entry[0] if entry is not None else None
+        if layer is None or sip.isdeleted(layer):
+            layer = self.project.mapLayer(layer_id)
+        return layer if isinstance(layer, QgsVectorLayer) and layer.isValid() else None
+
+    def _move(self, layer, family, entries):
+        """:func:`move_links` for ``family`` of ``layer``, reported under the Cut's title; the message-bar line
+        when it wrote into a session the user keeps open."""
+        undo = getattr(self.plugin, "undo_manager", None) if self.plugin is not None else None
+        done = {}
+        with OperationErrors(_tr(_TITLE), self.iface, absorb=True) as errors:
+            done = move_links(self.project, layer, family, errors, undo=undo, entries=entries)
+        opened = done.get("open") or []
+        if opened:
+            names = ", ".join(opened)
+            text = safe_format(_tr(_OPEN), _OPEN, layers=names)
+            try:
+                self.iface.messageBar().pushWarning(_tr(_TITLE), text)
+            except (AttributeError, RuntimeError) as e:
+                logger.warning(f"Cut infrastructure: {text} ({e})")
+        return done
+
+    def _flush(self, layer_id):
+        """The project is cleared or the cable layer ``layer_id`` removed: its due families move their rows now,
+        not their entries, unless a save still writes; every family of the layer goes. The log names the entries
+        that still name a root, as the project holds them, or as they were when the family was made once the
+        project holds neither entry (QGIS 3.22 clears them before it removes the layers)."""
+        families = list(self._families.get(layer_id, {}).values())
+        for family in families:
+            self._take(layer_id, family)
+        layer = self._layer(layer_id)
+        due = [family for family in families if family.due]
+        if not due or layer is None:
+            return
+        reason = self.saving(layer, due)
+        for family in due:
+            if reason:
+                logger.warning(f"{layer.name()}: the cut of the cable {family.root} was saved, but its save was "
+                               f"still writing ({reason}) when the layer left the project, so its slack loops, fibre "
+                               f"breaks, relations and pass-through elements still name the part that kept it")
+                continue
+            self._move(layer, family, entries=False)
+            left = _entries_naming(self.project, layer, family)
+            if not left and link_entries.read_entries(self.project) == (None, None):
+                left = family.named
+            if left:
+                logger.warning(f"{layer.name()}: the layer left the project before the {' and '.join(left)} of the "
+                               f"cut cable {family.root} could follow its parts; they still name the part that kept it")
+
+    def detach(self):
+        """Move the due families (unless a save still writes), then disconnect everything and stop the timer. Safe
+        to call twice."""
+        try:
+            for layer_id in list(self._families):
+                layer = self._layer(layer_id)
+                due = [family for family in self._families.get(layer_id, {}).values() if family.due]
+                for family in list(self._families.get(layer_id, {}).values()):
+                    self._take(layer_id, family)
+                if layer is None or not due:
+                    continue
+                reason = self.saving(layer, due)
+                for family in due:
+                    if reason:
+                        logger.warning(f"{layer.name()}: FiberQ was unloaded while the save of the cut of the cable "
+                                       f"{family.root} was still writing ({reason}), so its slack loops, fibre "
+                                       f"breaks, relations and pass-through elements still name the part that "
+                                       f"kept it")
+                        continue
+                    self._move(layer, family, entries=True)
+        except Exception as e:
+            logger.warning(f"Cut infrastructure could not move the cable references of a saved cut at unload: {e}")
+        finally:
+            self._families.clear()
+            timer, self._timer = self._timer, None
+            if timer is not None:
+                timer.stop()
+                try:
+                    timer.timeout.disconnect(self._run)
+                except (RuntimeError, TypeError) as e:
+                    logger.warning(f"Cut infrastructure's timer was not connected: {e}")
+            self._tidy()
+
+
+# --- the pass ---------------------------------------------------------------
+
+def move_links(project, cable_layer, family, errors, undo=None, entries=True) -> dict:
+    """Move what names the cut cable of ``family`` in ``cable_layer`` to its parts, once the cut is saved (the
+    module docstring).
+
+    ``errors`` collects what could not be moved; ``undo`` is FiberQ Undo, told
+    of each row moved; with ``entries`` False the relations and pass-through
+    elements are left as they are. Runs inside
+    :func:`~fiberq.core.link_sync.fiberq_retotals`: a save of its own notes
+    the cables it changes, and the parts, re-totalled here, are left alone
+    when it closes. The answer counts what moved: ``loops``, ``breaks``,
+    ``measured`` (breaks measured again), ``relations`` (memberships added),
+    ``elements``, ``totals``, and ``open``, the names of the layers written
+    into a session the user keeps open.
+    """
+    done = Counter()
+    opened = []
+    with fiberq_retotals():
+        parts = _parts(cable_layer, family)
+        if len(parts) < 2:
+            if not parts:
+                logger.warning(f"{cable_layer.name()}: the part of the cut cable {family.root} that kept it is not "
+                               f"in the layer once, so nothing that names it was moved to its parts")
+            return {"open": opened}
+        for link_layer in link_layers(project):
+            _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened)
+        if entries:
+            _move_entries(project, cable_layer, parts, family, done)
+        _retotal(project, cable_layer, parts, family, errors, done, opened)
+    logger.info(f"{cable_layer.name()}: the cut cable {family.root} saved in {len(parts)} parts: "
+                f"{done['loops']} slack loop(s), {done['breaks']} fibre break(s) ({done['measured']} measured "
+                f"again), {done['relations']} relation membership(s) and {done['elements']} pass-through element(s) "
+                f"moved, {done['totals']} slack total(s) written")
+    result = dict(done)
+    result["open"] = opened
+    return result
+
+
+def _parts(cable_layer, family) -> list:
+    """``[root, new part, ...]``, the family's parts as saved, read in one query by FiberQ ID: [] when the root is
+    not held once by a saved feature; a new part not held once by one is left out."""
+    index = cable_layer.fields().indexOf(FIBERQ_UUID_FIELD)
+    if index < 0:
+        return []
+    wanted = [family.root] + family.members
+    expression = "%s IN (%s)" % (QgsExpression.quotedColumnRef(FIBERQ_UUID_FIELD),
+                                 ", ".join(QgsExpression.quotedString(value) for value in wanted))
+    found = {}
+    for feature in cable_layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression)):
+        found.setdefault(_text(feature.attribute(index)), []).append(feature)
+    root = found.get(family.root, [])
+    if len(root) != 1 or root[0].id() < 0:
+        return []
+    parts = [root[0]]
+    for value in family.members:
+        held = found.get(value, [])
+        if len(held) == 1 and held[0].id() >= 0:
+            parts.append(held[0])
+        elif held:
+            logger.warning(f"{cable_layer.name()}: the part {value} of the cut cable {family.root} is held "
+                           f"{len(held)} times or not saved, so nothing moves to it")
+    return parts
+
+
+def _transform(source_layer, cable_layer, project):
+    """A transform from ``source_layer``'s CRS to the cable layer's, or None when they are the same."""
+    if source_layer.crs() == cable_layer.crs():
+        return None
+    return QgsCoordinateTransform(source_layer.crs(), cable_layer.crs(), project)
+
+
+def _in_cable_crs(geometry, transform):
+    """``geometry`` in the cable layer's CRS: a copy, transformed when ``transform`` is given."""
+    copy = QgsGeometry(geometry)
+    if transform is not None:
+        copy.transform(transform)
+    return copy
+
+
+def nearest_part(geometry, parts) -> int:
+    """The index in ``parts``, the root first, of the part ``geometry`` lies nearest to; a tie, or a geometry no
+    distance is measured to, stays with the root (0)."""
+    if geometry is None or geometry.isEmpty():
+        return 0
+    distances = [part.geometry().distance(geometry) for part in parts]
+    if any(distance < 0 for distance in distances):
+        return 0
+    best = min(distances)
+    if distances[0] <= best + _TIE:
+        return 0
+    return distances.index(best)
+
+
+def _starts_at(part, point) -> bool:
+    """True when the first vertex of ``part`` is ``point``."""
+    vertices = part.geometry().vertices()
+    if not vertices.hasNext():
+        return False
+    first = vertices.next()
+    return QgsPointXY(first.x(), first.y()).compare(point, 1e-9 * max(1.0, abs(point.x()), abs(point.y())))
+
+
+def _point_of(geometry):
+    """A row's point, or None for a geometry with none."""
+    if geometry is None or geometry.isEmpty():
+        return None
+    point = geometry.asPoint() if not geometry.isMultipart() else geometry.centroid().asPoint()
+    return QgsPointXY(point)
+
+
+def _same_value(old, new) -> bool:
+    """True when the stored ``old`` already reads ``new``: blanks alike, numbers to the micrometre, text as text."""
+    if is_blank(old) or is_blank(new):
+        return is_blank(old) and is_blank(new)
+    if isinstance(new, float):
+        try:
+            return math.isclose(float(old), new, rel_tol=0.0, abs_tol=1e-6)
+        except (TypeError, ValueError):
+            return False
+    return str(old).strip() == str(new).strip()
+
+
+def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened):
+    """The slack loops or fibre breaks of ``link_layer`` that name the root: each to its nearest part, a break
+    measured again where its part does not start where the cable started."""
+    from ..addons.fiber_break import distance_along
+
+    fields = link_fields(link_layer)
+    if not fields.layer_id and not fields.uuid:
+        return
+    names = link_layer.fields()
+    is_break = canonical_layer_name(link_layer.name()) == _BREAK_LAYER
+    distance = _DISTANCE_FIELD if is_break and names.indexOf(_DISTANCE_FIELD) >= 0 else ""
+    transform = _transform(link_layer, cable_layer, project)
+    starts = [_starts_at(part, family.original_start) for part in parts]
+    links = {}
+    writes, moved = {}, []
+    for row in rows_of_cable(link_layer, cable_layer, parts[0]):
+        geometry = _in_cable_crs(row.geometry(), transform)
+        target = nearest_part(geometry, parts)
+        part = parts[target]
+        changes = {}
+        if target:
+            if target not in links:
+                value = link_uuid(cable_layer, part, link_layer, errors=errors) if fields.uuid else None
+                links[target] = [(name, wanted) for name, wanted in (
+                    (fields.layer_id, cable_layer.id()), (fields.fid, int(part.id())), (fields.uuid, value)) if name]
+            changes.update(links[target])
+        if distance and not starts[target]:
+            point = _point_of(geometry)
+            metres = distance_along(part.geometry(), point, cable_layer, family.crs, errors)[0] if point else None
+            if metres is not None:
+                changes[distance] = round(metres, 3)
+        changes = {name: value for name, value in changes.items() if not _same_value(row[name], value)}
+        if not changes:
+            continue
+        writes[row.id()] = changes
+        if target:
+            moved.append((row, target))
+            done["breaks" if is_break else "loops"] += 1
+        if distance in changes:
+            done["measured"] += 1
+    if not writes:
+        return
+    written = _write(link_layer, writes, errors)
+    if written == "open":
+        opened.append(link_layer.name())
+    if not written:
+        for row, _target in moved:
+            done["breaks" if is_break else "loops"] -= 1
+        return
+    if undo is None:
+        return
+    for row, target in moved:
+        value = row[FIBERQ_UUID_FIELD] if names.indexOf(FIBERQ_UUID_FIELD) >= 0 else None
+        undo.relinked(link_layer.id(), value, dict(links[target]))
+
+
+def _write(layer, writes, errors) -> str:
+    """Write ``writes``, ``{fid: {column: value}}``, into ``layer``: into the session the user keeps open, unsaved,
+    in one edit command ('open'), or else in a session of its own, committed ('saved'); '' when it was refused,
+    which ``errors`` says, with nothing left in the layer's edit buffer that this began."""
+    title = _tr(_TITLE)
+    if layer.isEditable():
+        layer.beginEditCommand(title)
+        if _changed(layer, writes, errors):
+            layer.endEditCommand()
+            return "open"
+        layer.destroyEditCommand()
+        return ""
+    if not layer.startEditing():
+        errors.add(layer.name(), safe_format(_tr(_NO_SESSION), _NO_SESSION, count=len(writes)))
+        return ""
+    if _changed(layer, writes, errors) and check_commit(layer, errors):
+        return "saved"
+    if not layer.rollBack():
+        logger.warning(f"{layer.name()}: what Cut infrastructure began to write is still in its edit buffer")
+    return ""
+
+
+def _changed(layer, writes, errors) -> bool:
+    """Every change of ``writes`` made in ``layer``'s session; False at the first one refused, said."""
+    fields = layer.fields()
+    for fid, changes in sorted(writes.items()):
+        for name, value in changes.items():
+            if not layer.changeAttributeValue(fid, fields.indexOf(name), value):
+                errors.add(layer.name(), safe_format(_tr(_REFUSED), _REFUSED, fid=fid))
+                return False
+    return True
+
+
+# --- the relations and pass-through elements ------------------------------------
+
+def _storable(project, cable_layer, parts) -> dict:
+    """``{part index: FiberQ ID}`` of the new parts whose ID an entry may keep: it names the part alone."""
+    items = [(_text(part.attribute(FIBERQ_UUID_FIELD)), cable_layer.id(), part.id()) for part in parts[1:]]
+    allowed = link_entries.storable_uuids(project, items)
+    return {index: item[0] for index, item in enumerate(items, start=1) if item in allowed}
+
+
+def _move_entries(project, cable_layer, parts, family, done):
+    """Add each new part to the relations listing the root, and move the pass-through elements along it to a
+    record of its own; each entry written once, when it changed."""
+    from .project_store import write_json_entry
+
+    relations, latent = link_entries.read_entries(project)
+    if relations is None and latent is None:
+        return
+    root = parts[0]
+    storable = _storable(project, cable_layer, parts)
+    index_of = {_text(part.attribute(FIBERQ_UUID_FIELD)): index for index, part in enumerate(parts)}
+    written = []
+    if relations is not None and _follow_relations(relations, cable_layer, parts, family, index_of, storable, done):
+        if write_json_entry(link_entries.SCOPE, link_entries.RELATIONS_KEY, relations,
+                            QCoreApplication.translate('FiberQStore', _RELATIONS), project=project):
+            written.append("relations")
+    if latent is not None and _follow_latent(project, latent, cable_layer, parts, storable, done):
+        if write_json_entry(link_entries.SCOPE, link_entries.LATENT_KEY, latent,
+                            QCoreApplication.translate('FiberQStore', _LATENT), project=project):
+            written.append("pass-through elements")
+    if written:
+        link_entries.entries_changed(project)
+        logger.info(f"{cable_layer.name()}: the {' and '.join(written)} name the parts of the cut cable "
+                    f"{_text(root.attribute(FIBERQ_UUID_FIELD))}")
+
+
+def _member(cable_layer, part, value) -> dict:
+    """A relation member naming ``part``: its pair, and its FiberQ ID ``value`` when it may be kept."""
+    member = {"layer_id": cable_layer.id(), "fid": int(part.id())}
+    if value:
+        member[link_entries.MEMBER_UUID] = value
+    return member
+
+
+def _follow_relations(relations, cable_layer, parts, family, index_of, storable, done) -> bool:
+    """Each new part joins every relation listing the root, next to the part it was cut from, in the order the
+    cuts were made; True when a relation changed."""
+    root = parts[0]
+    changed = False
+    for relation in relations.get("relations") or []:
+        if not isinstance(relation, dict) or not isinstance(relation.get("cables"), list):
+            continue
+        anchors = {}
+        for member in relation["cables"]:
+            if link_entries.member_matches(member, cable_layer.id(), root.id(), family.root):
+                anchors[family.root] = member
+                break
+        if not anchors:
+            continue
+        for parent, child, after in family.cuts:
+            index = index_of.get(child)
+            if index is None:
+                continue        # undone before the save
+            anchor = anchors.get(parent)
+            if anchor is None:
+                logger.warning(f"{cable_layer.name()}: the part {child} of the cut cable {family.root} was not "
+                               f"added to the relation {relation.get('name', '')!r}: the part it was cut from is "
+                               f"not there")
+                continue
+            entry = _member(cable_layer, parts[index], storable.get(index))
+            if link_entries.add_member_next_to(relation, anchor, entry, after):
+                anchors[child] = entry
+                done["relations"] += 1
+                changed = True
+    return changed
+
+
+def _element_points(project, cable_layer, elements) -> dict:
+    """``{id(element): geometry in the cable layer's CRS}`` of the pass-through elements whose feature is found:
+    by its FiberQ ID, the holder its pair names among several; by its pair when it has none."""
+    from .cable_links import is_fiberq_point_layer
+
+    layers = [layer for layer in project.mapLayers().values() if is_fiberq_point_layer(layer)]
+    values = {link_entries.element_uuid(element) for element in elements} - {""}
+    holders = holders_of(project, values, layers=layers) if values else {}
+    points = {}
+    for element in elements:
+        own = link_entries.element_uuid(element)
+        pair = link_entries.pair_of(element)
+        place = None
+        if own:
+            found = [(holder.layer_id, holder.fid) for holder in holders.get(own, [])]
+            if pair in found:
+                place = pair
+            elif len(found) == 1:
+                place = found[0]
+        elif pair is not None:
+            place = pair
+        if place is None:
+            continue
+        layer = project.mapLayer(place[0])
+        if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+            continue
+        feature = layer.getFeature(int(place[1]))
+        if not feature.isValid() or not feature.hasGeometry():
+            continue
+        points[id(element)] = _in_cable_crs(feature.geometry(), _transform(layer, cable_layer, project))
+    return points
+
+
+def _follow_latent(project, latent, cable_layer, parts, storable, done) -> bool:
+    """The pass-through elements along a new part go to a record of its own, under its key, with its FiberQ ID;
+    True when the entry changed. A part whose key another record holds keeps none: they stay on the root."""
+    records = latent.get("cables")
+    if not isinstance(records, dict):
+        return False
+    root = parts[0]
+    key = link_entries.latent_record_key(latent, cable_layer.id(), root.id(), root.attribute(FIBERQ_UUID_FIELD))
+    if key is None or key not in records:
+        return False
+    record = records[key]
+    listed = record.get("elements") if isinstance(record, dict) else record
+    if not isinstance(listed, list):
+        return False
+    points = _element_points(project, cable_layer, [element for element in listed if isinstance(element, dict)])
+    free = {index for index in range(1, len(parts))
+            if link_entries.cable_key(cable_layer.id(), parts[index].id()) not in records}
+
+    def part_of(element):
+        geometry = points.get(id(element))
+        index = nearest_part(geometry, parts) if geometry is not None else 0
+        return index if index in free else None
+
+    kept, moving = link_entries.split_latent_record(record, part_of)
+    if not moving:
+        return False
+    records[key] = kept
+    for index, elements in sorted(moving.items()):
+        entry = {"elements": elements}
+        if storable.get(index):
+            entry[link_entries.RECORD_UUID] = storable[index]
+        records[link_entries.cable_key(cable_layer.id(), parts[index].id())] = entry
+        done["elements"] += len(elements)
+    return True
+
+
+def _entries_naming(project, cable_layer, family) -> list:
+    """What of 'relations' and 'pass-through elements' names the root of ``family``: what a flush left behind."""
+    root = _parts(cable_layer, family)[:1]
+    if not root:
+        return []
+    relations, latent = link_entries.read_entries(project)
+    left = []
+    if relations is not None and any(
+            link_entries.member_matches(member, cable_layer.id(), root[0].id(), family.root)
+            for relation in relations.get("relations") or [] if isinstance(relation, dict)
+            for member in relation.get("cables") or []):
+        left.append("relations")
+    if latent is not None and link_entries.latent_record_key(latent, cable_layer.id(), root[0].id(),
+                                                             family.root) is not None:
+        left.append("pass-through elements")
+    return left
+
+
+# --- the slack totals ---------------------------------------------------------
+
+def _loops_of(slack_layers, cable_layer, part, errors):
+    """The metres of the loops that name ``part`` in ``slack_layers``, as the slack totals count them; None when a
+    loop's length cannot be read, which ``errors`` says."""
+    metres = 0.0
+    for slack_layer in slack_layers:
+        length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        for loop in rows_of_cable(slack_layer, cable_layer, part, request):
+            value = loop[length]
+            if is_blank(value):
+                continue
+            try:
+                metres += float(value)
+            except (TypeError, ValueError) as exc:
+                errors.add(slack_layer.name(), f"slack feature {loop.id()}: {describe(exc)}")
+                return None
+    return metres
+
+
+def _fitted(field, value):
+    """``value`` as the column can hold it: a whole number for an integer column."""
+    name = (field.typeName() or "").lower()
+    if any(kind in name for kind in ("int", "integer", "whole")):
+        return int(round(value))
+    return value
+
+
+def _retotal(project, cable_layer, parts, family, errors, done, opened):
+    """Each part's slack total, once the loops moved: the root its loops plus the family's remainder, every other
+    part its own loops; only a figure that differs is written. Every part is noted as re-totalled, so that what
+    the pass's own saves noted leaves it alone."""
+    for part in parts:
+        note_retotalled(cable_layer.id(), part.id(), _text(part.attribute(FIBERQ_UUID_FIELD)))
+    field = slack_total_field(cable_layer)
+    slack_layers = slack_layers_of(project, cable_layer)
+    if not field or not slack_layers:
+        return
+    for slack_layer in slack_layers:
+        if not link_fields(slack_layer).layer_id or not fm.actual_field(slack_layer.fields().names(), "duzina_m"):
+            logger.warning(f"{slack_layer.name()} has no cable reference or slack length columns, so the slack "
+                           f"totals of the parts of the cut cable {family.root} stay as the cut left them")
+            return
+    fields = cable_layer.fields()
+    has_total = fields.indexOf("total_len_m") >= 0
+    writes = {}
+    for index, part in enumerate(parts):
+        metres = _loops_of(slack_layers, cable_layer, part, errors)
+        if metres is None:
+            continue
+        if index == 0:
+            metres += family.remainder
+        changes = {field: _fitted(fields.field(field), metres)}
+        if has_total:
+            changes["total_len_m"] = float(ground_length(part.geometry(), cable_layer, project=project)) + metres
+        changes = {name: value for name, value in changes.items() if not _same_value(part[name], value)}
+        if changes:
+            writes[part.id()] = changes
+    if not writes:
+        return
+    written = _write(cable_layer, writes, errors)
+    if not written:
+        errors.add(cable_layer.name(), _tr(_TOTALS_REFUSED))
+        return
+    done["totals"] += len(writes)
+    if written == "open":
+        opened.append(cable_layer.name())
+    cable_layer.triggerRepaint()
+
+
+__all__ = ["Family", "PendingCuts", "move_links", "nearest_part"]
