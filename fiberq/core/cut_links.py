@@ -107,11 +107,18 @@ that cannot be named is left as it is, and the log says so. One log line
 gives the counts.
 
 **When the project is cleared, a layer removed, and at unload.** When the
-project is cleared (``aboutToBeCleared``, or ``layersWillBeRemoved`` on QGIS
-3.22, which lacks it), or a cable layer with families is removed, its due
-families move their slack loops, fibre breaks and slack totals at once, and
-leave the relations and pass-through elements, which the project holds, as
-they are: the log names the cuts whose entries did not move.
+project is cleared (``aboutToBeCleared``, or on QGIS 3.22, which lacks it, a
+``layersWillBeRemoved`` carrying every layer of the project), or a cable layer
+with families is removed, its due families move their slack loops, fibre
+breaks and slack totals at once, and leave the relations and pass-through
+elements, which the project holds, as they are: the log names the cuts whose
+entries did not move. A clear drops every edit session with the project, so
+there the pass writes into a layer still being edited only when the session
+holds nothing else and is in no transaction group, and commits it, the layer
+left editing; any other such layer is left as it is, the log names the rows or
+totals that stay, and the message bar says nothing. When only the cable layer
+is removed, the project stays, and the moves join the open sessions as after
+a save.
 :meth:`PendingCuts.detach`, which the plugin's unload calls before it
 detaches its commit-time hooks, moves the due families with every hook still
 attached, then disconnects everything and stops the timer. Nothing is
@@ -137,8 +144,8 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
-from ..utils.commit_window import (CLOSED_TRANSACTION, buffered_save_running, commit_window, still_saving,
-                                   uses_buffered_groups)
+from ..utils.commit_window import (CLOSED_TRANSACTION, buffered_save_running, commit_window, is_passthrough,
+                                   still_saving, uses_buffered_groups)
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
@@ -176,6 +183,9 @@ _DISTANCE_FIELD = "distance_m"
 
 #: How much closer than the root another part must be to take a row: closer by float noise alone is a tie.
 _TIE = 1e-9
+
+#: What :func:`_write` answers when, as the project is cleared, it left a layer the user keeps editing as it is.
+_LEFT = "left"
 
 
 def _tr(text):
@@ -387,8 +397,10 @@ class PendingCuts:
             removed = set()
             for item in payload or []:
                 removed.add(item if isinstance(item, str) else item.id())
+            # QGIS 3.22 has no aboutToBeCleared: its clear removes every layer at once.
+            clearing = not hasattr(self.project, "aboutToBeCleared") and removed >= set(self.project.mapLayers())
             for layer_id in [layer_id for layer_id in self._families if layer_id in removed]:
-                self._flush(layer_id)
+                self._flush(layer_id, clearing)
             self._tidy()
         except Exception as e:
             logger.warning(f"Cut infrastructure could not move the cable references of a removed layer's cuts: {e}")
@@ -398,7 +410,7 @@ class PendingCuts:
         goes."""
         try:
             for layer_id in list(self._families):
-                self._flush(layer_id)
+                self._flush(layer_id, clearing=True)
             self._tidy()
         except Exception as e:
             logger.warning(f"Cut infrastructure could not move the cable references of the cuts as the project "
@@ -469,13 +481,13 @@ class PendingCuts:
             layer = self.project.mapLayer(layer_id)
         return layer if isinstance(layer, QgsVectorLayer) and layer.isValid() else None
 
-    def _move(self, layer, family, entries):
+    def _move(self, layer, family, entries, clearing=False):
         """:func:`move_links` for ``family`` of ``layer``, reported under the Cut's title; the message-bar line
         when it wrote into a session the user keeps open."""
         undo = getattr(self.plugin, "undo_manager", None) if self.plugin is not None else None
         done = {}
         with OperationErrors(_tr(_TITLE), self.iface, absorb=True) as errors:
-            done = move_links(self.project, layer, family, errors, undo=undo, entries=entries)
+            done = move_links(self.project, layer, family, errors, undo=undo, entries=entries, clearing=clearing)
         opened = done.get("open") or []
         if opened:
             names = ", ".join(opened)
@@ -486,11 +498,11 @@ class PendingCuts:
                 logger.warning(f"Cut infrastructure: {text} ({e})")
         return done
 
-    def _flush(self, layer_id):
-        """The project is cleared or the cable layer ``layer_id`` removed: its due families move their rows now,
-        not their entries, unless a save still writes; every family of the layer goes. The log names the entries
-        that still name a root, as the project holds them, or as they were when the family was made once the
-        project holds neither entry (QGIS 3.22 clears them before it removes the layers)."""
+    def _flush(self, layer_id, clearing=False):
+        """The project is cleared (``clearing``) or the cable layer ``layer_id`` removed: its due families move
+        their rows now, not their entries, unless a save still writes; every family of the layer goes. The log
+        names the entries that still name a root, as the project holds them, or as they were when the family was
+        made once the project holds neither entry (QGIS 3.22 clears them before it removes the layers)."""
         families = list(self._families.get(layer_id, {}).values())
         for family in families:
             self._take(layer_id, family)
@@ -505,7 +517,7 @@ class PendingCuts:
                                f"still writing ({reason}) when the layer left the project, so its slack loops, fibre "
                                f"breaks, relations and pass-through elements still name the part that kept it")
                 continue
-            self._move(layer, family, entries=False)
+            self._move(layer, family, entries=False, clearing=clearing)
             left = _entries_naming(self.project, layer, family)
             if not left and link_entries.read_entries(self.project) == (None, None):
                 left = family.named
@@ -549,13 +561,14 @@ class PendingCuts:
 
 # --- the pass ---------------------------------------------------------------
 
-def move_links(project, cable_layer, family, errors, undo=None, entries=True) -> dict:
+def move_links(project, cable_layer, family, errors, undo=None, entries=True, clearing=False) -> dict:
     """Move what names the cut cable of ``family`` in ``cable_layer`` to its parts, once the cut is saved (the
     module docstring).
 
     ``errors`` collects what could not be moved; ``undo`` is FiberQ Undo, told
     of each row moved; with ``entries`` False the relations and pass-through
-    elements are left as they are. Runs inside
+    elements are left as they are; ``clearing``: the project is being
+    cleared, with every edit session (the module docstring). Runs inside
     :func:`~fiberq.core.link_sync.fiberq_retotals`: a save of its own notes
     the cables it changes, and the parts, re-totalled here, are left alone
     when it closes. The answer counts what moved: ``loops``, ``breaks``,
@@ -576,12 +589,12 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True) ->
         near = near_link_layers(project, cable_layer)
         refused = set()
         for link_layer in near:
-            if not _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened):
+            if not _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened, clearing):
                 refused.add(link_layer.id())
         _left_elsewhere(project, cable_layer, near, parts[0], family)
         if entries:
             _move_entries(project, cable_layer, parts, family, done)
-        _retotal(project, cable_layer, parts, family, errors, done, opened, refused, typed)
+        _retotal(project, cable_layer, parts, family, errors, done, opened, refused, typed, clearing)
     logger.info(f"{cable_layer.name()}: the cut cable {family.root} saved in {len(parts)} parts: "
                 f"{done['loops']} slack loop(s), {done['breaks']} fibre break(s) ({done['measured']} measured "
                 f"again), {done['relations']} relation membership(s) and {done['elements']} pass-through element(s) "
@@ -696,11 +709,11 @@ def _pools(family, parts) -> list:
     return pools
 
 
-def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened) -> bool:
+def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened, clearing=False) -> bool:
     """The slack loops or fibre breaks of ``link_layer`` that name the root, each to its nearest part, and those that
     name a part cut again, each to the nearest of that part and the parts cut from it; a break measured again where
     its part does not start where the part it named started. False when the layer refused the writes, which
-    ``errors`` says."""
+    ``errors`` says, or, as the project is cleared, was left as it is, which the log says."""
     from ..addons.fiber_break import distance_along
 
     fields = link_fields(link_layer)
@@ -753,10 +766,14 @@ def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, do
     done["breaks" if is_break else "loops"] += moved
     if not writes:
         return True
-    written = _write(project, link_layer, writes, errors)
+    written = _write(project, link_layer, writes, errors, clearing)
     if written == "open":
         opened.append(link_layer.name())
-    if not written:
+    if written == _LEFT:
+        logger.warning(f"{link_layer.name()}: the project closed while this layer was still being edited, so "
+                       f"{len(writes)} slack loop(s) or fibre break(s) of the cut cable {family.root} still name "
+                       f"the part that kept it")
+    if written in ("", _LEFT):
         done["breaks" if is_break else "loops"] -= moved
         return False
     if undo is not None:
@@ -786,10 +803,22 @@ def _left_elsewhere(project, cable_layer, near, root, family):
                            f"not the one FiberQ's tools use, so they still name the part that kept it")
 
 
-def _write(project, layer, writes, errors) -> str:
+def _in_group(project, layer) -> bool:
+    """True when a save of ``layer`` saves other layers too: it edits in an automatic transaction group, or is a
+    member of the project's buffered one."""
+    if is_passthrough(layer):
+        return True
+    group = project.editBufferGroup() if uses_buffered_groups(project) else None
+    return group is not None and any(member.id() == layer.id() for member in group.layers())
+
+
+def _write(project, layer, writes, errors, clearing=False) -> str:
     """Write ``writes``, ``{fid: {column: value}}``, into ``layer``: into the session the user keeps open, unsaved,
     in one edit command ('open'), or else in a session of its own, committed ('saved'); '' when it was refused,
-    which ``errors`` says, with nothing left in the layer's edit buffer that this began.
+    which ``errors`` says, with nothing left in the layer's edit buffer that this began. As the project is cleared
+    (``clearing``), which drops every session, a layer the user keeps editing takes the writes only when its
+    session holds nothing else and saves no other layer: in one edit command, committed with the layer left
+    editing ('saved'); otherwise nothing is written (``_LEFT``), and the caller logs what stays.
 
     A session this did not open is never ended. A layer that cannot be edited, a read-only one say, is refused
     before a session is asked for: in a buffered transaction group, which does not hold such a layer, asking
@@ -797,11 +826,18 @@ def _write(project, layer, writes, errors) -> str:
     out ends the whole group's, the user's edits with it."""
     title = _tr(_TITLE)
     if layer.isEditable():
+        if clearing and (layer.isModified() or _in_group(project, layer)):
+            return _LEFT
         layer.beginEditCommand(title)
-        if _changed(layer, writes, errors):
-            layer.endEditCommand()
+        if not _changed(layer, writes, errors):
+            layer.destroyEditCommand()
+            return ""
+        layer.endEditCommand()
+        if not clearing:
             return "open"
-        layer.destroyEditCommand()
+        if layer.commitChanges(False):
+            return "saved"
+        errors.add(layer.name(), "; ".join(layer.commitErrors()))
         return ""
     refused = safe_format(_tr(_NO_SESSION), _NO_SESSION, count=len(writes))
     if not layer.supportsEditing():
@@ -947,7 +983,8 @@ def _element_points(project, cable_layer, elements) -> dict:
 
 def _follow_latent(project, latent, cable_layer, parts, storable, done) -> bool:
     """The pass-through elements along a new part go to a record of its own, under its key, with its FiberQ ID;
-    True when the entry changed. A part whose key another record holds keeps none: they stay on the root."""
+    True when the entry changed. A part whose key another record holds keeps none: they stay on the root, as an
+    element whose feature cannot be found does, and one log line per cut names them."""
     records = latent.get("cables")
     if not isinstance(records, dict):
         return False
@@ -962,13 +999,25 @@ def _follow_latent(project, latent, cable_layer, parts, storable, done) -> bool:
     points = _element_points(project, cable_layer, [element for element in listed if isinstance(element, dict)])
     free = {index for index in range(1, len(parts))
             if link_entries.cable_key(cable_layer.id(), parts[index].id()) not in records}
+    stay = []
 
     def part_of(element):
         geometry = points.get(id(element))
-        index = nearest_part(geometry, parts) if geometry is not None else 0
-        return index if index in free else None
+        if geometry is None:
+            stay.append((element, "its feature was not found"))
+            return None
+        index = nearest_part(geometry, parts)
+        if index and index not in free:
+            stay.append((element, f"the part it lies along, feature {parts[index].id()}, has a record of its own"))
+            return None
+        return index or None
 
     kept, moving = link_entries.split_latent_record(record, part_of)
+    if stay:
+        names = "; ".join("%s (%s)" % (link_entries.element_uuid(element) or link_entries.pair_of(element), reason)
+                          for element, reason in stay)
+        logger.warning(f"{cable_layer.name()}: {len(stay)} pass-through element(s) of the cut cable "
+                       f"{_text(root.attribute(FIBERQ_UUID_FIELD))} stay on the part that kept it: {names}")
     if not moving:
         return False
     records[key] = kept
@@ -1057,7 +1106,7 @@ def _fitted(field, value):
     return value
 
 
-def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=(), typed=()):
+def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=(), typed=(), clearing=False):
     """Each part's slack total, once the loops moved: the root its loops plus the family's remainder, every other
     part its own loops; only a figure that differs is written, and a part in ``typed`` (feature numbers) keeps its
     own. Every part is noted as re-totalled, so that what the pass's own saves noted leaves it alone. When a slack
@@ -1097,7 +1146,11 @@ def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=
             writes[part.id()] = changes
     if not writes:
         return
-    written = _write(project, cable_layer, writes, errors)
+    written = _write(project, cable_layer, writes, errors, clearing)
+    if written == _LEFT:
+        logger.warning(f"{cable_layer.name()}: the project closed while this layer was still being edited, so the "
+                       f"slack totals of the parts of the cut cable {family.root} stay as the cut set them")
+        return
     if not written:
         errors.add(cable_layer.name(), _tr(_TOTALS_REFUSED))
         return

@@ -800,10 +800,12 @@ cut stays on the longer part), and a fibre break on a part that no longer starts
 started is measured again from that part's start. The new part joins each relation of the cable,
 next to the part it was cut from, and the pass-through marks along it move with it. Each part's
 slack is then its own loops, the slack typed by hand staying on the longer part. A part you cut
-again before saving counts as a part of the same cable. If you are editing the slack or fibre break
-layer at that moment, the changes join your edits, and the message bar names the layers to save.
-When the save happens as the project closes, the slack loops and fibre breaks still move, but the
-relations and pass-through marks stay with the longer part, and FiberQ's log says so. When another
+again before saving counts as a part of the same cable. If you are still editing the cable, slack or
+fibre break layer at that moment (Save Layer Edits keeps editing), the changes join your edits, and
+the message bar names the layers to save. When the save happens as the project closes, the slack
+loops and fibre breaks still move, also in a layer you are still editing, unless that layer has
+unsaved changes or is in a transaction group: then they stay with the longer part, as the relations
+and pass-through marks do, and FiberQ's log says so. When another
 feature also holds the cable's FiberQ ID, all of its slack, and its slack loops, fibre breaks,
 relations and pass-through marks, stay on the longer part, and the message bar names the other
 feature.

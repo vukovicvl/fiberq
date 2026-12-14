@@ -646,6 +646,40 @@ def _place_slack(plugin, network, x, metres=20.0):
     assert errors.problems == []
 
 
+@pytest.mark.parametrize("case", ["feature gone", "key held"])
+def test_pass_through_elements_that_stay_on_the_part_that_kept_the_cable_are_named_in_the_log(
+        hooked, instance, tmp_path, case):
+    """A pass-through element whose feature is gone, or one along the new part when the part's key already holds
+    a record (left from an earlier project), stays in the record of the part that kept C-1, and one WARNING line
+    names it with the reason. Before, nothing was logged."""
+    network = Network(instance, str(tmp_path / "network.gpkg"))
+    latent = network.entry(LATENT)
+    if case == "feature gone":
+        latent["cables"]["%s:1" % network.cables.id()]["elements"].insert(0, {
+            "layer_id": network.poles.id(), "fid": 99, "element_uuid": "p-gone", "latent": True})
+    else:
+        latent["cables"]["%s:3" % network.cables.id()] = {"elements": [
+            {"layer_id": network.poles.id(), "fid": 98, "element_uuid": "p-stale", "latent": True}]}
+    instance.writeEntry(SCOPE, LATENT, json.dumps(latent))
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), network.cables, CUT)
+        _save(network.cables)
+        _settle()
+
+    _new_uuid, new_fid = network.new_part()
+    assert new_fid == 3, "premise: the new part is saved as feature 3"
+    records = network.entry(LATENT)["cables"]
+    kept = [e["element_uuid"] for e in records["%s:1" % network.cables.id()]["elements"]]
+    if case == "feature gone":
+        assert kept == ["p-gone", "p-300"]
+        reason = "p-gone (its feature was not found)"
+    else:
+        assert kept == ["p-50", "p-300"]
+        reason = "p-50 (the part it lies along, feature 3, has a record of its own)"
+    said = "Underground cables: 1 pass-through element(s) of the cut cable u-c1 stay on the part that kept it: %s"
+    assert [line for line in lines if "pass-through element" in line] == [said % reason]
+
+
 def test_fiberq_redo_of_a_loop_placed_beyond_the_cut_names_the_part_it_lies_on(hooked, network, instance):
     """Place slack puts a 20 m loop at C-1's start, the cut leaves it on the new part, and the save moves it there.
     FiberQ's Undo of the placement then deletes it, and its Redo puts it back naming the new part by its layer,
@@ -864,8 +898,8 @@ except ImportError:     # a tree without the pass after the save: nothing moves,
 
 PATH = os.path.join(os.getcwd(), "network.gpkg")
 X, Y = 2437000.0, 5365000.0
-STATE = {"in_save": 0, "started_in_save": 0}
-PASSES, ORDER, FOREIGN = [], [], []
+STATE = {"in_save": 0, "started_in_save": 0, "looks_in_save": 0}
+PASSES, ORDER, FOREIGN, WARNINGS = [], [], [], []
 CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS, POLE_FIELDS = @@FIELDS@@
 
 
@@ -988,6 +1022,22 @@ if cut_links is not None:
         return _detach(self)
 
     cut_links.PendingCuts.detach = detach
+    _saving = cut_links.PendingCuts.saving
+
+    def saving(self, layer, families):
+        if STATE["in_save"]:
+            STATE["looks_in_save"] += 1
+        return _saving(self, layer, families)
+
+    cut_links.PendingCuts.saving = saving
+
+    import logging
+
+    class Warnings(logging.Handler):
+        def emit(self, record):
+            WARNINGS.append(record.getMessage())
+
+    cut_links.logger.addHandler(Warnings(logging.WARNING))
 
 from fiberq.core import commit_dispatch, identity_sync, length_sync, link_sync  # noqa: E402
 for _cls in (length_sync.LengthSync, identity_sync.IdentitySync, link_sync.LinkSync, commit_dispatch.CommitDispatch):
@@ -1016,6 +1066,8 @@ CUT = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 
 NEW = [f["fiberq_uuid"] for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1"]
 if CFG.get("edit_others"):
     poles.changeAttributeValue(1, poles.fields().indexOf("naziv"), "P-50 moved")
+if CFG.get("edit_slack"):
+    assert slack.changeAttributeValue(4, slack.fields().indexOf("lokacija"), "Stub"), "the edit of s-400"
 AFTER_CUT = receivers()
 
 SIGNALS = {"before": "beforeCommitChanges", "after": "afterCommitChanges", "stopped": "editingStopped"}
@@ -1084,9 +1136,14 @@ THEN = CFG.get("then", "spin")
 pushes = []
 EDITING = {}
 pending = getattr(plugin, "_pending_cuts", None)
-if THEN == "clear":
-    project.clear()
+if THEN in ("clear", "remove"):
+    if THEN == "clear":
+        project.clear()
+    else:
+        project.removeMapLayer(cables.id())
     spin()
+    EDITING = {key: layer.isEditable() for key, layer in LAYERS.items() if not sip.isdeleted(layer)}
+    pushes = [str(call.args[-1]) for call in plugin.iface.messageBar().pushWarning.call_args_list]
 elif THEN == "unload":
     timer = getattr(pending, "_timer", None)
     plugin.unload()
@@ -1108,7 +1165,8 @@ else:
                 STATE["in_save"] -= 1
         spin()
 RESULT = {"cut": CUT, "new": NEW, "saved": SAVED, "errors": ERRORS, "passes": PASSES, "foreign": FOREIGN,
-          "started_in_save": STATE["started_in_save"], "pushes": pushes, "editing": EDITING, "starts": STARTS,
+          "started_in_save": STATE["started_in_save"], "looks_in_save": STATE["looks_in_save"], "warnings": WARNINGS,
+          "pushes": pushes, "editing": EDITING, "starts": STARTS,
           "disk": on_disk(), "cable_layer": cables.id() if not sip.isdeleted(cables) else None, "order": ORDER,
           "has_pass": cut_links is not None}
 if THEN != "clear":
@@ -1205,6 +1263,11 @@ _FOREIGN = [("slack.after", "loop", "cable"), ("cable.after", "loop", "cable"), 
             ("cable.after", "loop", "poles")]
 _FOREIGN_CASES = [*(("auto",) + case for case in _FOREIGN), ("auto", "poles.before", "loop", "poles"),
                   *(("buffered",) + case for case in _FOREIGN)]
+#: The cases whose event loop runs the queue's job inside the save on every leg, so that it looks at the save from
+#: there at least once.
+_LOOKS_INSIDE = {("auto", "cable.after", "poles"), ("auto", "poles.before", "poles"),
+                 ("buffered", "cable.after", "cable"), ("buffered", "cable.stopped", "cable"),
+                 ("buffered", "cable.after", "poles")}
 
 
 @pytest.mark.parametrize("mode, where, kind, trigger", _FOREIGN_CASES)
@@ -1219,11 +1282,16 @@ def test_another_plugin_s_event_loop_inside_the_save_does_not_run_the_pass_too_s
     start or save the whole group again: in a buffered group, and in an automatic group unless the event loop
     runs at the afterCommitChanges or editingStopped of the layer whose save it is, once the group's
     transaction has ended (mutants: no wait while a transaction is closed, or only while one of the layers it
-    writes is; no wait while a buffered save that stops editing runs; no new look after a wait)."""
+    writes is; no wait while a buffered save that stops editing runs; no new look after a wait). Where the event
+    loop runs the job inside the save on every leg (``_LOOKS_INSIDE``), the job looks at the save from there at
+    least once (mutant: the job starts too late for that event loop). The case at the slack layer's
+    afterCommitChanges in an automatic group is a smoke case: the job does not run inside that save."""
     _skip_without(mode)
     result, output = _drive(tmp_path, mode=mode, foreign=[where], foreign_kind=kind, edit_others=True,
                             trigger=trigger)
     assert result["foreign"], "premise: the other plugin's slot ran\n" + output
+    if (mode, where, trigger) in _LOOKS_INSIDE:
+        assert result["looks_in_save"] >= 1, "premise: the job looked at the save from inside it\n" + output
     assert len(result["passes"]) == 1, output
     assert result["passes"][0]["closed"] == [], "the pass ran while a transaction was closed\n" + output
     assert _moved(result), output
@@ -1326,6 +1394,51 @@ def test_in_a_buffered_group_a_slack_layer_it_does_not_hold_is_refused_and_no_se
     assert disk["breaks"] == rows["breaks"][0], output
     new_uuid = next(uuid for uuid in disk["cables"] if uuid != "u-c1")
     assert (disk["cables"]["u-c1"][1], disk["cables"][new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+
+
+_CLOSING = {
+    "clear, slack layer editing": dict(mode="disabled", then="clear"),
+    "clear, slack layer edited": dict(mode="disabled", then="clear", edit_slack=True),
+    "clear, automatic group editing": dict(mode="auto", then="clear", stop=False),
+    "cable layer removed": dict(mode="disabled", then="remove"),
+}
+
+
+@pytest.mark.parametrize("case", list(_CLOSING))
+def test_closing_the_project_right_after_the_save_writes_only_into_a_session_it_can_save_alone(tmp_path, case):
+    """The cut saved, then the project cleared at once, before the event loop turns, with the slack layer and the
+    poles still being edited (the poles changed). A clear drops every edit session: the slack layer, its session
+    holding nothing else, takes the moves in an edit command that is committed, the layer left editing; with the
+    slack layer edited too, or in an automatic group whose save kept every layer editing, nothing is written into
+    those sessions, and the log names what stays on the part that kept C-1. The message bar says nothing. When
+    only the cable layer is removed, the project stays: the moves join the slack layer's open session and the
+    message bar names it (mutant: every removal counts as a clear). Before, the clear wrote into the slack
+    layer's session, which it then dropped, and the message bar named layers about to be gone."""
+    cfg = _CLOSING[case]
+    result, output = _drive(tmp_path, edit_others=True, **cfg)
+    assert len(result["passes"]) == 1, output
+    disk, rows = result["disk"], _rows(result)
+    new_uuid = next(uuid for uuid in disk["cables"] if uuid != "u-c1")
+    totals = (disk["cables"]["u-c1"][1], disk["cables"][new_uuid][1])
+    assert totals == pytest.approx((40.0, 25.0)), output
+    opened = [text for text in result["pushes"] if text.startswith("The slack loops, fibre breaks and slack totals")]
+    left = [line for line in result["warnings"] if "the project closed while this layer was still being edited" in line]
+    if case == "clear, slack layer editing":
+        assert disk["slack"] == rows["slack"][0] and disk["breaks"] == rows["breaks"][0], output
+        assert result["pushes"] == [] and left == [], output
+    elif case == "clear, slack layer edited":
+        assert disk["slack"] == rows["slack"][1] and disk["breaks"] == rows["breaks"][0], output
+        assert result["pushes"] == [], output
+        assert [line.split(":")[0] for line in left] == ["Optical slack"], output
+    elif case == "clear, automatic group editing":
+        assert disk["slack"] == rows["slack"][1] and disk["breaks"] == rows["breaks"][1], output
+        assert result["pushes"] == [], output
+        assert sorted(line.split(":")[0] for line in left) == ["Fiber break", "Optical slack"], output
+    else:
+        assert disk["slack"] == rows["slack"][1] and disk["breaks"] == rows["breaks"][0], output
+        assert result["editing"]["slack"], output
+        assert opened == ["The slack loops, fibre breaks and slack totals of the cut cable now follow its parts in "
+                          "your unsaved edits of Optical slack: save Optical slack to keep them."], output
 
 
 @pytest.mark.parametrize("mode", ["auto", "buffered"])
