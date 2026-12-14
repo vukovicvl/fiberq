@@ -124,6 +124,17 @@ regenerated report differs only where the rules differ and the diff stays
 reviewable. (A bundle records the real time it was written, so `produced_at` moves
 on every regeneration — that field is provenance, not content.)
 
+A report also names the plugin version that wrote it. At a version bump,
+
+```sh
+python docs/samples/generate.py --reports-only
+```
+
+writes the three reports again from the committed project and leaves the
+GeoPackage, the project and the bundles as they are. From FiberQ 1.8.0
+`tests/test_sample_report.py` fails when the plugin's version is a release's (one
+without a `-`) and the committed report names another.
+
 **Re-run it whenever the rules or the format change.** `tests/test_sample_report.py`
 fails if the committed report no longer matches a fresh run, and
 `tests/test_sample_bundle.py` fails if the committed bundle stops declaring the

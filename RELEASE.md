@@ -74,7 +74,10 @@ again; the others are yours.
 1. **Version, changelog and the checker pin.** On a release branch, `release/v<version>`, bump
    `version=` and `__version__`, write the `changelog=` entry, with the lines of a work-package
    deliverable kept apart from the other fixes, and update the release lines of the root `README.md`
-   and of `fiberq/README.md`. Then move the checker pin: `sh ci/pull.sh --bump checker`. If it prints a
+   and of `fiberq/README.md`. Write the sample reports again for the new version, where QGIS runs:
+   `python docs/samples/generate.py --reports-only` writes the three `docs/samples/demo-validation`
+   files from the committed demo project, and `tests/test_sample_report.py` fails while they name
+   another version. Then move the checker pin: `sh ci/pull.sh --bump checker`. If it prints a
    new digest (not `(unchanged)`), replace the checker line of `ci/legs` with the line it prints, in a
    commit of its own. The other pins move only on purpose ("Moving a pin", below).
 

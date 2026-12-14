@@ -170,7 +170,11 @@ def test_the_sample_files_are_committed():
 
 
 def test_the_committed_json_matches_a_fresh_run(demo):
-    """If this fails, run: python docs/samples/generate.py"""
+    """If this fails, run: python docs/samples/generate.py (after a version bump alone, with --reports-only).
+
+    At a release's version, one without a '-', the committed report must name
+    that version; at a pre-release version it may still name the last release's."""
+    import fiberq
     from fiberq.core.validation_report import result_to_dict
 
     committed = json.loads((SAMPLES / "demo-validation.json").read_text(
@@ -182,6 +186,35 @@ def test_the_committed_json_matches_a_fresh_run(demo):
     assert committed["summary"]["passed"] == fresh["summary"]["passed"]
     assert [i["rule_id"] for i in committed["issues"]] == \
         [i["rule_id"] for i in fresh["issues"]]  # noqa: W504
+    if "-" not in fiberq.__version__:
+        assert committed["run"]["plugin_version"] == fiberq.__version__, (
+            "write the sample reports again for this version: python docs/samples/generate.py --reports-only")
+
+
+def test_reports_only_writes_the_three_reports_from_the_committed_project(tmp_path):
+    """New API: generate.py --reports-only, the samples' step of a version bump, writes the three reports of a
+    run over the committed demo project, stamped with this plugin version, and leaves that project as it is."""
+    import hashlib
+
+    import fiberq
+    if str(SAMPLES) not in sys.path:
+        sys.path.insert(0, str(SAMPLES))
+    import generate
+
+    def digests():
+        return {name: hashlib.sha256((SAMPLES / name).read_bytes()).hexdigest()
+                for name in ("demo_project.gpkg", "demo_project.qgz")}
+
+    before = digests()
+    generate.reports_only(stem=str(tmp_path / "demo-validation"))
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "demo-validation.csv", "demo-validation.html", "demo-validation.json"]
+    written = json.loads((tmp_path / "demo-validation.json").read_text(encoding="utf-8"))
+    committed = json.loads((SAMPLES / "demo-validation.json").read_text(encoding="utf-8"))
+    assert written["run"]["plugin_version"] == fiberq.__version__
+    assert written["run"]["timestamp"] == generate.TIMESTAMP
+    assert written["summary"] == committed["summary"]
+    assert digests() == before
 
 
 def test_the_committed_html_is_self_contained():

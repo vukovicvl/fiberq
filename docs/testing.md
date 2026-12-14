@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 142 test files and 3,362 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 142 test files and 3,363 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -19,8 +19,8 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
-| Fast | `pure` | the python image, with no QGIS | the 44 test files that import with no QGIS, GDAL or Qt: 657 of their tests run, and the 491 that do not stop on QGIS or GDAL are its pure items (490 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,362 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
+| Fast | `pure` | the python image, with no QGIS | the 44 test files that import with no QGIS, GDAL or Qt: 658 of their tests run, and the 491 that do not stop on QGIS or GDAL are its pure items (490 of them pass in the python image, which has no `lrelease`) | under a minute |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,363 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 23 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -663,10 +663,10 @@ root nor lrelease, and the same files are picked, so the other two columns follo
 |---|--:|--:|--:|
 | test files picked | 44 | 44 | 44 |
 | test files left out | 98 | 98 | 98 |
-| tests collected | 738 | 738 | 738 |
+| tests collected | 739 | 739 | 739 |
 | tests deselected (a pytest-qgis fixture) | 81 | 81 | 81 |
-| tests run | 657 | 657 | 657 |
-| skipped by the stage (a hidden module stopped them) | 166 | 166 | 166 |
+| tests run | 658 | 658 | 658 |
+| skipped by the stage (a hidden module stopped them) | 167 | 167 | 167 |
 | **pure items** (in 34 test files) | **491** | **491** | **491** |
 | of which passed | 490 | 489 | 491 |
 | of which skipped for another reason | 1 (no lrelease) | 2 (no lrelease; root ignores the write bit) | 0 |
@@ -680,8 +680,8 @@ the element catalogue (3). **4** come from WP6's guide test. Another **351** com
 `total_fibers_of` in `tests/test_schema.py` (8), the rules by which the relations and the pass-through
 elements follow their cables, in `tests/test_link_entries.py` (22), and the benchmark's noise controls, in
 `tests/test_bench_harness.py` (1). In the python image 490 of the 491 pass, and one skips because the image
-has no `lrelease` (as root, one more skips). The 166 tests the stage skips run on the five QGIS legs: 88 of
-them need GDAL's Python bindings (`osgeo`), and 78 import QGIS while they run, 47 of them in a child process.
+has no `lrelease` (as root, one more skips). The 167 tests the stage skips run on the five QGIS legs: 88 of
+them need GDAL's Python bindings (`osgeo`), and 79 import QGIS while they run, 47 of them in a child process.
 
 ## Coverage of core logic
 
