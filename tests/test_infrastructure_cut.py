@@ -691,6 +691,8 @@ for _kind in ("critical", "warning", "information", "question"):
 from support.fake_iface import FakeIface
 from fiberq.addons.infrastructure_cut import InfrastructureCutTool
 from fiberq.main_plugin import FiberQPlugin
+from fiberq.utils.errors import OperationErrors, commit_and_take_ids
+from fiberq.utils.uuid_utils import bind_carriers, generate_uuid
 
 X, Y = 2437000.0, 5365000.0
 CABLE_FIELDS = @@CABLE_FIELDS@@
@@ -749,6 +751,30 @@ def on_disk(path):
             'SELECT fid, naziv, fiberq_uuid FROM "Underground_cables" ORDER BY fid')]
 
 
+def shapes(path):
+    """The cables' geometries as the GeoPackage holds them, in hex, by fid."""
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return {str(fid): shape for fid, shape in db.execute('SELECT fid, hex(geom) FROM "Underground_cables"')}
+
+
+def lay(cables):
+    """C-L, 400 map units along y = 300, added, saved and recorded as Lay cable adds a cable: a FiberQ ID FiberQ
+    makes, bound to the cable, the save that gives it its fid, then FiberQ Undo's record."""
+    laid = QgsFeature(cables.fields())
+    laid.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(X, Y + 300.0), QgsPointXY(X + 400.0, Y + 300.0)]))
+    for key, value in CABLE.items():
+        laid.setAttribute(key, value)
+    laid.setAttribute("naziv", "C-L")
+    laid.setAttribute("fiberq_uuid", generate_uuid())
+    assert cables.startEditing(), "the lay's session"
+    assert cables.addFeature(laid), "the lay's add"
+    bind_carriers(cables, [laid])
+    errors = OperationErrors("Lay cable")
+    assert commit_and_take_ids(cables, [laid], errors), errors.message()
+    plugin.undo_manager.record_add(cables, laid)
+    return laid
+
+
 RESULTS = {}
 for case in CASES:
     folder = os.path.join(os.getcwd(), case)
@@ -770,15 +796,35 @@ for case in CASES:
         join.setJoinFieldName("code")
         join.setTargetFieldName("naziv")
         assert cables.addJoin(join)
+    target, at = 1, QgsPointXY(X + 160.0, Y)
+    if case in ("undo", "undo_taken_back"):
+        target, at = lay(cables).id(), QgsPointXY(X + 160.0, Y + 300.0)
+    elif case == "trigger":
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TRIGGER no_new_cable BEFORE INSERT ON "Underground_cables" '
+                       "BEGIN SELECT RAISE(ABORT, 'no new cable'); END")
+            db.commit()
+    shape = shapes(path)
     before = len(SAID)
     assert cables.startEditing()
-    cut = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+    cut = tool._split_feature_at_point(cables, cables.getFeature(target), at)
+    undone = None
+    if case == "undo":
+        undone = plugin.undo_manager.undo()
+    elif case == "undo_taken_back":
+        cables.undoStack().undo()
+        undone = plugin.undo_manager.undo()
     saved = cables.commitChanges()
     errors = list(cables.commitErrors())
+    held = sorted(f["naziv"] for f in cables.getFeatures())
+    buffer = cables.editBuffer()
+    waiting = len(buffer.addedFeatures()) if buffer is not None else 0
     for layer in layers:
         if layer.isEditable():
             layer.rollBack()
-    RESULTS[case] = {"cut": cut, "saved": saved, "errors": errors, "said": SAID[before:], "disk": on_disk(path)}
+    RESULTS[case] = {"cut": cut, "undone": undone, "saved": saved, "errors": errors, "said": SAID[before:],
+                     "held": held, "waiting": waiting, "disk": on_disk(path),
+                     "shape_kept": shapes(path).get(str(target)) == shape[str(target)]}
     project.removeMapLayers([layer.id() for layer in layers])
 print("RESULT " + json.dumps(RESULTS), flush=True)
 plugin.unload()
@@ -820,6 +866,47 @@ def test_a_layer_with_a_column_qgis_works_out_is_cut_and_saved_in_every_mode(tmp
         disk = seen["disk"]
         assert [row[:2] for row in disk] == [[1, "C-1"], [2, "C-1"]], "%s: %s" % (case, disk)
         assert disk[0][2] == "u-c1" and disk[1][2] not in (None, "", "u-c1"), "%s: %s" % (case, disk)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_every_mode_saves_a_cut_keeps_a_cable_whose_new_part_is_refused_and_answers_fiberq_undo(tmp_path, mode):
+    """Each case on a GeoPackage of its own, in one child process with the plugin started as QGIS starts it. A cut
+    is made and saved: the part that keeps C-1 under its fid and FiberQ ID, the new part with an ID of its own. A
+    trigger of the GeoPackage refuses every INSERT into the cable table, with ordinary edit buffers and in an
+    automatic transaction group: in the group the insert of the new part reaches the file at the cut, which says
+    that the layer refused the new part and takes the whole edit back, the cable unchanged in the file; with
+    ordinary edit buffers the cut is made in the edit buffer, and the save is refused with the new part still
+    waiting there. C-L, added and recorded as Lay cable does it, then cut: FiberQ Undo removes nothing and says that
+    the feature was cut in two, and the save keeps both parts; once QGIS's Undo took the cut back, FiberQ Undo
+    removes the whole of C-L, and the save leaves C-1 alone. Guards (mutants: the refused cut's edit kept, the cut
+    note not written, the cut taken as standing once QGIS's Undo took it back)."""
+    cases = ["cut_save", "undo", "undo_taken_back"] + (["trigger"] if mode != "buffered" else [])
+    result, output = _in_mode(tmp_path, mode, cases)
+    cut_save = result["cut_save"]
+    assert (cut_save["cut"], cut_save["saved"]) == (True, True), output
+    assert [row[:2] for row in cut_save["disk"]] == [[1, "C-1"], [2, "C-1"]], output
+    assert cut_save["disk"][0][2] == "u-c1" and cut_save["disk"][1][2] not in (None, "", "u-c1"), output
+
+    trigger = result.get("trigger")
+    if mode == "auto":
+        assert (trigger["cut"], trigger["saved"], trigger["shape_kept"]) == (False, True, True), output
+        assert trigger["said"] == ["Cutting failed: the layer refused the change (the new part)."], output
+        assert (trigger["held"], trigger["disk"]) == (["C-1"], [[1, "C-1", "u-c1"]]), output
+    elif mode == "plain":
+        assert (trigger["cut"], trigger["saved"]) == (True, False), output
+        assert any("no new cable" in error for error in trigger["errors"]), output
+        assert (trigger["held"], trigger["waiting"]) == (["C-1", "C-1"], 1), output
+
+    undo = result["undo"]
+    assert (undo["cut"], undo["undone"], undo["saved"]) == (True, False, True), output
+    assert undo["said"][-1] == (
+        "Cut infrastructure has cut the feature FiberQ recorded in Underground cables in two since, so nothing was"
+        " removed: take the cut back with QGIS's Undo before you save, or delete both parts yourself"), output
+    assert [row[1] for row in undo["disk"]] == ["C-1", "C-L", "C-L"], output
+
+    taken_back = result["undo_taken_back"]
+    assert (taken_back["cut"], taken_back["undone"], taken_back["saved"]) == (True, True, True), output
+    assert taken_back["disk"] == [[1, "C-1", "u-c1"]], output
 
 
 # ---------------------------------------------------------------------------
