@@ -125,6 +125,29 @@ def test_a_record_is_found_by_its_cable_s_fiberq_id_then_under_the_cable_s_key()
     assert rules.latent_record_key(twice, "L", 3, "u-1") is None
 
 
+def test_what_of_the_two_entries_names_a_cable_is_told_from_one_read_of_them():
+    """What Cut infrastructure reads once at a cut: a relation names the cable when a member names it by the two
+    FiberQ IDs, or by the pair when either has none; the pass-through record, when one is found by its FiberQ ID or
+    under its key (new API: entries_naming, which reads the cable's ID and pair once for every member; mutant: the
+    member's pair decides against two FiberQ IDs)."""
+    rules = _rules()
+    relations = {"relations": [
+        {"name": "R-1", "cables": [{"layer_id": "L", "fid": 2, "member_uuid": "u-2"},
+                                   {"layer_id": "L", "fid": 1, "member_uuid": "u-9"}]},
+        "not a relation", {"name": "R-2", "cables": "not a list"}]}
+    latent = {"cables": {"L:3": {"elements": [], "cable_uuid": "u-3"}, "L:4": [{"layer_id": "P", "fid": 1}]}}
+    assert rules.entries_naming(relations, latent, "L", 2, "u-2") == ["relations"]
+    assert rules.entries_naming(relations, latent, "M", 7, "u-2") == ["relations"]    # the ID, wherever the pair
+    assert rules.entries_naming(relations, latent, "L", 1, "u-1") == []               # u-9 is another cable's
+    assert rules.entries_naming(relations, latent, "L", 1, "") == ["relations"]       # the cable keeps none: the pair
+    assert rules.entries_naming(relations, latent, "M", 8, "u-3") == ["pass-through elements"]     # by its ID
+    assert rules.entries_naming(relations, latent, "L", 4, "u-4") == ["pass-through elements"]     # a 1.5.0 list
+    assert rules.entries_naming(relations, latent, "L", 3, "u-3") == ["pass-through elements"]
+    assert rules.entries_naming(None, None, "L", 2, "u-2") == []
+    both = {"relations": [{"name": "R-3", "cables": [{"layer_id": "L", "fid": 3}]}]}
+    assert rules.entries_naming(both, latent, "L", 3, "u-3") == ["relations", "pass-through elements"]
+
+
 def test_a_record_under_the_key_of_another_cable_holding_the_same_fiberq_id_stays_that_cable_s():
     rules = _rules()
     data = {"cables": {"L:1": {"elements": [], "cable_uuid": "u-1"}}}

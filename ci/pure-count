@@ -23,7 +23,7 @@
 15 tests/test_interchange_format_doc.py
 15 tests/test_interchange_mapping.py
 3 tests/test_lifecycle_ratchet.py
-18 tests/test_link_entries.py
+19 tests/test_link_entries.py
 1 tests/test_logger_fallback.py
 7 tests/test_project_compat.py
 8 tests/test_qgis4_deprecations.py

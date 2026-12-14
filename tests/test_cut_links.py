@@ -854,6 +854,176 @@ def test_with_no_link_layer_beside_the_cable_layer_only_the_tools_layers_change_
                                   "break(s) " in line for line in left), lines
 
 
+#: C-2's slack loops, once a test names it, 2 map units off it: (map units from its start, metres, FiberQ ID); its
+#: fibre break, 1 map unit off it; and the cut, which leaves the first 100 map units to a new part.
+C2_LOOPS = ((20.0, 7.0, "s2-20"), (280.0, 3.0, "s2-280"))
+C2_BREAK = (250.0, "b2-250")
+C2_CUT = 100.0
+
+
+def _name_c2(network, instance):
+    """C-2 gets the loops and the break of ``C2_LOOPS`` and ``C2_BREAK``, saved: its slack total is their 10 m."""
+    link = {"cable_layer_id": network.cables.id(), "cable_fid": 2, "cable_uuid": "u-c2"}
+    assert network.slack.startEditing()
+    for x, metres, uuid in C2_LOOPS:
+        assert network.slack.addFeature(_feature(network.slack, _point(x, 502.0), tip="Terminal", duzina_m=metres,
+                                                 lokacija="Objekat", strana="od", fiberq_uuid=uuid, **link))
+    _save(network.slack)
+    x, uuid = C2_BREAK
+    assert network.breaks.startEditing()
+    assert network.breaks.addFeature(_feature(network.breaks, _point(x, 501.0), naziv="Fiber break",
+                                              distance_m=_metres(_line(0.0, x, y=500.0), instance), fiberq_uuid=uuid,
+                                              **link))
+    _save(network.breaks)
+    _settle()
+    assert network.parts()["u-c2"][1] == pytest.approx(10.0), "premise: C-2's slack total is its loops"
+
+
+def _cut_both(tool, network):
+    """C-1 cut at ``CUT`` and C-2 at ``C2_CUT``, in one edit session: ``{cable: (new part's FiberQ ID, fid)}`` once
+    saved, read with ``_new_parts``."""
+    assert _cut(tool, network.cables, CUT)
+    assert tool._split_feature_at_point(network.cables, network.cables.getFeature(2), QgsPointXY(X + C2_CUT, Y + 500.0))
+
+
+def _new_parts(network):
+    """``{"C-1": (FiberQ ID, fid), "C-2": (FiberQ ID, fid)}`` of the parts the two cuts added, as saved."""
+    found = {}
+    for feature in network.cables.getFeatures():
+        if feature["fiberq_uuid"] not in ("u-c1", "u-c2"):
+            cable = "C-2" if feature.geometry().boundingBox().yMinimum() > Y + 400.0 else "C-1"
+            assert cable not in found, "premise: one new part per cable"
+            found[cable] = (feature["fiberq_uuid"], network.parts()[feature["fiberq_uuid"]][0])
+    assert sorted(found) == ["C-1", "C-2"], found
+    return found
+
+
+def _sessions_of(*layers):
+    """``{layer name: editingStarted count}``, counted from now on."""
+    counts = dict.fromkeys((layer.name() for layer in layers), 0)
+    for layer in layers:
+        layer.editingStarted.connect(lambda name=layer.name(): counts.__setitem__(name, counts[name] + 1))
+    return counts
+
+
+def test_two_cut_cables_saved_together_move_their_rows_in_one_session_per_layer(hooked, network, instance):
+    """C-1 and C-2 cut in one edit session and saved together. Once the save went through, one pass moves both
+    cut cables' loops and breaks, each layer saved once: the slack layer and the fibre break layer each start
+    editing once, where they started once per cut cable. Each part's loops and breaks name it, C-2's break on the
+    part that keeps it is measured again from its cut, and each part's slack total is its own loops."""
+    _name_c2(network, instance)
+    tool = _tool(hooked)
+    _cut_both(tool, network)
+    sessions = _sessions_of(network.slack, network.breaks)
+    _save(network.cables)
+    _settle()
+
+    new = _new_parts(network)
+    (c1_uuid, c1_fid), (c2_uuid, c2_fid) = new["C-1"], new["C-2"]
+    c1, c2 = network.link(c1_fid, c1_uuid), network.link(c2_fid, c2_uuid)
+    root1, root2 = network.link(1, "u-c1"), network.link(2, "u-c2")
+    assert network.loops() == {"s-0": c1, "s-100": c1, "s-250": root1, "s-400": root1, "s2-20": c2,
+                               "s2-280": root2}
+    breaks = network.breaks_saved()
+    assert {key: row[:2] for key, row in breaks.items()} == {
+        "b-50": (c1_fid, c1_uuid), "b-300": (1, "u-c1"), "b2-250": (2, "u-c2")}
+    assert breaks["b2-250"][2] == pytest.approx(_metres(_line(C2_CUT, 250.0, y=500.0), instance), abs=1e-3)
+    parts = network.parts()
+    assert [parts[uuid][1] for uuid in ("u-c1", c1_uuid, "u-c2", c2_uuid)] == pytest.approx([40.0, 25.0, 3.0, 7.0])
+    assert sessions == {"Optical slack": 1, "Fiber break": 1}, sessions
+    assert _findings(instance, "B1", "B2", "B3", "D4") == []
+
+
+def test_a_layer_that_refuses_one_cut_cable_s_rows_still_takes_the_other_s(hooked, network, instance, monkeypatch):
+    """C-1 and C-2 cut and saved together, and the slack layer's GeoPackage refuses any change of C-2's loop at 20
+    (a trigger), so the slack layer refuses the two cut cables' loops together. Each cut cable's are then written on
+    their own: C-1's loops move and its parts are totalled; C-2's loops stay on the part that keeps it, with its
+    totals as the cut set them, and the message names the slack layer once. Every break moves (mutant: no write of
+    each cut cable's own after a refusal together)."""
+    _name_c2(network, instance)
+    with contextlib.closing(sqlite3.connect(network.path)) as db:
+        db.execute("CREATE TRIGGER refuse_s2_20 BEFORE UPDATE ON \"Optical_slack\" WHEN OLD.fiberq_uuid = 's2-20' "
+                   "BEGIN SELECT RAISE(ABORT, 'refused by the test'); END")
+        db.commit()
+    tool = _tool(hooked)
+    _cut_both(tool, network)
+    _save(network.cables)
+    with _warnings_of_the_pass() as lines:
+        _settle()
+
+    new = _new_parts(network)
+    (c1_uuid, c1_fid), c2_uuid = new["C-1"], new["C-2"][0]
+    c1, root1, root2 = network.link(c1_fid, c1_uuid), network.link(1, "u-c1"), network.link(2, "u-c2")
+    assert network.loops() == {"s-0": c1, "s-100": c1, "s-250": root1, "s-400": root1, "s2-20": root2,
+                               "s2-280": root2}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {
+        "b-50": (c1_fid, c1_uuid), "b-300": (1, "u-c1"), "b2-250": (2, "u-c2")}
+    parts = network.parts()
+    assert [parts[uuid][1] for uuid in ("u-c1", c1_uuid)] == pytest.approx([40.0, 25.0])
+    assert [parts[uuid][1] for uuid in ("u-c2", c2_uuid)] == pytest.approx([3.0, 7.0]), (
+        "C-2's totals stay as the cut set them, not every loop's on the part that keeps it")
+    assert [line for line in lines if "slack loops of the cut cable u-c2 did not follow" in line], lines
+    said = _said(hooked, "pushWarning") + _said(hooked, "pushCritical")
+    assert sum(text.count("Optical slack") for text in said) == 1, said
+
+
+def test_an_error_writing_one_layer_still_tells_fiberq_undo_of_the_rows_another_layer_took(
+        hooked, network, monkeypatch):
+    """C-1 cut and saved, and the pass's write of the second layer it writes stops with an error: the first layer
+    keeps the rows it took, FiberQ Undo is told of each of them, and the message bar says what failed (mutant:
+    FiberQ Undo is told of the rows only once every layer is written)."""
+    from fiberq.core import cut_links
+
+    written, told = [], []
+    real_write, real_relinked = cut_links._write, hooked.undo_manager.relinked
+
+    def write(project, layer, *args, **kwargs):
+        written.append(layer.name())
+        if len(written) == 2:
+            raise RuntimeError("the test's error")
+        return real_write(project, layer, *args, **kwargs)
+
+    monkeypatch.setattr(cut_links, "_write", write)
+    monkeypatch.setattr(hooked.undo_manager, "relinked",
+                        lambda layer_id, value, link: told.append(value) or real_relinked(layer_id, value, link))
+    assert network.cables.startEditing()
+    assert _cut(_tool(hooked), network.cables, CUT)
+    _save(network.cables)
+    _settle()
+
+    assert len(written) == 2 and written[0] in ("Optical slack", "Fiber break"), written
+    new_uuid, new_fid = network.new_part()
+    new = network.link(new_fid, new_uuid)
+    if written[0] == "Optical slack":
+        took = {key: link for key, link in network.loops().items() if link == new}
+    else:
+        took = {key: row[:2] for key, row in network.breaks_saved().items() if row[:2] == (new_fid, new_uuid)}
+    assert sorted(took) == (["s-0", "s-100"] if written[0] == "Optical slack" else ["b-50"]), took
+    assert sorted(told) == sorted(took), told
+    said = _said(hooked, "pushWarning") + _said(hooked, "pushCritical")
+    assert [text for text in said if "the test's error" in text], said
+
+
+def test_the_cut_reads_what_names_the_cable_once(hooked, network, monkeypatch):
+    """C-2, which only R-1 names, cut: the project's relations and pass-through entries are read once, and the
+    queued family takes what names the cable from that read, without reading the cable layer again (new API:
+    PendingCuts.add's ``named``; mutant: the queue reads them again). Before, the queue read the entries and the
+    cable layer once more for each cable it queued."""
+    from fiberq.core import cut_links, link_entries
+
+    reads = []
+    real_read, real_parts = link_entries.read_entries, cut_links._parts
+    monkeypatch.setattr(link_entries, "read_entries", lambda *a, **k: reads.append("entries") or real_read(*a, **k))
+    monkeypatch.setattr(cut_links, "_parts", lambda *a, **k: reads.append("parts") or real_parts(*a, **k))
+    assert _tool(hooked)._split_feature_at_point(network.cables, network.cables.getFeature(2),
+                                                 QgsPointXY(X + C2_CUT, Y + 500.0))
+
+    family = hooked.pending_cuts().family_of(network.cables, "u-c2")
+    assert family is not None, "premise: R-1 names C-2, so its cut is queued"
+    assert family.named == ["relations"]
+    assert reads == ["entries"], reads
+
+
 # ---------------------------------------------------------------------------
 # Each edit mode, in a child process, with the plugin started as QGIS starts it
 # ---------------------------------------------------------------------------
@@ -956,6 +1126,12 @@ table("Fiber_break", "Point", BREAK_FIELDS,
       [(point(x, 1.0), dict(LINK, naziv="Fiber break", distance_m=float(x), fiberq_uuid="b-%d" % x))
        for x in (50, 300)])
 table("Poles", "Point", POLE_FIELDS, [(point(x), {"naziv": "P-%d" % x, "fiberq_uuid": "p-%d" % x}) for x in (50, 300)])
+if CFG.get("refuse_update"):
+    # The slack layer's GeoPackage refuses any change of one loop, whenever the change reaches it.
+    with contextlib.closing(sqlite3.connect(PATH)) as db:
+        db.execute('CREATE TRIGGER refuse_update BEFORE UPDATE ON "Optical_slack" WHEN OLD.fiberq_uuid = \'%s\' '
+                   "BEGIN SELECT RAISE(ABORT, 'refused by the test'); END" % CFG["refuse_update"])
+        db.commit()
 # The cable layer reads its GeoPackage again, now that every table is written, as the layers of a project read from
 # the file do: opened before the other tables were written, it left QGIS 3.22 holding the file twice, and in an
 # automatic transaction group the writes to the slack and fibre break layers were then refused ("database is locked").
@@ -1006,7 +1182,10 @@ def windows():
 
 
 if cut_links is not None:
-    _move_links = cut_links.move_links
+    # A pass enters through move_cuts, once for all its cut cables; a tree without it, through move_links, once
+    # for each cut cable.
+    _ENTRY = "move_cuts" if hasattr(cut_links, "move_cuts") else "move_links"
+    _move_links = getattr(cut_links, _ENTRY)
 
     def counted(*args, **kwargs):
         closed = sorted(key for key, window in windows().items() if window == CLOSED_TRANSACTION)
@@ -1014,7 +1193,7 @@ if cut_links is not None:
         ORDER.append("pass")
         return _move_links(*args, **kwargs)
 
-    cut_links.move_links = counted
+    setattr(cut_links, _ENTRY, counted)
     _detach = cut_links.PendingCuts.detach
 
     def detach(self):
@@ -1030,6 +1209,17 @@ if cut_links is not None:
         return _saving(self, layer, families)
 
     cut_links.PendingCuts.saving = saving
+    if CFG.get("raise_at_save"):
+        # The pass's first save stops with an error.
+        _check_commit = cut_links.check_commit
+
+        def check_commit(*args, **kwargs):
+            if not STATE.get("raised"):
+                STATE["raised"] = True
+                raise RuntimeError("the test's error")
+            return _check_commit(*args, **kwargs)
+
+        cut_links.check_commit = check_commit
 
     import logging
 
@@ -1476,3 +1666,50 @@ def test_unload_moves_a_saved_cut_first_and_leaves_no_connection_or_timer(tmp_pa
     assert result["timers"]["unloaded"] <= result["timers"]["plain"], output
     assert result["timers"]["queue_timer_active"] is False, output
     assert result["queue_left"] == "None" and result["queue_holds"] == [False, False, False, False], output
+
+
+@pytest.mark.parametrize("mode", ["auto", "buffered"])
+def test_in_a_transaction_group_the_pass_saves_the_group_once(tmp_path, mode):
+    """An automatic and a buffered transaction group, the cable layer saved: one pass moves the loops and breaks
+    in one session of the group, which starts editing once (the poles, which nothing writes, start with it), where
+    the group started for each layer the pass wrote, twice; each part's slack total is its own loops."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode)
+    assert len(result["passes"]) == 1, output
+    assert _moved(result), output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+    assert result["starts"]["poles"] == 1, output
+
+
+@pytest.mark.parametrize("mode", ["auto", "buffered"])
+def test_an_error_as_the_pass_saves_its_session_of_a_group_ends_the_session(tmp_path, mode):
+    """An automatic and a buffered transaction group, the cable layer saved, and the save of the pass's session of
+    the group stops with an error: the session ends, so no layer is left editing and every loop and break still
+    names C-1; the message bar says what failed, and the log that the parts' slack totals stay as the cut set them
+    (mutants: a session whose save stopped with an error is left open; its moves are not taken as refused, and the
+    log says nothing of the totals)."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, raise_at_save=True)
+    assert not any(result["editing"].values()), output
+    assert _on_the_kept_part(result), output
+    assert [text for text in result["pushes"] if "the test's error" in text], output
+    assert [line for line in result["warnings"] if "did not follow its parts" in line], output
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_slack_layer_whose_data_source_refuses_the_move_keeps_its_loops_and_the_breaks_still_move(tmp_path, mode):
+    """The slack layer's GeoPackage refuses any change of the loop at 0 (a trigger), at once in an automatic group,
+    which writes each change through, and at the save otherwise: every loop stays on C-1, the parts' slack totals
+    stay as the cut set them, not every loop's on C-1, the message names the slack layer, and the breaks still move
+    (mutant: when the pass's session of the group cannot be saved, nothing is written again layer by layer)."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, refuse_update="s-0")
+    rows = _rows(result)
+    assert result["disk"]["slack"] == rows["slack"][1], output
+    assert result["disk"]["breaks"] == rows["breaks"][0], output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+    assert [text for text in result["pushes"] if "Optical slack" in text], output

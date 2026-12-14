@@ -500,9 +500,10 @@ class InfrastructureCutTool(QgsMapTool):
         as the cut wrote them; the family keeps the point the cable starts at
         and the canvas's CRS now, the CRS a fibre break is measured in again,
         ``remainder``, the slack no loop accounts for, the two parts' slack
-        totals, which tell a total typed before the save, and the new part's
-        first point, which tells whether a fibre break naming it is measured
-        again once it is cut too.
+        totals, which tell a total typed before the save, the new part's first
+        point, which tells whether a fibre break naming it is measured again
+        once it is cut too, and the relations and pass-through record that
+        name the cable, as :meth:`_named` read them.
         """
         root, new_uuid = keep.attribute(FIBERQ_UUID_FIELD), new.attribute(FIBERQ_UUID_FIELD)
         if not is_cable_layer(layer) or is_blank(root) or is_blank(new_uuid):
@@ -510,36 +511,36 @@ class InfrastructureCutTool(QgsMapTool):
         pending = self._pending()
         if pending is None:
             return False
-        if pending.family_of(layer, str(root)) is None and not self._named(project, layer, current):
-            return False
+        named = None
+        if pending.family_of(layer, str(root)) is None:
+            rows, named = self._named(project, layer, current)
+            if not rows and not named:
+                return False
+            if current.id() < 0 or link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD)) != str(root).strip():
+                # A cable the cut gave a FiberQ ID, or one not saved yet: the queue reads what names it itself.
+                named = None
         field = slack_total_field(layer)
         left = {str(part.attribute(FIBERQ_UUID_FIELD)): part.attribute(field) for part in (keep, new)} if field else {}
         vertices = new.geometry().vertices()
         first = vertices.next() if vertices.hasNext() else None
         pending.add(layer, str(root), str(new_uuid), new.id(), plan.keep_is_first, plan.original_start,
                     self.canvas.mapSettings().destinationCrs(), remainder, left,
-                    QgsPointXY(first.x(), first.y()) if first is not None else None)
+                    QgsPointXY(first.x(), first.y()) if first is not None else None, named=named)
         return True
 
     @staticmethod
-    def _named(project, layer, feature) -> bool:
-        """True when a slack loop or fibre break of a layer the move after the save may change
-        (:func:`~fiberq.core.cable_links.near_link_layers`), a relation or a pass-through record names ``feature``
-        of ``layer``."""
+    def _named(project, layer, feature):
+        """``(rows, entries)``: ``rows`` True when a slack loop or fibre break of a layer the move after the save
+        may change (:func:`~fiberq.core.cable_links.near_link_layers`) names ``feature`` of ``layer``, and
+        ``entries`` what of 'relations' and 'pass-through elements' names it
+        (:func:`~fiberq.core.link_entries.entries_naming`), the entries read once."""
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
-        for link_layer in near_link_layers(project, layer):
-            for _row in rows_of_cable(link_layer, layer, feature, request):
-                return True
+        rows = any(next(rows_of_cable(link_layer, layer, feature, request), None) is not None
+                   for link_layer in near_link_layers(project, layer))
         index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
         value = feature.attribute(index) if index >= 0 else None
         relations, latent = link_entries.read_entries(project)
-        for relation in (relations or {}).get("relations") or []:
-            members = relation.get("cables") if isinstance(relation, dict) else None
-            if any(link_entries.member_matches(member, layer.id(), feature.id(), value)
-                   for member in members or []):
-                return True
-        return latent is not None and link_entries.latent_record_key(
-            latent, layer.id(), feature.id(), value) is not None
+        return rows, link_entries.entries_naming(relations, latent, layer.id(), feature.id(), value)
 
     @staticmethod
     def _change(layer, fid, keep):

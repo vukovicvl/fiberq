@@ -597,11 +597,19 @@ CRITICAL = {
         "PendingCuts._flush",
         "PendingCuts.detach",
         "move_links",
-        "_move_rows",
+        "move_cuts",
+        "_plan_rows",
+        "_write_plans",
+        "_write_jobs",
         "_write",
+        "_commanded",
         "_changed",
+        "_Sessions.save",
+        "_Sessions.end",
+        "_counted_up",
         "_move_entries",
-        "_retotal",
+        "_plan_totals",
+        "_counted",
     }),
 }
 
@@ -1076,8 +1084,15 @@ def test_d_package_wide_silence_does_not_grow():
 #: queue's slots for the cable layer's save and discard, the project's clear
 #: and a layer's removal, its timer's job, its move, its flush and its detach;
 #: and FiberQ Undo's following of a row the pass moved (relinked). No R-row
-#: moved.
-HARDENED_FUNCTIONS = 291
+#: moved. Then eight, unclaimed (v1.8.0), in core/cut_links.py: the pass
+#: reads every cut cable's moves first, its moves of the slack loops and fibre
+#: breaks and its re-total of the parts now _plan_rows and _plan_totals, with
+#: the loops counted once (_counted); then it writes each layer once for all
+#: of them (move_cuts, _write_plans, _write_jobs, and its edit command,
+#: _commanded), saves or ends its own sessions of transaction groups
+#: (_Sessions.save, _Sessions.end), and counts what each layer took
+#: (_counted_up). No R-row moved.
+HARDENED_FUNCTIONS = 299
 HARDENED_FILES = 32
 
 

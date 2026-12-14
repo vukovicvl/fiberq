@@ -230,12 +230,28 @@ def _named_alike(own, other, stored, here) -> bool:
     return stored is not None and stored is not _REFUSED and stored == here
 
 
+def cable_names(layer_id, fid, cable_uuid) -> tuple:
+    """``(FiberQ ID, pair)`` of cable ``fid`` of ``layer_id``, whose FiberQ ID is ``cable_uuid``, as
+    :func:`member_names` compares them: read once for a look through many members."""
+    return uuid_text(cable_uuid), _pair(layer_id, fid)
+
+
+def member_names(member, cable) -> bool:
+    """:func:`member_matches` for the cable ``cable`` that :func:`cable_names` gives: the member's pair is read only
+    when the two FiberQ IDs do not decide."""
+    if not isinstance(member, dict):
+        return False
+    own = member_uuid(member)
+    if own and cable[0]:
+        return own == cable[0]
+    stored = pair_of(member)
+    return stored is not None and stored == cable[1]
+
+
 def member_matches(member, layer_id, fid, cable_uuid) -> bool:
     """True when ``member`` names cable ``fid`` of ``layer_id``, whose FiberQ ID is ``cable_uuid``: by the FiberQ
     ID when both have one, else by the pair."""
-    if not isinstance(member, dict):
-        return False
-    return _named_alike(member_uuid(member), uuid_text(cable_uuid), pair_of(member), _pair(layer_id, fid))
+    return member_names(member, cable_names(layer_id, fid, cable_uuid))
 
 
 def element_matches(element, candidate) -> bool:
@@ -350,6 +366,20 @@ def latent_record_key(data, layer_id, fid, cable_uuid, by_uuid=None, held_at=Non
         return None
     stored = record_uuid(records[key])
     return key if not stored or stored == own else None
+
+
+def entries_naming(relations, latent, layer_id, fid, cable_uuid) -> list:
+    """What of 'relations' and 'pass-through elements' names cable ``fid`` of ``layer_id``, whose FiberQ ID is
+    ``cable_uuid``, in the two entries :func:`read_entries` gave: a member of a relation (:func:`member_matches`),
+    and its record (:func:`latent_record_key`). The cable's FiberQ ID and pair are read once."""
+    cable = cable_names(layer_id, fid, cable_uuid)
+    named = []
+    if relations is not None and any(member_names(member, cable)
+                                     for relation in _relations(relations) for member in _members(relation)):
+        named.append("relations")
+    if latent is not None and latent_record_key(latent, layer_id, fid, cable_uuid) is not None:
+        named.append("pass-through elements")
+    return named
 
 
 # --- the heal -------------------------------------------------------------------
@@ -876,9 +906,9 @@ def layers_named(project) -> set:
 
 __all__ = [
     "ELEMENT_UUID", "LATENT_KEY", "LISTED_UUID", "MEMBER_UUID", "RECORD_UUID", "RELATIONS_KEY", "SCOPE",
-    "add_member_next_to", "cable_key", "element_matches", "element_uuid", "entries_changed", "heal_entries",
-    "heal_latent", "heal_relations", "key_pair", "latent_keys_by_uuid", "latent_record_key", "layers_named",
-    "listed_cables", "member_matches", "member_uuid", "pair_of", "point_layers", "read_entries", "record_uuid",
-    "relation_names", "rename_layers", "retarget_element", "same_pair", "split_latent_record", "storable_uuids",
-    "unwatch", "uuid_text", "watch",
+    "add_member_next_to", "cable_key", "cable_names", "element_matches", "element_uuid", "entries_changed",
+    "entries_naming", "heal_entries", "heal_latent", "heal_relations", "key_pair", "latent_keys_by_uuid",
+    "latent_record_key", "layers_named", "listed_cables", "member_matches", "member_names", "member_uuid", "pair_of",
+    "point_layers", "read_entries", "record_uuid", "relation_names", "rename_layers", "retarget_element", "same_pair",
+    "split_latent_record", "storable_uuids", "unwatch", "uuid_text", "watch",
 ]
