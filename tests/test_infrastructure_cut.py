@@ -13,9 +13,10 @@ rule of the data source refuses the cut before anything is written. The cut is o
 in an automatic transaction group, QGIS's Undo, Redo and Undo of it leave the cable as it was.
 
 The tests drive the tool's own ``_split_feature_at_point`` on GeoPackage layers in QgsProject.instance(), which the
-tool reads, and the automatic-group case in a child process, with the plugin started as QGIS starts it. The tests
-at the bottom cover the length fields a cut part is given. Those were measured planar and then written into every
-length-ish field, so a 291 m route part stored 291.34 *kilometres* and a cut cable's total lost its slack.
+tool reads, and the automatic-group case and the cut in every transaction mode in child processes, with the plugin
+started as QGIS starts it. The tests at the bottom cover the length fields a cut part is given. Those were measured
+planar and then written into every length-ish field, so a 291 m route part stored 291.34 *kilometres* and a cut
+cable's total lost its slack.
 """
 import contextlib
 import os
@@ -562,6 +563,174 @@ def test_qgis_undo_redo_undo_of_a_cut_in_an_automatic_group_saves_the_cable_as_i
     assert after[0][4:7] == pytest.approx(before[0][4:7], rel=1e-9), (
         "the cable's lengths or slack changed\n" + output)
     assert result["geometries"] == [result["line"]], output
+
+
+# ---------------------------------------------------------------------------
+# Every transaction mode, with the plugin started as QGIS starts it
+# ---------------------------------------------------------------------------
+
+#: Ordinary edit buffers, an automatic transaction group (``autoTransaction`` on QGIS 3.22) and a buffered one
+#: (QGIS 3.26 on).
+MODES = ["plain", "auto", "buffered"]
+
+MODES_DRIVER = r'''
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+
+REPO = @@REPO@@
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+MODE = @@MODE@@
+CASES = @@CASES@@
+
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsField, QgsGeometry, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer,
+                       QgsVectorLayerJoinInfo)
+from qgis.PyQt.QtCore import QVariant
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt.QtWidgets import QMessageBox
+
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+from fiberq.main_plugin import FiberQPlugin
+
+X, Y = 2437000.0, 5365000.0
+CABLE_FIELDS = @@CABLE_FIELDS@@
+CABLE = {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": 291.34, "slack_m": 0.0, "total_len_m": 291.34,
+         "fiberq_uuid": "u-c1"}
+LINE = QgsGeometry.fromPolylineXY([QgsPointXY(X, Y), QgsPointXY(X + 200.0, Y), QgsPointXY(X + 400.0, Y)])
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+project.setEllipsoid("EPSG:7030")
+if MODE == "auto":
+    if hasattr(project, "setTransactionMode"):
+        project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+elif MODE == "buffered":
+    project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
+
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = FiberQPlugin(FakeIface())
+plugin.initGui()
+SAID = []
+bar = plugin.iface.messageBar()
+for _kind in ("pushWarning", "pushSuccess", "pushInfo", "pushCritical", "pushMessage"):
+    setattr(bar, _kind, lambda *a, **k: SAID.append(str(a[-1]) if a else ""))
+tool = InfrastructureCutTool(plugin.iface, plugin)
+
+
+def table(path, name, geometry, fields, rows):
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields) if geometry != "None" else "None?" + fields,
+                         name, "memory")
+    feats = []
+    for geom, attrs in rows:
+        feat = QgsFeature(mem.fields())
+        if geom is not None:
+            feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        feats.append(feat)
+    assert mem.dataProvider().addFeatures(feats)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+    layer = QgsVectorLayer("%s|layername=%s" % (path, name), name.replace("_", " "), "ogr")
+    assert layer.isValid(), name
+    return layer
+
+
+def on_disk(path):
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return [list(row) for row in db.execute(
+            'SELECT fid, naziv, fiberq_uuid FROM "Underground_cables" ORDER BY fid')]
+
+
+RESULTS = {}
+for case in CASES:
+    folder = os.path.join(os.getcwd(), case)
+    os.makedirs(folder)
+    path = os.path.join(folder, "network.gpkg")
+    cables = table(path, "Underground_cables", "LineString", CABLE_FIELDS, [(LINE, CABLE)])
+    layers = [cables]
+    if case == "join":
+        layers.append(table(path, "cable_types", "None", "field=code:string&field=name:string",
+                            [(None, {"code": "C-1", "name": "G.652D"})]))
+    project.addMapLayers(layers)
+    if case == "length":
+        assert cables.addExpressionField("$length", QgsField("len_v", QVariant.Double)) >= 0
+    elif case == "on_length":
+        assert cables.addExpressionField('"duzina_m" * 2', QgsField("twice", QVariant.Double)) >= 0
+    elif case == "join":
+        join = QgsVectorLayerJoinInfo()
+        join.setJoinLayer(layers[1])
+        join.setJoinFieldName("code")
+        join.setTargetFieldName("naziv")
+        assert cables.addJoin(join)
+    before = len(SAID)
+    assert cables.startEditing()
+    cut = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+    saved = cables.commitChanges()
+    errors = list(cables.commitErrors())
+    for layer in layers:
+        if layer.isEditable():
+            layer.rollBack()
+    RESULTS[case] = {"cut": cut, "saved": saved, "errors": errors, "said": SAID[before:], "disk": on_disk(path)}
+    project.removeMapLayers([layer.id() for layer in layers])
+print("RESULT " + json.dumps(RESULTS), flush=True)
+plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _in_mode(tmp_path, mode, cases):
+    """Run ``cases`` of MODES_DRIVER in one child process in the transaction mode ``mode``, each on a GeoPackage
+    of its own: ``({case: what it saw}, the child's output)``."""
+    if mode == "buffered" and not hasattr(QgsProject(), "setTransactionMode"):
+        pytest.skip("buffered transaction groups arrived in QGIS 3.26")
+    script = tmp_path / "cut_in_mode.py"
+    script.write_text(MODES_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@MODE@@", repr(mode))
+                      .replace("@@CASES@@", repr(list(cases))).replace("@@CABLE_FIELDS@@", repr(CABLE_FIELDS)),
+                      encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "the child exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    return result, output
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_layer_with_a_column_qgis_works_out_is_cut_and_saved_in_every_mode(tmp_path, mode):
+    """A virtual field on the line's length (``$length``), one on ``duzina_m``, which the length update rewrites at
+    the shape change, and a join to a table of the same GeoPackage with all its fields: the cut is made and saved,
+    both parts are on disk, the part that keeps the cable with its FiberQ ID and the new part with an ID of its own.
+    The Cut wrote every value that changed, a column QGIS works out itself too, and QGIS refused the write: "the
+    layer refused the change (the new value of len_v)". The joined table's own key, unique there, read as a rule of
+    the cable layer: "The new part would break a rule of Underground cables (cable types_fid: value is not
+    unique)". v1.7.0 cut all three."""
+    result, output = _in_mode(tmp_path, mode, ["length", "on_length", "join"])
+    refused = {case: seen["said"] for case, seen in sorted(result.items()) if seen["cut"] is not True}
+    assert not refused, "%s\n%s" % (refused, output)
+    for case, seen in sorted(result.items()):
+        assert seen["saved"] is True, "%s: %s\n%s" % (case, seen["errors"], output)
+        disk = seen["disk"]
+        assert [row[:2] for row in disk] == [[1, "C-1"], [2, "C-1"]], "%s: %s" % (case, disk)
+        assert disk[0][2] == "u-c1" and disk[1][2] not in (None, "", "u-c1"), "%s: %s" % (case, disk)
 
 
 # ---------------------------------------------------------------------------

@@ -20,12 +20,13 @@ Each part's lengths are measured as before (``_update_length_fields``).
 **Checks before any write.** The layer must be editable, and the new part must
 keep the rules of the layer's data source (a NOT NULL or UNIQUE column, read
 by ``QgsVectorLayerUtils.validateAttribute``; the key aside): otherwise
-nothing is cut and the message says why. On a cable layer, a FiberQ ID that
-another feature holds too, counted as the FiberQ ID sweep counts holders
-(:func:`fiberq.core.cable_links.other_holders`: a copy of the cables in
-another data source, such as the Preview Map's, does not count), leaves all
-the slack on the part that keeps the ID, and the message names the other
-holders.
+nothing is cut and the message says why. A column QGIS works out itself, a
+virtual field or a joined column, is neither written nor checked. On a cable
+layer, a FiberQ ID that another feature holds too, counted as the FiberQ ID
+sweep counts holders (:func:`fiberq.core.cable_links.other_holders`: a copy
+of the cables in another data source, such as the Preview Map's, does not
+count), leaves all the slack on the part that keeps the ID, and the message
+names the other holders.
 
 **Slack.** On a cable layer that keeps a slack total, each loop that names the
 cable (:func:`fiberq.core.cable_links.rows_of_cable`, over the slack layers
@@ -66,8 +67,8 @@ version.
 import re
 import unicodedata
 
-from qgis.core import (QgsExpression, QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsPointXY, QgsProject,
-                       QgsRectangle, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
+from qgis.core import (Qgis, QgsExpression, QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsFields, QgsPointXY,
+                       QgsProject, QgsRectangle, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
 from qgis.gui import QgsMapTool, QgsVertexMarker
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, Qt
 from qgis.PyQt.QtGui import QColor, QCursor
@@ -142,6 +143,17 @@ def _number(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _stored(fields, index) -> bool:
+    """False for a column QGIS works out itself, a virtual field (an expression) or a joined one: it refuses a
+    write to it, and a joined column's rules are those of the joined layer, not of the layer's data source."""
+    kinds = getattr(Qgis, "FieldOrigin", None)
+    if kinds is not None and hasattr(kinds, "Expression"):
+        computed = (kinds.Expression, kinds.Join)
+    else:   # QGIS 3.22 has them on QgsFields only
+        computed = (QgsFields.FieldOrigin.OriginExpression, QgsFields.FieldOrigin.OriginJoin)
+    return fields.fieldOrigin(index) not in computed
 
 
 def _same(a, b) -> bool:
@@ -392,7 +404,7 @@ class InfrastructureCutTool(QgsMapTool):
         fields = layer.fields()
         problems = []
         for index in range(fields.count()):
-            if index in numbered:
+            if index in numbered or not _stored(fields, index):
                 continue
             ok, errors = QgsVectorLayerUtils.validateAttribute(layer, feature, index, hard, source)
             if not ok:
@@ -553,12 +565,13 @@ class InfrastructureCutTool(QgsMapTool):
         if not layer.changeGeometry(fid, keep.geometry()):
             return _tr(_REFUSED_SHAPE)
         now = layer.getFeature(fid)
-        for index in range(layer.fields().count()):
+        fields = layer.fields()
+        for index in range(fields.count()):
             value, old = keep.attribute(index), now.attribute(index)
-            if _same(value, old):
+            if _same(value, old) or not _stored(fields, index):
                 continue
             if not layer.changeAttributeValue(fid, index, value, old):
-                return safe_format(_tr(_REFUSED_VALUE), _REFUSED_VALUE, field=layer.fields().at(index).name())
+                return safe_format(_tr(_REFUSED_VALUE), _REFUSED_VALUE, field=fields.at(index).name())
         return None
 
     def _say_cut(self, layer, what, plan, others, kept_id, queued=False):
