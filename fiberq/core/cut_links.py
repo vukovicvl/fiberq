@@ -66,7 +66,12 @@ in a session of its own, committed:
   nearest to, the root included (a tie stays on the root), with that part's
   layer and feature number and its FiberQ ID where the ID names it alone
   (:func:`~fiberq.core.cable_links.link_uuid`); FiberQ Undo follows the move
-  (:meth:`~fiberq.core.undo_manager.FiberQUndoManager.relinked`);
+  (:meth:`~fiberq.core.undo_manager.FiberQUndoManager.relinked`). Only the
+  slack and fibre break layers near the cable layer change
+  (:func:`~fiberq.core.cable_links.near_link_layers`): a copy in another data
+  source, such as the Preview Map's, is left as it is, and the log counts the
+  rows of a layer left out although the cable layer's data source holds no
+  layer of its name;
 * a fibre break whose part does not start where the cable started is measured
   again from that part's start, with the fibre break tool's own measure
   (:func:`fiberq.addons.fiber_break.distance_along`), in the CRS the cut was
@@ -126,8 +131,9 @@ from ..utils.measure import ground_length
 from ..utils.uuid_utils import FIBERQ_UUID_FIELD, is_blank
 from . import interchange_fields as fm
 from . import link_entries
-from .cable_links import link_fields, link_layers, link_uuid, rows_of_cable, slack_layers_of, slack_total_field
-from .identity_sync import holders_of
+from .cable_links import (link_fields, link_layers, link_uuid, near_link_layers, rows_of_cable, slack_layers_of,
+                          slack_total_field)
+from .identity_sync import data_source_key, holders_of
 from .link_sync import fiberq_retotals, note_retotalled
 from .undo_manager import _STILL_SAVING_MS
 
@@ -541,8 +547,10 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True) ->
                 logger.warning(f"{cable_layer.name()}: the part of the cut cable {family.root} that kept it is not "
                                f"in the layer once, so nothing that names it was moved to its parts")
             return {"open": opened}
-        for link_layer in link_layers(project):
+        near = near_link_layers(project, cable_layer)
+        for link_layer in near:
             _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened)
+        _left_elsewhere(project, cable_layer, near, parts[0], family)
         if entries:
             _move_entries(project, cable_layer, parts, family, done)
         _retotal(project, cable_layer, parts, family, errors, done, opened)
@@ -693,6 +701,26 @@ def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, do
     for row, target in moved:
         value = row[FIBERQ_UUID_FIELD] if names.indexOf(FIBERQ_UUID_FIELD) >= 0 else None
         undo.relinked(link_layer.id(), value, dict(links[target]))
+
+
+def _left_elsewhere(project, cable_layer, near, root, family):
+    """Log the rows naming the root in each slack or fibre break layer the move leaves out although no layer of its
+    FiberQ name is stored where the cable layer is: one of several data sources' layers of that name that the
+    tools do not write to (:func:`~fiberq.core.cable_links.near_link_layers`). A copy of a layer the cable layer's
+    data source holds is left out without a word."""
+    own = data_source_key(cable_layer)
+    chosen = {layer.id() for layer in near}
+    layers = link_layers(project)
+    here = {canonical_layer_name(layer.name()) for layer in layers if data_source_key(layer) == own}
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+    for layer in layers:
+        if layer.id() in chosen or canonical_layer_name(layer.name()) in here:
+            continue
+        count = sum(1 for _row in rows_of_cable(layer, cable_layer, root, request))
+        if count:
+            logger.warning(f"{layer.name()}: {count} slack loop(s) or fibre break(s) name the cut cable {family.root}, "
+                           f"but this layer is one of several of its name stored apart from {cable_layer.name()} and "
+                           f"not the one FiberQ's tools use, so they still name the part that kept it")
 
 
 def _write(layer, writes, errors) -> str:

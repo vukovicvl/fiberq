@@ -28,7 +28,7 @@ import time
 
 import pytest
 from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
-                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer, QgsWkbTypes)
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtWidgets import QMessageBox
 
@@ -602,6 +602,135 @@ def test_with_no_slack_layer_the_cut_adds_none_and_keeps_the_totals_it_set(hooke
     assert {layer.name(): layer.fields().names() for layer in instance.mapLayers().values()} == columns
     parts = network.parts()
     assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((65.0, 0.0))
+
+
+def _links_file(project, path, cables, slack_name="Optical slack", cable_uuid=True):
+    """Another GeoPackage holding a slack layer named ``slack_name`` and a Fiber break layer whose loops and breaks
+    name C-1 of ``cables`` as Network's do, by the layer id, feature number 1 and (with ``cable_uuid``) the FiberQ
+    ID: what a copy of the project's layers holds, or the Preview Map's layers sent to the project."""
+    uuid_field = "&field=cable_uuid:string"
+    slack_fields = SLACK_FIELDS if cable_uuid else SLACK_FIELDS.replace(uuid_field, "")
+    break_fields = BREAK_FIELDS if cable_uuid else BREAK_FIELDS.replace(uuid_field, "")
+    link = {"cable_layer_id": cables.id(), "cable_fid": 1}
+    if cable_uuid:
+        link["cable_uuid"] = "u-c1"
+    _table(path, "Optical_slack", "Point", slack_fields, [
+        (_point(x, 2.0), dict(link, tip="Terminal", duzina_m=metres, lokacija="Objekat", strana="od",
+                              fiberq_uuid="s-%d" % x)) for x, metres in LOOPS])
+    _table(path, "Fiber_break", "Point", break_fields, [
+        (_point(x, 1.0), dict(link, naziv="Fiber break", distance_m=_metres(_line(0.0, x), project),
+                              fiberq_uuid="b-%d" % x)) for x in BREAKS])
+    return _open(project, path, "Optical_slack", slack_name), _open(project, path, "Fiber_break", "Fiber break")
+
+
+def _rows_on_disk(path):
+    """``{table: {fiberq_uuid: (the reference and distance columns)}}`` of the GeoPackage at ``path``."""
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        out = {}
+        for table in ("Optical_slack", "Fiber_break"):
+            columns = [row[1] for row in db.execute('PRAGMA table_info("%s")' % table)]
+            wanted = [c for c in ("cable_layer_id", "cable_fid", "cable_uuid", "distance_m") if c in columns]
+            out[table] = {row[0]: tuple(row[1:]) for row in db.execute(
+                'SELECT fiberq_uuid, %s FROM "%s"' % (", ".join('"%s"' % c for c in wanted), table))}
+        return out
+
+
+@pytest.mark.parametrize("copy", ["full", "preview", "preview without cable_uuid", "read-only"])
+def test_the_loops_and_breaks_of_a_copy_in_another_data_source_are_left_as_they_are(
+        hooked, network, instance, tmp_path, copy):
+    """A copy of the project's layers in another GeoPackage, its loops and breaks naming C-1 by the project's own
+    cable layer, feature number and FiberQ ID: the cables and their slack and break layers (as a copy of the
+    project holds them), the slack layer under its older name 'Optical slacks' and the Fiber break layer alone (as
+    the Preview Map sends its database's layers to the project), with or without a cable_uuid column, or read-only.
+    The save moves the project's own loops and breaks and leaves the copy's as they are: no session is opened on
+    it, nothing is said about it, and Validate's D4 finds nothing. Before, the pass rewrote the copy's rows to the
+    new part, blanked their cable_uuid and measured its breaks again, so D4 reported the copy's C-1; on a read-only
+    copy it said the layer would not start editing."""
+    path = str(tmp_path / "copy.gpkg")
+    started = []
+    if copy == "full":
+        c1 = _line(0.0, 200.0, 400.0)
+        _table(path, "Underground_cables", "LineString", CABLE_FIELDS, [
+            (c1, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": _metres(c1, instance), "slack_m": 65.0,
+                  "total_len_m": _metres(c1, instance) + 65.0, "fiberq_uuid": "u-c1"})])
+        _open(instance, path, "Underground_cables", "Underground cables")
+    layers = _links_file(instance, path, network.cables, "Optical slack" if copy in ("full", "read-only")
+                         else "Optical slacks", cable_uuid=copy != "preview without cable_uuid")
+    for layer in layers:
+        layer.setReadOnly(copy == "read-only")
+        layer.editingStarted.connect(lambda name=layer.name(): started.append(name))
+    before = _rows_on_disk(path)
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), network.cables, CUT)
+        _save(network.cables)
+        _settle()
+
+    assert _rows_on_disk(path) == before
+    assert started == []
+    new_uuid, new_fid = network.new_part()
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {"b-50": new[1:], "b-300": root[1:]}
+    assert lines == []
+    assert (_said(hooked, "pushWarning"), _said(hooked, "pushCritical")) == ([], [])
+    assert _findings(instance, "D4") == []
+
+
+def test_a_cable_only_a_copy_s_loops_and_breaks_name_is_cut_without_the_promise_that_they_follow(
+        hooked, instance, tmp_path):
+    """C-1 with no loop, break, relation or pass-through record of its own, and a copy of the slack and break layers
+    in another GeoPackage whose rows name it: the cut is not queued, and its message promises nothing at the save
+    (before, the copy's rows queued it and the message said they would follow the two parts)."""
+    network = Network(instance, str(tmp_path / "network.gpkg"), loops=())
+    assert network.breaks.dataProvider().deleteFeatures([f.id() for f in network.breaks.getFeatures()])
+    for key in (RELATIONS, LATENT):
+        assert instance.removeEntry(SCOPE, key)
+    _links_file(instance, str(tmp_path / "copy.gpkg"), network.cables)
+    assert _cut(_tool(hooked), network.cables, CUT)
+    assert hooked.pending_cuts().family_of(network.cables, "u-c1") is None
+    said = _said(hooked, "pushSuccess")
+    assert len(said) == 1 and "follow the two parts" not in said[0], said
+
+
+def test_with_no_link_layer_beside_the_cable_layer_only_the_tools_layers_change_and_the_log_names_the_others(
+        hooked, instance, tmp_path):
+    """C-1 in a GeoPackage of its own, its loops and breaks in two others, each with a slack and a Fiber break layer
+    naming it: the move changes the layers the slack and fibre break tools write to, as the slack totals read the
+    slack tools' layer, and leaves the other two as they are, the log counting their rows (before, it rewrote all
+    four)."""
+    from fiberq.core.layer_manager import find_slack_layer
+
+    path = str(tmp_path / "cables.gpkg")
+    c1 = _line(0.0, 200.0, 400.0)
+    _table(path, "Underground_cables", "LineString", CABLE_FIELDS, [
+        (c1, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": _metres(c1, instance), "slack_m": 65.0,
+              "total_len_m": _metres(c1, instance) + 65.0, "fiberq_uuid": "u-c1"})])
+    cables = _open(instance, path, "Underground_cables", "Underground cables")
+    files = {str(tmp_path / name): _links_file(instance, str(tmp_path / name), cables)
+             for name in ("links-a.gpkg", "links-b.gpkg")}
+    slack_tool = find_slack_layer(instance)
+    points = [layer for layer in instance.mapLayers().values()
+              if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry]
+    break_tool = next(layer for layer in points if layer.name() in ("Prekid vlakna", "Fiber break"))
+    before = {name: _rows_on_disk(name) for name in files}
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), cables, CUT)
+        _save(cables)
+        _settle()
+
+    new = next(f.id() for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1")
+    moved = {"Optical_slack": {"s-0": new, "s-100": new, "s-250": 1, "s-400": 1},
+             "Fiber_break": {"b-50": new, "b-300": 1}}
+    for name, (slack, breaks) in files.items():
+        after = _rows_on_disk(name)
+        for layer, table in ((slack, "Optical_slack"), (breaks, "Fiber_break")):
+            if layer.id() in (slack_tool.id(), break_tool.id()):
+                assert {key: row[1] for key, row in after[table].items()} == moved[table], (name, table)
+            else:
+                assert after[table] == before[name][table], (name, table)
+    left = [line for line in lines if "still name the part that kept it" in line]
+    assert len(left) == 2 and all(" 4 slack loop(s) or fibre break(s) " in line or " 2 slack loop(s) or fibre "
+                                  "break(s) " in line for line in left), lines
 
 
 # ---------------------------------------------------------------------------

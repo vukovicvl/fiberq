@@ -820,6 +820,30 @@ def find_slack_layer(project=None):
     return None
 
 
+#: The names the fibre break tool finds its layer by (:mod:`fiberq.addons.fiber_break`).
+BREAK_LAYER_NAMES = ("Prekid vlakna", "Fiber break")
+
+
+def find_break_layer(project=None):
+    """The layer the fibre break tool writes to, or None: found only, never created.
+
+    The first point layer named Prekid vlakna or Fiber break, in the order
+    ``project.mapLayers()`` gives, as the tool looks for it. Nothing is
+    changed: no new name, style, alias or column.
+    """
+    project = project if project is not None else QgsProject.instance()
+    for layer in project.mapLayers().values():
+        try:
+            if not isinstance(layer, QgsVectorLayer) or layer.name() not in BREAK_LAYER_NAMES:
+                continue
+            if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry:
+                return layer
+        except RuntimeError as e:
+            # A layer whose C++ object is already gone.
+            logger.warning(f"Could not look at a layer for the fibre breaks: {e}")
+    return None
+
+
 # =============================================================================
 # LAYER MANAGER CLASS
 # =============================================================================

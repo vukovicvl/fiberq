@@ -47,7 +47,9 @@ keeps it. FiberQ Undo is told of the cut (``FiberQUndoManager.cut``).
 fibre breaks, relations and pass-through elements keep naming the part that
 keeps the feature. A cable that something names is queued with the plugin's
 :class:`fiberq.core.cut_links.PendingCuts`, which moves each of them to its
-part once the cable layer's save went through; the message says so. A cable
+part once the cable layer's save went through; the message says so. The rows
+of a copy of the slack or fibre break layer in another data source do not
+count (:func:`fiberq.core.cable_links.near_link_layers`). A cable
 whose FiberQ ID another feature holds too is not queued, and a tool built
 without the plugin cuts without moving anything.
 
@@ -71,7 +73,7 @@ from qgis.PyQt.QtGui import QColor, QCursor
 
 from ..core import interchange_fields as fm
 from ..core import line_cut, link_entries
-from ..core.cable_links import (is_cable_layer, link_fields, link_layers, other_holders, rows_of_cable,
+from ..core.cable_links import (is_cable_layer, link_fields, near_link_layers, other_holders, rows_of_cable,
                                 slack_layers_of, slack_total_field)
 from ..core.cut_links import nearest_part
 from ..core.identity_sync import describe_holders
@@ -511,10 +513,11 @@ class InfrastructureCutTool(QgsMapTool):
 
     @staticmethod
     def _named(project, layer, feature) -> bool:
-        """True when a slack loop or fibre break, a relation or a pass-through record names ``feature`` of
-        ``layer``."""
+        """True when a slack loop or fibre break of a layer the move after the save may change
+        (:func:`~fiberq.core.cable_links.near_link_layers`), a relation or a pass-through record names ``feature``
+        of ``layer``."""
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
-        for link_layer in link_layers(project):
+        for link_layer in near_link_layers(project, layer):
             for _row in rows_of_cable(link_layer, layer, feature, request):
                 return True
         index = layer.fields().indexOf(FIBERQ_UUID_FIELD)

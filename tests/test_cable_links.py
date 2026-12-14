@@ -588,6 +588,44 @@ def test_loops_in_a_slack_layer_of_another_geopackage_are_counted(instance, tmp_
     assert _recompute(cables, 1) == (50.0, [])
 
 
+def test_the_link_layers_near_a_cable_layer_leave_out_copies_and_take_the_tools_layers_where_it_has_none(
+        instance, tmp_path):
+    """The slack and fibre break layers whose rows FiberQ may change for a cable layer's cables (new API; mutants:
+    every link layer near; no tool's layer taken where the cable layer's file holds none of its name; the fibre
+    break tool's layer taken as the last of its name). With its own file's layers beside copies in another file,
+    its own; with none in its own file and copies in two others, the layers the slack and fibre break tools write
+    to, the first of each name in the project's order; with one other file only, both of that file's. The slack
+    layers the slack totals count are always among them."""
+    from qgis.core import QgsWkbTypes
+
+    from fiberq.core.cable_links import near_link_layers, slack_layers_of
+
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    files = {}
+    for name in ("a", "b", "c"):
+        path = a if name == "a" else str(tmp_path / ("%s.gpkg" % name))
+        _table(path, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1"))])
+        _table(path, "Fiber_break", "Point", BREAK_FIELDS, [])
+        files[name] = [_open(instance, path, "Optical_slack", "Optical slack"),
+                       _open(instance, path, "Fiber_break", "Fiber break")]
+
+    def near():
+        found = near_link_layers(instance, cables)
+        assert {layer.id() for layer in slack_layers_of(instance, cables)} <= {layer.id() for layer in found}
+        return sorted(layer.id() for layer in found)
+
+    assert near() == sorted(layer.id() for layer in files["a"])
+    instance.removeMapLayers([layer.id() for layer in files["a"]])
+    points = [layer for layer in instance.mapLayers().values()
+              if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry]
+    first_slack = next(layer for layer in points if layer.name() == "Optical slack")
+    first_break = next(layer for layer in points if layer.name() == "Fiber break")
+    assert near() == sorted([first_slack.id(), first_break.id()])
+    instance.removeMapLayers([layer.id() for layer in files["c"]])
+    assert near() == sorted(layer.id() for layer in files["b"])
+
+
 # ---------------------------------------------------------------------------
 # Validate's rule D4: the loops the slack totals count, toward the same cables
 # ---------------------------------------------------------------------------

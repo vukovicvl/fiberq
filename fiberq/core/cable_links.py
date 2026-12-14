@@ -601,6 +601,36 @@ def slack_layers_of(project, cable_layer) -> list:
     return chosen
 
 
+def near_link_layers(project, cable_layer) -> list:
+    """The slack and fibre break layers whose rows FiberQ may change for ``cable_layer``'s cables.
+
+    For each FiberQ name, Optical slack and Fiber break: the layers of that
+    name stored where the cable layer is, and those whose name no other data
+    source holds. When the cable layer's data source holds none of that name
+    and several data sources do, the layer the tool of that name writes to
+    (:func:`fiberq.core.layer_manager.find_slack_layer`,
+    :func:`~fiberq.core.layer_manager.find_break_layer`), as
+    :func:`slack_layers_of` takes it, and no other. A copy in another data
+    source, such as the Preview Map's, is left out. Every layer
+    :func:`slack_layers_of` gives is among them.
+    """
+    from .layer_manager import find_break_layer, find_slack_layer
+
+    layers = link_layers(project)
+    sources = {layer.id(): data_source_key(layer) for layer in layers}
+    own = data_source_key(cable_layer)
+    copies = namesake_names(layers, lambda layer: sources[layer.id()])
+    near = [layer for layer in layers
+            if sources[layer.id()] == own or canonical_layer_name(layer.name()) not in copies]
+    held = {canonical_layer_name(layer.name()) for layer in near}
+    for pick in (find_slack_layer(project), find_break_layer(project)):
+        if pick is None or pick.id() not in sources or canonical_layer_name(pick.name()) in held:
+            continue
+        near.append(pick)
+        held.add(canonical_layer_name(pick.name()))
+    return near
+
+
 def slack_total_field(cable_layer) -> str:
     """The column ``cable_layer`` keeps its cables' slack total in: the first of :data:`SLACK_TOTAL_FIELDS` it has,
     or '' when it has none."""
@@ -1457,6 +1487,6 @@ __all__ = [
     "CABLE_UUID_FIELD", "CABLE_UUID_ALIAS", "CableIndex", "LinkFields", "Resolution",
     "cable_layers", "ensure_link_field", "ensure_link_fields", "is_cable_layer", "is_fiberq_point_layer",
     "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer", "link_fields",
-    "link_layers", "link_uuid", "links_a_save_changes", "resolve_links", "rows_of_cable", "same_link",
-    "slack_layers_of", "slack_total_field", "write_link",
+    "link_layers", "link_uuid", "links_a_save_changes", "near_link_layers", "resolve_links", "rows_of_cable",
+    "same_link", "slack_layers_of", "slack_total_field", "write_link",
 ]
