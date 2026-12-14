@@ -532,6 +532,40 @@ def test_an_imported_loop_held_back_in_a_layer_with_no_cable_uuid_column_is_kept
         result.warnings)
 
 
+@pytest.mark.parametrize("gone", ["deleted", "left_out"])
+def test_the_bundle_reports_and_leaves_empty_the_cable_of_a_loop_or_break_it_does_not_hold(gone, project, tmp_path):
+    """A slack loop and a fibre break on each of C-1 and C-2 keep their cable's FiberQ ID, and so does a loop of
+    C-2's with no pair, as an import holds one back. With C-2 deleted, or the cable layer left out of the export,
+    the bundle writes the cable_uuid of each naming a cable it does not hold empty, and counts them among the
+    references that did not resolve, as 1.7.0 did and the published mapping says: reported and left empty
+    (before, it wrote the FiberQ ID of a cable the bundle does not hold, and said nothing)."""
+    cables = _memory(project, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(y), {"naziv": naziv, "fiberq_uuid": value})
+                      for naziv, value, y in (("C-1", "u-c1", 0.0), ("C-2", "u-c2", 100.0))])
+    loops = [(_point(0.0, y), _loop(cables.id(), fid, value, own="s-%d" % fid))
+             for fid, value, y in ((1, "u-c1", 0.0), (2, "u-c2", 100.0))]
+    loops.append((_point(100.0, 100.0), _loop(None, None, "u-c2", own="s-3")))
+    slack = _memory(project, "Optical slack", "Point", SLACK_FIELDS, loops)
+    breaks = _memory(project, "Fiber break", "Point", BREAK_FIELDS,
+                     [(_point(50.0, y), {"naziv": "Fiber break", "cable_layer_id": cables.id(), "cable_fid": fid,
+                                         "cable_uuid": value, "distance_m": 50.0, "fiberq_uuid": "b-%d" % fid})
+                      for fid, value, y in ((1, "u-c1", 0.0), (2, "u-c2", 100.0))])
+    if gone == "deleted":
+        assert cables.dataProvider().deleteFeatures([2])
+        layers, kept, count = [cables, slack, breaks], "u-c1", 3
+    else:
+        layers, kept, count = [slack, breaks], None, 5
+
+    warnings = _bundle(project, tmp_path / "b.gpkg", layers)
+    bundle = str(tmp_path / "b.gpkg")
+    assert _disk(bundle, 'SELECT fiberq_uuid, cable_uuid FROM "Optical slack" ORDER BY fiberq_uuid') == [
+        ("s-1", kept), ("s-2", None), ("s-3", None)]
+    assert _disk(bundle, 'SELECT fiberq_uuid, cable_uuid FROM "Fiber break" ORDER BY fiberq_uuid') == [
+        ("b-1", kept), ("b-2", None)]
+    assert [warning for warning in warnings if "could not be resolved" in warning] == [
+        "%d reference(s) could not be resolved to a fiberq_uuid and were left out rather than guessed at." % count]
+
+
 # ---------------------------------------------------------------------------
 # Slack totals: the slack layers of the cable's own data source
 # ---------------------------------------------------------------------------

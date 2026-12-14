@@ -1372,6 +1372,59 @@ def test_the_bundle_leaves_out_a_member_and_a_path_stop_that_keep_a_shared_fiber
         project.clear()
 
 
+@pytest.mark.parametrize("entry", ["member", "record"])
+def test_the_bundle_leaves_out_an_entry_of_a_cable_it_does_not_hold_though_its_pair_names_another(
+        entry, qgis_app, tmp_path):
+    """C-2 was deleted and C-3 took its feature number, as Save all numbers the cables again before a Project >
+    Save: a relation member, or a pass-through record, keeps C-2's FiberQ ID under the pair that names C-3 now. No
+    exported cable holds that ID, so the bundle leaves the entry out and counts it among the references that did
+    not resolve (before, it named C-3 by the pair: C-3 joined North, or took C-2's stop)."""
+    project, cables, tb = _bundle_project(["u-c1", "u-c3"])
+    try:
+        if entry == "member":
+            _write_entries(project, {"relations": [{"id": "r-1", "name": "North", "category": "Local", "cables": [
+                {"layer_id": cables.id(), "fid": 1, "member_uuid": "u-c1"},
+                {"layer_id": cables.id(), "fid": 2, "member_uuid": "u-c2"}]}]})
+        else:
+            _write_entries(project, latent={"cables": {"%s:2" % cables.id(): {"elements": [
+                {"layer_id": tb.id(), "fid": 1, "naziv": "TB 1", "latent": True, "element_uuid": "u-tb1"}],
+                "cable_uuid": "u-c2"}}})
+        path = tmp_path / "out.gpkg"
+        result = _export(project, path)
+        if entry == "member":
+            assert _rows(path, "SELECT member_uuid FROM fq_relation_member") == [("u-c1",)]
+        else:
+            assert _rows(path, "SELECT cable_uuid, element_uuid FROM fq_path_stop") == []
+        assert [warning for warning in result.warnings if "could not be resolved" in warning] == [
+            "1 reference(s) could not be resolved to a fiberq_uuid and were left out rather than guessed at."]
+    finally:
+        project.clear()
+
+
+def test_the_bundle_leaves_out_a_stop_at_an_element_it_does_not_hold_though_its_pair_names_another(
+        qgis_app, tmp_path):
+    """TB 1 was deleted and TB 2 took its feature number: C-1's record lists TB 1, marked, by its FiberQ ID under
+    the pair that names TB 2 now, then TB 2, not marked, by its own. No exported element holds TB 1's ID, so the
+    bundle leaves that stop out and counts it, and writes TB 2 once, not marked (before, it named TB 2 by the pair
+    as well: TB 2 twice, marked and not)."""
+    project, cables, tb = _bundle_project(["u-c1"])
+    try:
+        fields = tb.fields()
+        assert tb.dataProvider().changeAttributeValues(
+            {1: {fields.indexOf("naziv"): "TB 2", fields.indexOf("fiberq_uuid"): "u-tb2"}})
+        _write_entries(project, latent={"cables": {"%s:1" % cables.id(): {"elements": [
+            {"layer_id": tb.id(), "fid": 1, "naziv": "TB 1", "latent": True, "element_uuid": "u-tb1"},
+            {"layer_id": tb.id(), "fid": 2, "naziv": "TB 2", "latent": False, "element_uuid": "u-tb2"}],
+            "cable_uuid": "u-c1"}}})
+        path = tmp_path / "out.gpkg"
+        result = _export(project, path)
+        assert _rows(path, "SELECT cable_uuid, element_uuid, is_latent FROM fq_path_stop") == [("u-c1", "u-tb2", 0)]
+        assert [warning for warning in result.warnings if "could not be resolved" in warning] == [
+            "1 reference(s) could not be resolved to a fiberq_uuid and were left out rather than guessed at."]
+    finally:
+        project.clear()
+
+
 @pytest.mark.parametrize("held", [False, True], ids=["cable_gone", "cable_back"])
 def test_the_bundle_counts_the_stops_kept_aside_for_a_cable_that_is_gone_as_unresolved(held, qgis_app, tmp_path):
     """C-2's record was kept aside under its FiberQ ID. With no cable holding that ID, its stop is left out and

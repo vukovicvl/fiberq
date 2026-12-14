@@ -223,6 +223,10 @@ def _with_extra(values, record, extra_columns):
 #: The lists FiberQ's record of a write holds; each is a list of names or uuids.
 _RECORD_LISTS = ("fq_relation", "fq_path_stop", "features", "files")
 
+#: What :meth:`InterchangeBundleWriter._stored_identity` gives an entry that keeps a FiberQ ID no exported
+#: feature holds: what it names is not in the bundle.
+_NOT_EXPORTED = object()
+
 
 def _previously_written(file_metadata):
     """What FiberQ's last export wrote in this file: relation and cable uuids, tables, files.
@@ -718,13 +722,15 @@ class InterchangeBundleWriter:
 
     def _stored_identity(self, value, exported):
         """What an entry's stored FiberQ ``value`` says it names in the bundle: the identity, when one exported
-        feature holds it; False when several do (B4), so the entry is left out; None when it keeps none, or one no
-        exported feature holds: then its pair decides, as before 1.8.0."""
+        feature holds it; False when several do (B4), so the entry is left out; None when it keeps none: then its
+        pair decides, as before 1.8.0; ``_NOT_EXPORTED`` when it keeps one no exported feature holds. That cable
+        or element is not in the bundle, deleted or its layer left out, so the entry is a reference that did not
+        resolve, never one to the feature its pair names now: as before 1.8.0, when such a pair named no feature."""
         if not value:
             return None
         if value in self._duplicated:
             return False
-        return value if value in exported else None
+        return value if value in exported else _NOT_EXPORTED
 
     def _is_ambiguous(self, layer_id, fid):
         """True when the feature ``(layer_id, fid)`` holds an identity :meth:`build_uuid_index` found ambiguous."""
@@ -907,6 +913,7 @@ class InterchangeBundleWriter:
             for src_index, dest_index, canonical_name in plan
         ]
         built = []
+        exported = None     # the identities the bundle holds, read once, at the first loop or break needing them
         unresolved = 0
         unreprojectable = 0
         uncarried = 0
@@ -975,6 +982,14 @@ class InterchangeBundleWriter:
                 stored = feature.attribute(cable_index)
                 if not self._is_blank(stored):
                     resolved = str(stored).strip()
+                    if exported is None:
+                        exported = set(index.values())
+                    if resolved not in exported:
+                        # Its cable is not in the bundle (deleted, or its layer
+                        # left out): the row goes as one whose pair named no
+                        # cable went before 1.8.0, reported and written empty.
+                        resolved = None
+                        feature.setAttribute(cable_index, None)
                 else:
                     resolved = self._resolve(
                         index, source_feature.attribute(cable_layer_index),
@@ -991,7 +1006,7 @@ class InterchangeBundleWriter:
                     # looks for it, not into fq_extra_json.
                     payload = dict(payload)
                     feature.setAttribute(cable_index, payload.pop(fm.CABLE_REFERENCE_FIELD))
-                elif not self._is_blank(source_feature.attribute(cable_fid_index)):
+                elif not self._is_blank(stored) or not self._is_blank(source_feature.attribute(cable_fid_index)):
                     unresolved += 1
 
             values = {}
@@ -1120,9 +1135,12 @@ class InterchangeBundleWriter:
         cannot be resolved are counted, not guessed at.
 
         From FiberQ 1.8.0 a member names its cable by the ``member_uuid`` it
-        keeps, when that identity is among the features exported, else by its
-        pair, as before; a member keeping an identity several exported
-        features hold is left out, as one whose pair names such a feature.
+        keeps, when that identity is among the features exported, and by its
+        pair, as before, when it keeps none. A member keeping an identity
+        several exported features hold is left out, as one whose pair names
+        such a feature; one keeping an identity no exported feature holds (its
+        cable deleted, or its layer left out) is counted as unresolved and left
+        out, as one whose pair names no exported cable, never named by its pair.
         """
         raw = self.project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0]
         if not raw:
@@ -1178,6 +1196,9 @@ class InterchangeBundleWriter:
                 member = self._stored_identity(link_entries.member_uuid(cable), exported)
                 if member is False:
                     continue    # it keeps an identity several exported features hold (B4 names them)
+                if member is _NOT_EXPORTED:
+                    unresolved += 1
+                    continue
                 if member is None:
                     member = self._resolve(index, cable.get("layer_id"), cable.get("fid"))
                     if member is None:
@@ -1225,9 +1246,12 @@ class InterchangeBundleWriter:
 
         From FiberQ 1.8.0 a record names its cable by the ``cable_uuid`` it
         keeps, and an element itself by its ``element_uuid``, when that
-        identity is among the features exported, else by the pair, as
-        before; one keeping an identity several exported features hold is
-        left out, as one whose pair names such a feature. A record set aside
+        identity is among the features exported, and by the pair, as before,
+        when it keeps none. One keeping an identity several exported features
+        hold is left out, as one whose pair names such a feature; one keeping
+        an identity no exported feature holds is counted as unresolved and
+        left out, never named by its pair, except an element an import kept by
+        its identity alone, which goes as it came. A record set aside
         because its cable is gone (:mod:`fiberq.core.link_entries`) has no
         pair: its stops are written only under an exported cable holding its
         cable's FiberQ ID, and are otherwise counted as references that did
@@ -1275,6 +1299,9 @@ class InterchangeBundleWriter:
             cable_uuid = self._stored_identity(stored, exported)
             if cable_uuid is False:
                 continue
+            if cable_uuid is _NOT_EXPORTED:
+                unresolved += len(elements)
+                continue
             if cable_uuid is None:
                 cable_uuid = self._resolve(index, layer_id, fid)
                 if cable_uuid is None:
@@ -1296,6 +1323,13 @@ class InterchangeBundleWriter:
                 element_uuid = self._stored_identity(link_entries.element_uuid(element), exported)
                 if element_uuid is False:
                     continue
+                if element_uuid is _NOT_EXPORTED:
+                    if "layer_id" in element:
+                        unresolved += 1
+                        continue
+                    # Kept by identity at import: an element FiberQ does not
+                    # draw, written as it came.
+                    element_uuid = element.get("element_uuid")
                 if element_uuid is None:
                     element_uuid = self._resolve(index, element.get("layer_id"), element.get("fid"))
                     if element_uuid is None and "layer_id" not in element:
