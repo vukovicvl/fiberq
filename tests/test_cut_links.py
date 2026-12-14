@@ -521,6 +521,45 @@ def test_terminal_slacks_generated_on_both_parts_before_the_save_count_on_the_pa
     assert found == ([("D4", 1)] if remainder else []), found
 
 
+@pytest.mark.parametrize("stored, typed, lengthened, totals", [
+    (100.0, None, False, (75.0, 25.0)),
+    (65.0, ("root", 100.0), False, (100.0, 25.0)),
+    (65.0, ("new", 50.0), False, (40.0, 50.0)),
+    (65.0, ("root", 0.0), False, (0.0, 25.0)),
+    (65.0, None, True, (60.0, 25.0)),
+], ids=["35 m typed before the cut", "100 m typed on the root", "50 m typed on the new part", "0 m typed on the root",
+        "a loop lengthened, unsaved"])
+def test_a_slack_total_typed_after_the_cut_is_kept_at_the_save(
+        hooked, instance, tmp_path, stored, typed, lengthened, totals):
+    """Cut, then a slack total typed on one part before the save: the save keeps it, and the other part's total is
+    its loops. A total the cut left is counted again at the save from the loops each part has then: the root's
+    loops plus the metres typed beyond them before the cut (mutant: without those metres); with the loop s-250
+    lengthened from 30 to 50 m in the slack layer's edit buffer, unsaved, the root counts it as the pass writes
+    it, before the slack layer's save counts again (mutant: a total that reads otherwise than the loops naming the
+    part before the move is kept). Before, the save counted every total again: the typed 100, 50 and 0 m became
+    40, 25 and 40 m."""
+    network = Network(instance, str(tmp_path / "network.gpkg"), stored=stored)
+    assert _cut(_tool(hooked), network.cables, CUT)
+    if typed is not None:
+        part, metres = typed
+        fid = 1 if part == "root" else next(
+            f.id() for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+        assert network.cables.changeAttributeValue(fid, network.cables.fields().indexOf("slack_m"), metres)
+    if lengthened:
+        loop = next(f for f in network.slack.getFeatures() if f["fiberq_uuid"] == "s-250")
+        assert network.slack.startEditing()
+        assert network.slack.changeAttributeValue(loop.id(), network.slack.fields().indexOf("duzina_m"), 50.0)
+    _save(network.cables)
+    _settle()
+    new_uuid, new_fid = network.new_part()
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx(totals)
+    if lengthened:
+        _save(network.slack)
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+
+
 @pytest.mark.parametrize("then", ["pass", "close"])
 def test_a_break_is_measured_again_in_the_crs_the_cut_was_made_in(hooked, network, instance, then):
     """The project's CRS switched to EPSG:4326 between the cut and the save: the break on the part that keeps C-1

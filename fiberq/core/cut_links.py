@@ -87,7 +87,10 @@ in a session of its own, committed:
   in the cable layer's slack layers
   (:func:`~fiberq.core.cable_links.slack_layers_of`). With no slack layer
   there, the totals the cut set stay, and no layer or column is added; they
-  stay too when one of those layers refused the moves.
+  stay too when one of those layers refused the moves. A part whose total was
+  typed after the cut keeps it: one that reads neither what the cut left nor
+  the loops that name the part at the save, which is what FiberQ's slack tools
+  write.
 
 A layer that refuses the moves keeps its rows as they are, and the message
 bar says so. A session the pass did not open is never ended: a layer that
@@ -191,7 +194,9 @@ class Family:
     the cut; ``original_start`` the point the cable started at before its
     first cut, and ``crs`` the canvas's CRS at that cut, in which a fibre
     break is measured again; ``remainder`` the metres of the cable's slack
-    total no loop accounted for at its latest cut, which the root keeps.
+    total no loop accounted for at its latest cut, which the root keeps;
+    ``left`` the slack total of each part as its latest cut left it, by
+    FiberQ ID, which tells a total typed since (empty: none is told).
     :func:`move_links` reads nothing else, so a caller that cuts a cable
     another way can build one.
     """
@@ -202,6 +207,7 @@ class Family:
         self.original_start = QgsPointXY(original_start)
         self.crs = crs
         self.remainder = float(remainder or 0.0)
+        self.left = {}
         self.cuts = []
         self.temporary = []
         #: What of 'relations' and 'pass-through elements' named the root when the family was made: what a flush
@@ -259,7 +265,7 @@ class PendingCuts:
                 return family
         return None
 
-    def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None):
+    def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None, left=None):
         """Cut infrastructure cut the feature of ``layer`` holding the FiberQ ID ``parent`` in two.
 
         ``child`` is the FiberQ ID of the new part and ``child_fid`` its feature
@@ -269,7 +275,8 @@ class PendingCuts:
         ``original_start``, the point the cable starts at, and ``crs``, the
         canvas's CRS at the cut. ``remainder`` is the metres of the stored
         slack total no loop accounted for: it is kept when ``parent`` is the
-        root.
+        root. ``left`` is ``{FiberQ ID: slack total}`` of the two parts as the
+        cut left them.
         """
         parent, child = _text(parent), _text(child)
         if not parent or not child:
@@ -282,6 +289,7 @@ class PendingCuts:
             self._connect(layer)
         elif parent == family.root and remainder is not None:
             family.remainder = float(remainder)
+        family.left.update({_text(value): total for value, total in (left or {}).items() if _text(value)})
         family.cuts.append((parent, child, bool(after)))
         if child_fid is not None:
             family.temporary.append(int(child_fid))
@@ -555,6 +563,7 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True) ->
                 logger.warning(f"{cable_layer.name()}: the part of the cut cable {family.root} that kept it is not "
                                f"in the layer once, so nothing that names it was moved to its parts")
             return {"open": opened}
+        typed = _typed(project, cable_layer, parts, family, errors)
         near = near_link_layers(project, cable_layer)
         refused = set()
         for link_layer in near:
@@ -563,7 +572,7 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True) ->
         _left_elsewhere(project, cable_layer, near, parts[0], family)
         if entries:
             _move_entries(project, cable_layer, parts, family, done)
-        _retotal(project, cable_layer, parts, family, errors, done, opened, refused)
+        _retotal(project, cable_layer, parts, family, errors, done, opened, refused, typed)
     logger.info(f"{cable_layer.name()}: the cut cable {family.root} saved in {len(parts)} parts: "
                 f"{done['loops']} slack loop(s), {done['breaks']} fibre break(s) ({done['measured']} measured "
                 f"again), {done['relations']} relation membership(s) and {done['elements']} pass-through element(s) "
@@ -970,6 +979,35 @@ def _loops_of(slack_layers, cable_layer, part, errors):
     return metres
 
 
+def _typed(project, cable_layer, parts, family, errors) -> set:
+    """The feature numbers of the parts whose slack total, as saved, was typed after the cut: it reads neither what
+    the cut left (``family.left``) nor the loops that name the part before the move, which is what FiberQ's slack
+    tools write; and of the parts whose loops cannot be counted, which ``errors`` says. Read before the move."""
+    field = slack_total_field(cable_layer)
+    if not field or not family.left:
+        return set()
+    changed = []
+    for part in parts:
+        value = _text(part.attribute(FIBERQ_UUID_FIELD))
+        if value in family.left and not _same_value(part[field], family.left[value]):
+            changed.append(part)
+    slack_layers = slack_layers_of(project, cable_layer) if changed else []
+    if not slack_layers:
+        return set()
+    column = cable_layer.fields().field(field)
+    typed = set()
+    for part in changed:
+        before = _loops_of(slack_layers, cable_layer, part, errors)
+        if before is not None and _same_value(part[field], _fitted(column, before)):
+            continue
+        typed.add(part.id())
+        if before is not None:
+            logger.info(f"{cable_layer.name()}: the slack total of the part "
+                        f"{_text(part.attribute(FIBERQ_UUID_FIELD))} of the cut cable {family.root} was typed after "
+                        f"the cut, so it stays {part[field]}")
+    return typed
+
+
 def _fitted(field, value):
     """``value`` as the column can hold it: a whole number for an integer column."""
     name = (field.typeName() or "").lower()
@@ -978,12 +1016,12 @@ def _fitted(field, value):
     return value
 
 
-def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=()):
+def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=(), typed=()):
     """Each part's slack total, once the loops moved: the root its loops plus the family's remainder, every other
-    part its own loops; only a figure that differs is written. Every part is noted as re-totalled, so that what
-    the pass's own saves noted leaves it alone. When a slack layer the totals count refused the moves (``refused``,
-    layer ids), the totals stay as the cut set them: counted from the loops left on the root, they would put every
-    loop on it."""
+    part its own loops; only a figure that differs is written, and a part in ``typed`` (feature numbers) keeps its
+    own. Every part is noted as re-totalled, so that what the pass's own saves noted leaves it alone. When a slack
+    layer the totals count refused the moves (``refused``, layer ids), the totals stay as the cut set them: counted
+    from the loops left on the root, they would put every loop on it."""
     for part in parts:
         note_retotalled(cable_layer.id(), part.id(), _text(part.attribute(FIBERQ_UUID_FIELD)))
     field = slack_total_field(cable_layer)
@@ -1003,6 +1041,8 @@ def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=
     has_total = fields.indexOf("total_len_m") >= 0
     writes = {}
     for index, part in enumerate(parts):
+        if part.id() in typed:
+            continue
         metres = _loops_of(slack_layers, cable_layer, part, errors)
         if metres is None:
             continue

@@ -35,7 +35,8 @@ the part that keeps the feature keeps the rest of the stored total, a
 hand-typed remainder included, or its own loops when the stored total is
 smaller than the new part's loops. A part of a cable cut earlier and not saved
 since counts the loops that still name the cable and lie nearer to it than to
-the cable's other parts.
+the cable's other parts. A slack total typed on a part after the cut is kept
+at the save (:mod:`fiberq.core.cut_links`).
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -349,7 +350,7 @@ class InfrastructureCutTool(QgsMapTool):
             undo.cut(layer.id(), current.id(), new_uuid)
         queued = False
         if not others and uuid_index >= 0:
-            queued = self._queue(project, layer, current, keep.attribute(uuid_index), new, new_uuid, plan, remainder)
+            queued = self._queue(project, layer, current, keep, new, plan, remainder)
         layer.triggerRepaint()
         self._say_cut(layer, what, plan, others, kept_id=uuid_index >= 0 and not is_blank(parent_uuid),
                       queued=queued)
@@ -491,15 +492,17 @@ class InfrastructureCutTool(QgsMapTool):
             return []
         return [held[family.root][0]] + [held[value][0] for value in family.members if len(held.get(value, [])) == 1]
 
-    def _queue(self, project, layer, current, root, new, new_uuid, plan, remainder) -> bool:
+    def _queue(self, project, layer, current, keep, new, plan, remainder) -> bool:
         """Queue the cut with the plugin's :class:`~fiberq.core.cut_links.PendingCuts` when something names the
         cable, or it is a part of a cable queued already: True when queued.
 
-        ``root`` is the FiberQ ID of the part that keeps the feature, ``new``
-        the new part and ``new_uuid`` its FiberQ ID; the family keeps the point
-        the cable starts at and the canvas's CRS now, the CRS a fibre break is
-        measured in again, and ``remainder``, the slack no loop accounts for.
+        ``keep`` is the part that keeps the feature and ``new`` the new part,
+        as the cut wrote them; the family keeps the point the cable starts at
+        and the canvas's CRS now, the CRS a fibre break is measured in again,
+        ``remainder``, the slack no loop accounts for, and the two parts' slack
+        totals, which tell a total typed before the save.
         """
+        root, new_uuid = keep.attribute(FIBERQ_UUID_FIELD), new.attribute(FIBERQ_UUID_FIELD)
         if not is_cable_layer(layer) or is_blank(root) or is_blank(new_uuid):
             return False
         pending = self._pending()
@@ -507,8 +510,10 @@ class InfrastructureCutTool(QgsMapTool):
             return False
         if pending.family_of(layer, str(root)) is None and not self._named(project, layer, current):
             return False
+        field = slack_total_field(layer)
+        left = {str(part.attribute(FIBERQ_UUID_FIELD)): part.attribute(field) for part in (keep, new)} if field else {}
         pending.add(layer, str(root), str(new_uuid), new.id(), plan.keep_is_first, plan.original_start,
-                    self.canvas.mapSettings().destinationCrs(), remainder)
+                    self.canvas.mapSettings().destinationCrs(), remainder, left)
         return True
 
     @staticmethod
