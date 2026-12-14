@@ -137,7 +137,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
 from ..utils import uuid_utils
-from ..utils.commit_window import is_passthrough
+from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.compat import FieldType, new_field
 from ..utils.errors import OperationErrors, add_columns, check_commit
 from ..utils.logger import get_logger
@@ -759,17 +759,28 @@ def _waiting(layer, fid) -> bool:
     return buffer is not None and buffer.isFeatureAdded(fid)
 
 
-def other_holders(project, cable_layer, fid, value) -> list:
+def other_holders(project, cable_layer, fid, value, standing=False, sweep=None) -> list:
     """The features other than cable ``fid`` that hold ``value``, as the FiberQ ID sweep counts them.
 
     Read through the edit buffers in the FiberQ layers of the cable layer's
     data source and in those no other data source shares a name with; the
     namesake copies of other data sources count only when those hold the
     value on a feature other than the cable and the other adds of its layer.
-    A link to a waiting cable reads it, and so does Cut infrastructure before
-    it cuts a cable (:mod:`fiberq.addons.infrastructure_cut`).
+    A link to a waiting cable reads it.
+
+    With ``standing``, as Cut infrastructure asks before it cuts a cable
+    (:mod:`fiberq.addons.infrastructure_cut`): the cables among them that
+    will still hold ``value`` once the layers are saved, read in the cable
+    layers alone, the only features a slack loop, a fibre break or a
+    relation names. An add waiting in its layer's edit session is left out
+    when ``sweep``, the FiberQ ID sweep that runs at the saves
+    (:class:`~fiberq.core.identity_sync.IdentitySync`), will name the cable
+    its original, so that the add gets an ID of its own at its save
+    (:func:`_named_original`). The namesake copies of other data sources are
+    not read.
     """
-    followed = [layer for layer in followed_layers(project) if layer.fields().indexOf(UUID_FIELD) >= 0]
+    followed = [layer for layer in (cable_layers(project) if standing else followed_layers(project))
+                if layer.fields().indexOf(UUID_FIELD) >= 0]
     sources = {layer.id(): data_source_key(layer) for layer in followed}
     own = data_source_key(cable_layer)
     copies = namesake_names(followed, lambda layer: sources[layer.id()])
@@ -781,12 +792,42 @@ def other_holders(project, cable_layer, fid, value) -> list:
     found = holders_of(project, [value], first_layer=cable_layer,
                        layers=[layer for layer in followed if near(layer)]).get(value, [])
     others = [holder for holder in found if (holder.layer_id, holder.fid) != here]
+    if standing:
+        if _named_original(project, cable_layer, fid, value, sweep):
+            others = [holder for holder in others if not _waiting_holder(project, holder)]
+        return others
     wider = [holder for holder in others
              if not (holder.layer_id == cable_layer.id() and _waiting(cable_layer, holder.fid))]
     far = [layer for layer in followed if not near(layer)]
     if wider and far:
         others += holders_of(project, [value], layers=far).get(value, [])
     return others
+
+
+def _named_original(project, cable_layer, fid, value, sweep) -> bool:
+    """True when the FiberQ ID sweep ``sweep`` will name cable ``fid`` the original of ``value`` against every add
+    waiting in an edit session that holds it too.
+
+    FiberQ bound ``value`` to the cable with no copy to check, or the cable is
+    saved and FiberQ does not vouch for ``value``; and nothing the sweep keeps
+    of earlier saves leaves ``value`` beside a saved feature
+    (:meth:`~fiberq.core.identity_sync.IdentitySync.leaves_open`). Never with
+    no sweep, when no save gives such an add an ID of its own, nor in a
+    buffered transaction group, whose save the sweep does not see.
+    """
+    if sweep is None or uses_buffered_groups(project):
+        return False
+    if uuid_utils.carrier(value) == (cable_layer.id(), fid):
+        named = not uuid_utils.needs_check(value)
+    else:
+        named = not _waiting(cable_layer, fid) and not uuid_utils.is_trusted(value)
+    return named and not sweep.leaves_open(value)
+
+
+def _waiting_holder(project, holder) -> bool:
+    """True when ``holder`` is an add of its layer's open edit session."""
+    layer = project.mapLayer(holder.layer_id)
+    return isinstance(layer, QgsVectorLayer) and _waiting(layer, holder.fid)
 
 
 def _uuid_for_waiting(project, cable_layer, fid, value, errors):

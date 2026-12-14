@@ -1355,6 +1355,13 @@ class FiberQPlugin:
             self._pending_cuts = PendingCuts(QgsProject.instance(), self.iface, self)
         return self._pending_cuts
 
+    def identity_sweep(self):
+        """The FiberQ ID sweep that runs at every save (core/identity_sync.py), or None when none runs this session:
+        its install failed, or the commit-time dispatcher's. Cut infrastructure reads it."""
+        if getattr(self, "_commit_dispatch", None) is None:
+            return None
+        return getattr(self, "_identity_sync", None)
+
     def activate_infrastructure_cut_tool(self):
         try:
             from .addons.infrastructure_cut import InfrastructureCutTool

@@ -120,8 +120,9 @@ def _plugin():
 
 @pytest.fixture
 def hooked(instance):
-    """The commit-time hooks initGui installs, in its order, and the plugin; at the end the plugin's queue of cut
-    cables is detached first, as its unload does."""
+    """The commit-time hooks initGui installs, in its order, and the plugin, which keeps its FiberQ ID sweep and
+    dispatcher as initGui keeps them; at the end the plugin's queue of cut cables is detached first, as its unload
+    does."""
     from fiberq.core.commit_dispatch import CommitDispatch
     from fiberq.core.identity_sync import IdentitySync
     from fiberq.core.length_sync import LengthSync
@@ -134,6 +135,7 @@ def hooked(instance):
         hook.attach()
     dispatch = CommitDispatch(instance, hooks)
     dispatch.attach()
+    plugin._identity_sync, plugin._commit_dispatch = hooks[0], dispatch
     yield plugin
     pending = getattr(plugin, "_pending_cuts", None)
     if pending is not None:
@@ -1025,6 +1027,301 @@ def test_the_cut_reads_what_names_the_cable_once(hooked, network, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Other features holding the cable's FiberQ ID
+# ---------------------------------------------------------------------------
+
+def _paste(layer, fid):
+    """QGIS's Paste Features of the feature ``fid`` into its own layer, unsaved: its attributes by name, never the
+    fid, in one edit command, named 'pasted'."""
+    original = layer.getFeature(fid)
+    copy = QgsFeature(layer.fields())
+    copy.setGeometry(QgsGeometry(original.geometry()))
+    for name in layer.fields().names():
+        if name != "fid":
+            copy.setAttribute(name, original[name])
+    copy.setAttribute("naziv", "pasted")
+    layer.beginEditCommand("Features pasted")
+    assert layer.addFeature(copy)
+    layer.endEditCommand()
+
+
+def _new_part(network):
+    """``(FiberQ ID, fid)`` of the part the cut added, as saved, a pasted copy of C-1 aside."""
+    new = [(f["fiberq_uuid"], f.id()) for f in network.cables.getFeatures()
+           if f["naziv"] == "C-1" and f["fiberq_uuid"] != "u-c1"]
+    assert len(new) == 1, [(f["naziv"], f["fiberq_uuid"]) for f in network.cables.getFeatures()]
+    return new[0]
+
+
+def test_a_copy_of_the_cable_pasted_before_the_cut_keeps_neither_the_slack_nor_the_rows_on_one_part(
+        hooked, network, instance):
+    """QGIS's Paste Features of C-1 into its own layer, unsaved, then the cut at 160, then the save, which gives the
+    copy a FiberQ ID of its own. The cut shares the slack out, 40 and 25, and says that the rows follow; once the
+    save went through, the loops and the break along the new part name it, and Validate finds nothing for B1, B3
+    or B4. The cut said that the ID was also used by the copy, kept all 65 m on the part that keeps C-1 and queued
+    nothing, so the loops along the new part still named the other part."""
+    assert network.cables.startEditing()
+    _paste(network.cables, 1)
+    assert _cut(_tool(hooked), network.cables, CUT)
+    said = _said(hooked, "pushSuccess")
+    assert len(said) == 1 and said[0].endswith(" follow the two parts."), (said, _said(hooked, "pushWarning"))
+    assert hooked.pending_cuts().family_of(network.cables, "u-c1") is not None
+    _save(network.cables)
+    _settle()
+
+    new_uuid, new_fid = _new_part(network)
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    assert {key: row[:2] for key, row in network.breaks_saved().items()} == {"b-50": new[1:], "b-300": root[1:]}
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 25.0))
+    pasted = [f["fiberq_uuid"] for f in network.cables.getFeatures() if f["naziv"] == "pasted"]
+    assert len(pasted) == 1 and pasted[0] not in ("u-c1", new_uuid), pasted
+    assert _findings(instance, "B1", "B3", "B4") == []
+
+
+def test_a_new_part_cut_again_beside_a_pasted_copy_of_it_names_no_other_holder_and_its_loops_follow(
+        hooked, network, instance):
+    """C-1 cut at 160, the new part pasted, unsaved, and the new part cut again at 50: its FiberQ ID is bound to
+    it, so the save gives the copy an ID of its own, and the second cut names no other holder and says that the
+    rows follow. Once the save went through, each loop names the part it lies on and each part's slack total is
+    its own loops: 40 m, 5 m on the new part's longer half, which keeps its ID, and 20 m on its first 50 map
+    units. The second cut said that the copy held the ID too, and the new part's 25 m and both of its loops stayed
+    on its longer half."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    new_fid = next(f.id() for f in network.cables.getFeatures() if f.id() < 0)
+    new_uuid = network.cables.getFeature(new_fid)["fiberq_uuid"]
+    _paste(network.cables, new_fid)
+    assert _cut(tool, network.cables, 50.0, fid=new_fid)
+    said = _said(hooked, "pushSuccess")
+    assert len(said) == 2 and said[1].endswith(" follow the two parts."), (said, _said(hooked, "pushWarning"))
+    _save(network.cables)
+    _settle()
+
+    parts = network.parts()
+    pasted = [f["fiberq_uuid"] for f in network.cables.getFeatures() if f["naziv"] == "pasted"]
+    assert len(parts) == 5 and len(pasted) == 1 and pasted[0] not in ("u-c1", new_uuid), parts
+    first = next(uuid for uuid in parts if uuid not in ("u-c1", "u-c2", new_uuid, pasted[0]))
+    links = {uuid: network.link(parts[uuid][0], uuid) for uuid in ("u-c1", new_uuid, first)}
+    assert network.loops() == {"s-0": links[first], "s-100": links[new_uuid], "s-250": links["u-c1"],
+                               "s-400": links["u-c1"]}
+    assert (parts["u-c1"][1], parts[new_uuid][1], parts[first][1]) == pytest.approx((40.0, 5.0, 20.0))
+
+
+def test_a_pole_holding_the_cable_s_fiberq_id_keeps_neither_the_slack_nor_the_rows_on_one_part(
+        hooked, network, instance):
+    """A saved pole holding C-1's FiberQ ID: a slack loop, a fibre break or a relation names a cable, never a pole,
+    so the cut at 160 shares the slack out, 40 and 25, says that the rows follow, and once the save went through
+    the loops along the new part name it. Validate still finds the pole and C-1 sharing the ID (B4). The cut said
+    that the ID was also used by the pole and kept all 65 m on the part that keeps C-1."""
+    pole = _feature(network.poles, _point(600.0), naziv="P-x", fiberq_uuid="u-c1")
+    assert network.poles.dataProvider().addFeatures([pole])[0]
+    assert _cut(_tool(hooked), network.cables, CUT)
+    said = _said(hooked, "pushSuccess")
+    assert len(said) == 1 and said[0].endswith(" follow the two parts."), (said, _said(hooked, "pushWarning"))
+    _save(network.cables)
+    _settle()
+
+    new_uuid, new_fid = network.new_part()
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 25.0))
+    assert _findings(instance, "B4") == [("B4", "Underground cables", 1, "Duplicate fiberq_uuid \u2014 the same"
+                                          " identity is already used by feature 3 in layer Poles")]
+
+
+def test_a_cable_whose_fiberq_id_another_cable_holds_keeps_its_slack_and_rows_and_names_that_cable_alone(
+        hooked, network, instance, tmp_path):
+    """An aerial cable in another GeoPackage holding C-1's FiberQ ID, and beside it the Preview Map's copy of the
+    cables, which holds every ID under the same layer name. The cut keeps all 65 m of slack on the part that keeps
+    C-1, says that the ID is also used by the aerial cable, and queues nothing, so at the save every loop and break
+    still names C-1. The message also named the copy's 'Underground cables' feature 1, which reads as the cut
+    cable."""
+    path = str(tmp_path / "aerial.gpkg")
+    _table(path, "Aerial_cables", "LineString", CABLE_FIELDS,
+           [(_line(0.0, 300.0, y=900.0), {"naziv": "A-1", "slack_m": 0.0, "fiberq_uuid": "u-c1"})])
+    _open(instance, path, "Aerial_cables", "Aerial cables")
+    path = str(tmp_path / "copy.gpkg")
+    _table(path, "Underground_cables", "LineString", CABLE_FIELDS,
+           [(_line(0.0, 200.0, 400.0), {"naziv": "C-1", "slack_m": 65.0, "fiberq_uuid": "u-c1"})])
+    _open(instance, path, "Underground_cables", "Underground cables")
+    assert _cut(_tool(hooked), network.cables, CUT)
+    assert _said(hooked, "pushWarning") == [
+        "Underground cables 'C-1' (ID 1) was cut, but its FiberQ ID is also used by 'Aerial cables' feature 1, so all"
+        " of its slack, and its slack loops, fibre breaks, relations and pass-through elements, stay on the part"
+        " that keeps the ID. See Validate rule B4."]
+    assert hooked.pending_cuts().family_of(network.cables, "u-c1") is None
+    _save(network.cables)
+    _settle()
+
+    root = network.link(1, "u-c1")
+    assert set(network.loops().values()) == {root}
+    assert {row[:2] for row in network.breaks_saved().values()} == {root[1:]}
+    new_uuid, _new_fid = network.new_part()
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((65.0, 0.0))
+
+
+def test_a_cable_moved_with_cut_and_paste_beside_an_unsaved_aerial_copy_keeps_its_slack_and_rows(
+        hooked, network, instance, tmp_path):
+    """QGIS's Cut Features of C-1, pasted into the aerial cables of another GeoPackage and back into its own layer,
+    and the cable layer saved: no saved feature held C-1's FiberQ ID then, so that save named no original and left
+    the aerial copy, still unsaved, holding the ID beside the cable. The cut of the cable as saved keeps all 65 m
+    on the part that keeps the ID, says that the aerial copy uses it too and queues nothing, and the save of the
+    aerial cables keeps the ID on the copy, as the cut said (guard; mutant: what the sweep keeps of earlier saves
+    not read)."""
+    path = str(tmp_path / "aerial.gpkg")
+    _table(path, "Aerial_cables", "LineString", CABLE_FIELDS, [])
+    aerial = _open(instance, path, "Aerial_cables", "Aerial cables")
+    cables = network.cables
+    assert cables.startEditing() and aerial.startEditing()
+    original = cables.getFeature(1)
+    cables.beginEditCommand("Features cut")
+    assert cables.deleteFeature(1)
+    cables.endEditCommand()
+    for layer, name in ((aerial, "A-copy"), (cables, "C-1")):
+        copy = QgsFeature(layer.fields())
+        copy.setGeometry(QgsGeometry(original.geometry()))
+        for field in layer.fields().names():
+            if field != "fid":
+                copy.setAttribute(field, original[field])
+        copy.setAttribute("naziv", name)
+        layer.beginEditCommand("Features pasted")
+        assert layer.addFeature(copy)
+        layer.endEditCommand()
+    _save(cables)
+    _settle()
+    moved = next(f.id() for f in cables.getFeatures() if f["fiberq_uuid"] == "u-c1")
+    waiting = next(f.id() for f in aerial.getFeatures())
+
+    assert _cut(_tool(hooked), cables, CUT, fid=moved)
+    assert _said(hooked, "pushWarning") == [
+        "Underground cables 'C-1' (ID %d) was cut, but its FiberQ ID is also used by 'Aerial cables' feature %d, so"
+        " all of its slack, and its slack loops, fibre breaks, relations and pass-through elements, stay on the part"
+        " that keeps the ID. See Validate rule B4." % (moved, waiting)]
+    assert hooked.pending_cuts().family_of(cables, "u-c1") is None
+    _save(cables)
+    _settle()
+    _save(aerial)
+    _settle()
+
+    assert [(f["naziv"], f["fiberq_uuid"]) for f in aerial.getFeatures()] == [("A-copy", "u-c1")]
+    new_uuid, _new_fid = network.new_part()
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((65.0, 0.0))
+
+
+def test_an_unsaved_cable_beside_an_unsaved_copy_of_it_keeps_all_its_slack(hooked, network):
+    """A cable added in the open session with a FiberQ ID FiberQ did not make, 30 m of slack typed on it, then
+    pasted: the save names neither of the two the original, and both keep the ID, so the cut of the first keeps all
+    30 m on the part that keeps the ID and names the copy, and the save leaves the ID on both (guard; mutant: an
+    unsaved cable taken as named the original)."""
+    cables = network.cables
+    assert cables.startEditing()
+    assert cables.addFeature(_feature(cables, _line(0.0, 400.0, y=900.0), naziv="W-1", slack_m=30.0,
+                                      fiberq_uuid="u-w1"))
+    waiting = next(f.id() for f in cables.getFeatures() if f["naziv"] == "W-1")
+    _paste(cables, waiting)
+    copy = next(f.id() for f in cables.getFeatures() if f["naziv"] == "pasted")
+    assert _tool(hooked)._split_feature_at_point(cables, cables.getFeature(waiting), QgsPointXY(X + CUT, Y + 900.0))
+    assert _said(hooked, "pushWarning") == [
+        "Underground cables 'W-1' (ID %d) was cut, but its FiberQ ID is also used by 'Underground cables' feature %d,"
+        " so all of its slack, and its slack loops, fibre breaks, relations and pass-through elements, stay on the"
+        " part that keeps the ID. See Validate rule B4." % (waiting, copy)]
+    assert sorted((f["slack_m"] for f in cables.getFeatures() if f["naziv"] == "W-1"), reverse=True) == \
+        pytest.approx([30.0, 0.0])
+    _save(cables)
+    _settle()
+    assert sorted(f["naziv"] for f in cables.getFeatures() if f["fiberq_uuid"] == "u-w1") == ["W-1", "pasted"]
+
+
+def test_a_saved_cable_whose_id_fiberq_vouches_for_on_another_cable_counts_that_cable(hooked, network, instance):
+    """C-1 saved, and an unsaved cable that FiberQ put back with C-1's FiberQ ID, as its Undo puts a deleted cable
+    back, bound to it: the save keeps the ID on the cable FiberQ vouches for with no look at the saved one, so both
+    hold it, and the holder check of C-1 counts the cable put back (guard; mutant: the trust not read)."""
+    from fiberq.core.cable_links import other_holders
+    from fiberq.utils import uuid_utils
+
+    cables = network.cables
+    assert cables.startEditing()
+    assert cables.addFeature(_feature(cables, _line(0.0, 400.0, y=900.0), naziv="C-1 back", slack_m=0.0,
+                                      fiberq_uuid="u-c1"))
+    back = next(f.id() for f in cables.getFeatures() if f["naziv"] == "C-1 back")
+    uuid_utils.trust_once("u-c1")
+    uuid_utils.bind_carrier("u-c1", cables.id(), back)
+    holders = other_holders(instance, cables, 1, "u-c1", standing=True, sweep=hooked.identity_sweep())
+    assert [(holder.layer_id, holder.fid) for holder in holders] == [(cables.id(), back)]
+    _save(cables)
+    _settle()
+    assert sorted(f["naziv"] for f in cables.getFeatures() if f["fiberq_uuid"] == "u-c1") == ["C-1", "C-1 back"]
+
+
+def test_a_cable_whose_id_came_from_an_unsaved_copy_counts_a_pasted_copy_of_it(hooked, network, instance):
+    """An unsaved cable FiberQ bound its FiberQ ID to, beside a pasted copy of it: the sweep names the cable the
+    original at the save, so the holder check leaves the copy out. When FiberQ's move gave the cable the ID of an
+    unsaved copy, the move carries a check: the sweep names no original among the new features holding it, both
+    keep the ID at the save, and the copy counts (guard; mutant: the check not read)."""
+    from fiberq.core.cable_links import other_holders
+    from fiberq.utils import uuid_utils
+
+    cables = network.cables
+    assert cables.startEditing()
+    assert cables.addFeature(_feature(cables, _line(0.0, 300.0, y=900.0), naziv="K-1", slack_m=0.0,
+                                      fiberq_uuid="u-k1"))
+    k1 = next(f.id() for f in cables.getFeatures() if f["naziv"] == "K-1")
+    _paste(cables, k1)
+    copy = next(f.id() for f in cables.getFeatures() if f["naziv"] == "pasted")
+    sweep = hooked.identity_sweep()
+
+    uuid_utils.trust_once("u-k1")
+    uuid_utils.bind_carrier("u-k1", cables.id(), k1)
+    assert other_holders(instance, cables, k1, "u-k1", standing=True, sweep=sweep) == []
+    uuid_utils.trust_once("u-k1", moving_from=(cables.id(), copy), check=True)
+    uuid_utils.bind_carrier("u-k1", cables.id(), k1)
+    holders = other_holders(instance, cables, k1, "u-k1", standing=True, sweep=sweep)
+    assert [(holder.layer_id, holder.fid) for holder in holders] == [(cables.id(), copy)]
+    _save(cables)
+    _settle()
+    assert sorted(f["naziv"] for f in cables.getFeatures() if f["fiberq_uuid"] == "u-k1") == ["K-1", "pasted"]
+
+
+def test_the_sweep_leaves_an_id_open_while_a_feature_a_move_of_it_deleted_holds_it_again(hooked, network):
+    """IdentitySync.leaves_open (new API; mutants: each of its three reads dropped): False for an ID it keeps
+    nothing of, and for one whose moved-from features hold it no more; True while one of them holds it, read
+    through its layer, both for a source the sweep kept past the save of the move's copy and for one FiberQ still
+    vouches for. The save that leaves an ID on new features beside one another is the test above."""
+    from fiberq.utils import uuid_utils
+
+    sweep, layer_id = hooked.identity_sweep(), network.cables.id()
+    assert not sweep.leaves_open("u-c1")
+    sweep._gone["u-c1"] = ((layer_id, 2),)
+    assert not sweep.leaves_open("u-c1")
+    sweep._gone["u-c1"] = ((layer_id, 2), (layer_id, 1))
+    assert sweep.leaves_open("u-c1")
+    sweep._gone.clear()
+    uuid_utils.trust_once("u-c1", moving_from=(layer_id, 1))
+    uuid_utils.bind_carrier("u-c1", layer_id, 2, source_goes=True)
+    assert uuid_utils.deleted_sources("u-c1") == ((layer_id, 1),)
+    assert sweep.leaves_open("u-c1")
+
+
+def test_the_plugin_gives_its_sweep_only_while_the_commit_time_hooks_run():
+    """FiberQPlugin.identity_sweep (new API; mutant: the dispatcher not asked for): None before initGui made the
+    sweep, and when the commit-time dispatcher that runs it is missing; the sweep once both are there."""
+    from fiberq.main_plugin import FiberQPlugin
+
+    plugin = FiberQPlugin.__new__(FiberQPlugin)
+    assert plugin.identity_sweep() is None
+    plugin._identity_sync = sweep = object()
+    plugin._commit_dispatch = None
+    assert plugin.identity_sweep() is None
+    plugin._commit_dispatch = object()
+    assert plugin.identity_sweep() is sweep
+
+
+# ---------------------------------------------------------------------------
 # Each edit mode, in a child process, with the plugin started as QGIS starts it
 # ---------------------------------------------------------------------------
 
@@ -1252,7 +1549,21 @@ for key in EDIT:
     if not LAYERS[key].isEditable():
         assert LAYERS[key].startEditing(), key
 tool = InfrastructureCutTool(plugin.iface, plugin)
+if CFG.get("paste"):
+    # QGIS's Paste Features of C-1 into its own layer: its attributes by name, never the fid, in one edit command.
+    original = cables.getFeature(1)
+    copy = QgsFeature(cables.fields())
+    copy.setGeometry(QgsGeometry(original.geometry()))
+    for name in cables.fields().names():
+        if name != "fid":
+            copy.setAttribute(name, original[name])
+    copy.setAttribute("naziv", "pasted")
+    cables.beginEditCommand("Features pasted")
+    assert cables.addFeature(copy), "the paste"
+    cables.endEditCommand()
 CUT = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+CUT_SAID = {push: [str(call.args[-1]) for call in getattr(plugin.iface.messageBar(), push).call_args_list]
+            for push in ("pushSuccess", "pushWarning")}
 NEW = [f["fiberq_uuid"] for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1"]
 if CFG.get("edit_others"):
     poles.changeAttributeValue(1, poles.fields().indexOf("naziv"), "P-50 moved")
@@ -1295,6 +1606,8 @@ def on_disk():
         return {
             "cables": {r[0]: [r[1], r[2]] for r in db.execute(
                 'SELECT fiberq_uuid, fid, slack_m FROM "Underground_cables"')},
+            "cable_rows": [list(r) for r in db.execute(
+                'SELECT fid, naziv, fiberq_uuid, slack_m FROM "Underground_cables" ORDER BY fid')],
             "slack": {r[0]: [r[1], r[2], r[3]] for r in db.execute(
                 'SELECT fiberq_uuid, cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack"')},
             "breaks": {r[0]: [r[1], r[2]] for r in db.execute(
@@ -1354,7 +1667,8 @@ else:
                 layer.commitChanges()
                 STATE["in_save"] -= 1
         spin()
-RESULT = {"cut": CUT, "new": NEW, "saved": SAVED, "errors": ERRORS, "passes": PASSES, "foreign": FOREIGN,
+RESULT = {"cut": CUT, "cut_said": CUT_SAID, "new": NEW, "saved": SAVED, "errors": ERRORS, "passes": PASSES,
+          "foreign": FOREIGN,
           "started_in_save": STATE["started_in_save"], "looks_in_save": STATE["looks_in_save"], "warnings": WARNINGS,
           "pushes": pushes, "editing": EDITING, "starts": STARTS,
           "disk": on_disk(), "cable_layer": cables.id() if not sip.isdeleted(cables) else None, "order": ORDER,
@@ -1401,7 +1715,8 @@ def _rows(result):
     """``{table: (rows as the cut's move leaves them, rows still naming C-1)}`` of the loops and breaks on disk; None
     for both when the cut added no part."""
     disk = result["disk"]
-    new = [uuid for uuid in disk["cables"] if uuid != "u-c1"]
+    pasted = {row[2] for row in disk["cable_rows"] if row[1] == "pasted"}
+    new = [uuid for uuid in disk["cables"] if uuid not in pasted | {"u-c1"}]
     if len(new) != 1:
         return None
     new_fid = disk["cables"][new[0]][0]
@@ -1447,6 +1762,35 @@ def test_every_edit_mode_moves_a_saved_cut_once(tmp_path, mode, then):
         records = result["latent"]["cables"]
         new_key = "%s:%d" % (result["cable_layer"], cables[new_uuid][0])
         assert [e["element_uuid"] for e in records[new_key]["elements"]] == ["p-50"], output
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_copy_of_the_cable_pasted_before_the_cut_gives_way_at_the_save_except_in_a_buffered_group(tmp_path, mode):
+    """QGIS's Paste Features of C-1 into its own layer, unsaved, then the cut, then the save. With ordinary edit
+    buffers and in an automatic group the save gives the copy a FiberQ ID of its own: the cut shares the slack out,
+    40 and 25, says that the rows follow, and one pass moves the loops and breaks along the new part to it. The
+    save of a buffered group leaves the copy C-1's ID: the cut keeps all the slack on the part that keeps C-1, says
+    that the copy holds the ID too, and nothing moves (guard; mutant: the copy left out in a buffered group too).
+    The cut said that the copy held the ID in every mode, and nothing moved."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, paste=True)
+    said, cables = result["cut_said"], result["disk"]["cable_rows"]
+    pasted = [row[2] for row in cables if row[1] == "pasted"]
+    if mode == "buffered":
+        assert said["pushSuccess"] == [], output
+        assert len(said["pushWarning"]) == 1 and said["pushWarning"][0].startswith(
+            "Underground cables 'C-1' (ID 1) was cut, but its FiberQ ID is also used by 'Underground cables'"
+            " feature "), output
+        assert result["passes"] == [] and _on_the_kept_part(result), output
+        assert pasted == ["u-c1"], output
+        return
+    assert said["pushWarning"] == [] and len(said["pushSuccess"]) == 1, output
+    assert said["pushSuccess"][0].endswith(" follow the two parts."), output
+    assert len(result["passes"]) == 1 and _moved(result), output
+    new_uuid = next(row[2] for row in cables if row[1] == "C-1" and row[2] != "u-c1")
+    totals = {row[2]: row[3] for row in cables}
+    assert (totals["u-c1"], totals[new_uuid]) == pytest.approx((40.0, 25.0)), output
+    assert len(pasted) == 1 and pasted[0] not in ("u-c1", new_uuid), output
 
 
 _FOREIGN = [("slack.after", "loop", "cable"), ("cable.after", "loop", "cable"), ("cable.stopped", "events", "cable"),

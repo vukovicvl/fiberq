@@ -806,9 +806,9 @@ the message bar names the layers to save. When the save happens as the project c
 loops and fibre breaks still move, also in a layer you are still editing, unless that layer has
 unsaved changes or is in a transaction group: then they stay with the longer part, as the relations
 and pass-through marks do, and FiberQ's log says so. When another
-feature also holds the cable's FiberQ ID, all of its slack, and its slack loops, fibre breaks,
-relations and pass-through marks, stay on the longer part, and the message bar names the other
-feature.
+cable also holds the cable's FiberQ ID, and will still hold it once you save, all of its slack, and
+its slack loops, fibre breaks, relations and pass-through marks, stay on the longer part, and the
+message bar names the other cable.
 
 **Fiber break** marks a fibre fault. Click at the fault: FiberQ adds a point on the nearest cable,
 in the **Fiber break** layer, and reports the cable and the distance along it from its start (the

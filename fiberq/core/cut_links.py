@@ -19,7 +19,8 @@ part it was cut from and its side of that cut. Cutting a part of the family
 again before the save adds the new part to the family, so every part counts
 at the save. Families are kept per cable layer, by FiberQ ID, never by a
 feature number, which the save changes; a cable whose FiberQ ID another
-feature holds too is never queued (Validate's rule B4).
+cable holds too, and will still hold once the layers are saved, is never
+queued (Validate's rule B4; :func:`~fiberq.core.cable_links.other_holders`).
 
 **When the pass runs.** The cable layer's ``afterCommitChanges`` marks its
 families due and starts a single-shot timer the object owns: a write from the

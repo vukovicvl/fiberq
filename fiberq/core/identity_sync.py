@@ -967,6 +967,22 @@ class IdentitySync:
             _capped(self._gone, value, tuple)
             self._gone[value] = sources
 
+    def leaves_open(self, value) -> bool:
+        """True when what the sweep keeps of earlier saves can leave ``value`` on a new feature beside a saved one.
+
+        An earlier save left the value on new features beside one another with
+        no original named (``_left_layers``), or a feature a FiberQ move of it
+        deleted holds it again, the feature brought back (the sources
+        :meth:`_restored` reads, each read once). A saved feature holding the
+        value is then not always named its original at the next save. A value
+        the sweep keeps nothing of, and no move waits on, costs no read.
+        """
+        value = str(value)
+        if value in self._left_layers:
+            return True
+        sources = tuple(uuid_utils.deleted_sources(value)) + self._gone.get(value, ())
+        return any(self._source_holds(value, source) for source in dict.fromkeys(tuple(s) for s in sources))
+
     def _restored(self, value, save):
         """The feature a FiberQ move of ``value`` deleted that holds it again, as ``(layer id, fid)``, or None.
 

@@ -428,6 +428,45 @@ def test_a_copy_in_another_data_source_does_not_hold_the_slack_back_but_a_real_d
     assert bool(named) is (other == "duplicate"), tool.iface.bar.messages
 
 
+def test_a_tool_built_without_the_plugin_cuts_and_promises_no_move_at_the_save(instance, tool, tmp_path):
+    """Cut infrastructure built without the plugin, as a script can build it, has no queue of cut cables: the cut
+    is made and the slack shared out, 40 and 25, the message says nothing of the loops following the parts, and
+    the save leaves every loop naming C-1 (guard; mutant: a cut taken as queued without the queue)."""
+    path = str(tmp_path / "network.gpkg")
+    cables = _cable_layer(instance, path, slack=65.0)
+    _loops(instance, path, cables)
+    assert _cut(tool, cables, 160.0)
+    kept, new = _parts(_rows(cables))
+    assert (kept["slack_m"], new["slack_m"]) == pytest.approx((40.0, 25.0))
+    said = tool.iface.bar.messages[-1]
+    assert said.endswith(" Save Underground cables to keep the cut, or take it back with QGIS's Undo."), said
+    assert cables.commitChanges(), cables.commitErrors()
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        named = set(db.execute('SELECT cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack"'))
+    assert named == {(cables.id(), 1, "u-c1")}, named
+
+
+def test_a_tool_built_without_the_plugin_counts_a_pasted_copy_of_a_saved_cable(instance, tool, tmp_path):
+    """Built without the plugin, the tool has no FiberQ ID sweep, and nothing gives a copy waiting in the session
+    an ID of its own at the save: the cut of saved C-1 beside a pasted copy of it keeps all 65 m on the part that
+    keeps the ID and names the copy, which the save leaves holding C-1's ID (guard; mutant: the copy left out with
+    no sweep)."""
+    path = str(tmp_path / "network.gpkg")
+    cables = _cable_layer(instance, path, slack=65.0)
+    assert cables.startEditing()
+    _paste(cables, 1)
+    copy = next(f.id() for f in cables.getFeatures() if f["naziv"] == "pasted")
+    assert _cut(tool, cables, 160.0)
+    said = tool.iface.bar.messages[-1]
+    assert said.startswith("Underground cables 'C-1' (ID 1) was cut, but its FiberQ ID is also used by"
+                           " 'Underground cables' feature %d, so all of its slack" % copy), said
+    assert cables.commitChanges(), cables.commitErrors()
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        saved = sorted(db.execute('SELECT naziv, fiberq_uuid, slack_m FROM "Underground_cables"'))
+    assert [(name, uuid) for name, uuid, _slack in saved if uuid == "u-c1"] == [("C-1", "u-c1"), ("pasted", "u-c1")]
+    assert sorted(slack for name, _uuid, slack in saved if name == "C-1") == pytest.approx([0.0, 65.0])
+
+
 def test_a_new_part_that_would_break_a_unique_column_is_refused_before_anything_is_written(
         instance, tool, tmp_path):
     """The GeoPackage keeps cable names unique: the new part would copy the name, and its save would fail. The

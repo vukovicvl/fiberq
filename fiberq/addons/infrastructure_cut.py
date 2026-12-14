@@ -22,11 +22,12 @@ keep the rules of the layer's data source (a NOT NULL or UNIQUE column, read
 by ``QgsVectorLayerUtils.validateAttribute``; the key aside): otherwise
 nothing is cut and the message says why. A column QGIS works out itself, a
 virtual field or a joined column, is neither written nor checked. On a cable
-layer, a FiberQ ID that another feature holds too, counted as the FiberQ ID
-sweep counts holders (:func:`fiberq.core.cable_links.other_holders`: a copy
-of the cables in another data source, such as the Preview Map's, does not
-count), leaves all the slack on the part that keeps the ID, and the message
-names the other holders.
+layer, a FiberQ ID that another cable holds too, and will still hold once the
+layers are saved (:func:`fiberq.core.cable_links.other_holders`, standing: a
+copy of the cables in another data source, such as the Preview Map's, does
+not count, and neither does a copy waiting in an edit session that the
+plugin's FiberQ ID sweep gives an ID of its own at its save), leaves all the
+slack on the part that keeps the ID, and the message names the other cables.
 
 **Slack.** On a cable layer that keeps a slack total, each loop that names the
 cable (:func:`fiberq.core.cable_links.rows_of_cable`, over the slack layers
@@ -52,8 +53,9 @@ keeps the feature. A cable that something names is queued with the plugin's
 part once the cable layer's save went through; the message says so. The rows
 of a copy of the slack or fibre break layer in another data source do not
 count (:func:`fiberq.core.cable_links.near_link_layers`). A cable
-whose FiberQ ID another feature holds too is not queued, and a tool built
-without the plugin cuts without moving anything.
+whose FiberQ ID another cable holds too, as above, is not queued. A tool
+built without the plugin has no sweep, so a waiting copy counts there, and
+it cuts without moving anything.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -318,7 +320,8 @@ class InfrastructureCutTool(QgsMapTool):
         parent_uuid = current.attribute(uuid_index) if uuid_index >= 0 else None
         others = []
         if is_cable_layer(layer) and not is_blank(parent_uuid):
-            others = other_holders(project, layer, current.id(), str(parent_uuid))
+            others = other_holders(project, layer, current.id(), str(parent_uuid), standing=True,
+                                   sweep=self._sweep())
 
         keep = QgsFeature(current)
         keep.setGeometry(plan.keep_geometry)
@@ -481,6 +484,12 @@ class InfrastructureCutTool(QgsMapTool):
     def _pending(self):
         """The plugin's queue of cut cables waiting for their save, or None for a tool built without the plugin."""
         make = getattr(self.plugin, "pending_cuts", None)
+        return make() if callable(make) else None
+
+    def _sweep(self):
+        """The plugin's FiberQ ID sweep, which runs at every save, or None: for a tool built without the plugin, or
+        when no sweep runs this session."""
+        make = getattr(self.plugin, "identity_sweep", None)
         return make() if callable(make) else None
 
     def _family(self, layer, feature):
