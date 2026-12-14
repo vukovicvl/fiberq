@@ -86,7 +86,14 @@ in a session of its own, committed:
   beyond them, as the cut left it, and every other part its own loops, counted
   in the cable layer's slack layers
   (:func:`~fiberq.core.cable_links.slack_layers_of`). With no slack layer
-  there, the totals the cut set stay, and no layer or column is added.
+  there, the totals the cut set stay, and no layer or column is added; they
+  stay too when one of those layers refused the moves.
+
+A layer that refuses the moves keeps its rows as they are, and the message
+bar says so. A session the pass did not open is never ended: a layer that
+cannot be edited, a read-only one say, is refused before a session is asked
+for (in a buffered transaction group, ending the session that leaves such a
+layer out ends the whole group's, the user's unsaved edits with it).
 
 A part undone before the save is not there, and is left out; nothing moves
 when the root is not there. Nothing is guessed: a row, an entry or an element
@@ -124,7 +131,8 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
-from ..utils.commit_window import CLOSED_TRANSACTION, buffered_save_running, commit_window, still_saving
+from ..utils.commit_window import (CLOSED_TRANSACTION, buffered_save_running, commit_window, still_saving,
+                                   uses_buffered_groups)
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
@@ -548,12 +556,14 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True) ->
                                f"in the layer once, so nothing that names it was moved to its parts")
             return {"open": opened}
         near = near_link_layers(project, cable_layer)
+        refused = set()
         for link_layer in near:
-            _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened)
+            if not _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened):
+                refused.add(link_layer.id())
         _left_elsewhere(project, cable_layer, near, parts[0], family)
         if entries:
             _move_entries(project, cable_layer, parts, family, done)
-        _retotal(project, cable_layer, parts, family, errors, done, opened)
+        _retotal(project, cable_layer, parts, family, errors, done, opened, refused)
     logger.info(f"{cable_layer.name()}: the cut cable {family.root} saved in {len(parts)} parts: "
                 f"{done['loops']} slack loop(s), {done['breaks']} fibre break(s) ({done['measured']} measured "
                 f"again), {done['relations']} relation membership(s) and {done['elements']} pass-through element(s) "
@@ -647,14 +657,15 @@ def _same_value(old, new) -> bool:
     return str(old).strip() == str(new).strip()
 
 
-def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened):
+def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened) -> bool:
     """The slack loops or fibre breaks of ``link_layer`` that name the root: each to its nearest part, a break
-    measured again where its part does not start where the cable started."""
+    measured again where its part does not start where the cable started. False when the layer refused the
+    writes, which ``errors`` says."""
     from ..addons.fiber_break import distance_along
 
     fields = link_fields(link_layer)
     if not fields.layer_id and not fields.uuid:
-        return
+        return True
     names = link_layer.fields()
     is_break = canonical_layer_name(link_layer.name()) == _BREAK_LAYER
     distance = _DISTANCE_FIELD if is_break and names.indexOf(_DISTANCE_FIELD) >= 0 else ""
@@ -690,19 +701,19 @@ def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, do
         if distance in changes:
             done["measured"] += 1
     if not writes:
-        return
-    written = _write(link_layer, writes, errors)
+        return True
+    written = _write(project, link_layer, writes, errors)
     if written == "open":
         opened.append(link_layer.name())
     if not written:
         for row, _target in moved:
             done["breaks" if is_break else "loops"] -= 1
-        return
-    if undo is None:
-        return
-    for row, target in moved:
-        value = row[FIBERQ_UUID_FIELD] if names.indexOf(FIBERQ_UUID_FIELD) >= 0 else None
-        undo.relinked(link_layer.id(), value, dict(links[target]))
+        return False
+    if undo is not None:
+        for row, target in moved:
+            value = row[FIBERQ_UUID_FIELD] if names.indexOf(FIBERQ_UUID_FIELD) >= 0 else None
+            undo.relinked(link_layer.id(), value, dict(links[target]))
+    return True
 
 
 def _left_elsewhere(project, cable_layer, near, root, family):
@@ -725,10 +736,15 @@ def _left_elsewhere(project, cable_layer, near, root, family):
                            f"not the one FiberQ's tools use, so they still name the part that kept it")
 
 
-def _write(layer, writes, errors) -> str:
+def _write(project, layer, writes, errors) -> str:
     """Write ``writes``, ``{fid: {column: value}}``, into ``layer``: into the session the user keeps open, unsaved,
     in one edit command ('open'), or else in a session of its own, committed ('saved'); '' when it was refused,
-    which ``errors`` says, with nothing left in the layer's edit buffer that this began."""
+    which ``errors`` says, with nothing left in the layer's edit buffer that this began.
+
+    A session this did not open is never ended. A layer that cannot be edited, a read-only one say, is refused
+    before a session is asked for: in a buffered transaction group, which does not hold such a layer, asking
+    starts the group's session, or answers yes while the user's runs, and ending the session that leaves the layer
+    out ends the whole group's, the user's edits with it."""
     title = _tr(_TITLE)
     if layer.isEditable():
         layer.beginEditCommand(title)
@@ -737,8 +753,20 @@ def _write(layer, writes, errors) -> str:
             return "open"
         layer.destroyEditCommand()
         return ""
+    refused = safe_format(_tr(_NO_SESSION), _NO_SESSION, count=len(writes))
+    if not layer.supportsEditing():
+        errors.add(layer.name(), refused)
+        return ""
+    group = project.editBufferGroup() if uses_buffered_groups(project) else None
+    theirs = group is not None and group.isEditing()
     if not layer.startEditing():
-        errors.add(layer.name(), safe_format(_tr(_NO_SESSION), _NO_SESSION, count=len(writes)))
+        errors.add(layer.name(), refused)
+        return ""
+    if not layer.isEditable():
+        # A buffered group's session that does not hold the layer: the user's is left as it is, one this began ends.
+        errors.add(layer.name(), refused)
+        if not theirs and not layer.rollBack():
+            logger.warning(f"{layer.name()}: the session Cut infrastructure began for it is still open")
         return ""
     if _changed(layer, writes, errors) and check_commit(layer, errors):
         return "saved"
@@ -950,15 +978,21 @@ def _fitted(field, value):
     return value
 
 
-def _retotal(project, cable_layer, parts, family, errors, done, opened):
+def _retotal(project, cable_layer, parts, family, errors, done, opened, refused=()):
     """Each part's slack total, once the loops moved: the root its loops plus the family's remainder, every other
     part its own loops; only a figure that differs is written. Every part is noted as re-totalled, so that what
-    the pass's own saves noted leaves it alone."""
+    the pass's own saves noted leaves it alone. When a slack layer the totals count refused the moves (``refused``,
+    layer ids), the totals stay as the cut set them: counted from the loops left on the root, they would put every
+    loop on it."""
     for part in parts:
         note_retotalled(cable_layer.id(), part.id(), _text(part.attribute(FIBERQ_UUID_FIELD)))
     field = slack_total_field(cable_layer)
     slack_layers = slack_layers_of(project, cable_layer)
     if not field or not slack_layers:
+        return
+    if any(slack_layer.id() in refused for slack_layer in slack_layers):
+        logger.warning(f"{cable_layer.name()}: the slack loops of the cut cable {family.root} did not follow its "
+                       f"parts, so the parts' slack totals stay as the cut set them")
         return
     for slack_layer in slack_layers:
         if not link_fields(slack_layer).layer_id or not fm.actual_field(slack_layer.fields().names(), "duzina_m"):
@@ -982,7 +1016,7 @@ def _retotal(project, cable_layer, parts, family, errors, done, opened):
             writes[part.id()] = changes
     if not writes:
         return
-    written = _write(cable_layer, writes, errors)
+    written = _write(project, cable_layer, writes, errors)
     if not written:
         errors.add(cable_layer.name(), _tr(_TOTALS_REFUSED))
         return

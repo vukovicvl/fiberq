@@ -845,7 +845,11 @@ poles = QgsVectorLayer("%s|layername=Poles" % PATH, "Poles", "ogr")
 LAYERS = {"cable": cables, "slack": slack, "breaks": breaks, "poles": poles}
 for layer in LAYERS.values():
     assert layer.isValid(), layer.name()
+for key in CFG.get("readonly", []):
+    LAYERS[key].setReadOnly(True)
 project.addMapLayers(list(LAYERS.values()))
+for key in CFG.get("writable_after_add", []):
+    LAYERS[key].setReadOnly(False)
 project.writeEntry("StuboviPlugin", "Relacije/relations_v1", json.dumps({"relations": [{"name": "R-1", "cables": [
     {"layer_id": cables.id(), "fid": 1, "member_uuid": "u-c1"}]}]}))
 project.writeEntry("StuboviPlugin", "LatentElements/latent_v1", json.dumps({"cables": {"%s:1" % cables.id(): {
@@ -975,8 +979,23 @@ STATE["in_save"] += 1
 SAVED = TRIGGER.commitChanges(CFG.get("stop", True))
 STATE["in_save"] -= 1
 ERRORS = TRIGGER.commitErrors()
+STARTS = dict.fromkeys(LAYERS, 0)
+
+
+def count_start(key):
+    def slot(*_a):
+        STARTS[key] += 1
+    return slot
+
+
+for key, layer in LAYERS.items():
+    layer.editingStarted.connect(count_start(key))
+if CFG.get("edit_after_save"):
+    assert poles.isEditable() or poles.startEditing(), "poles"
+    assert poles.changeAttributeValue(2, poles.fields().indexOf("naziv"), "P-300 after"), "the edit of P-300"
 THEN = CFG.get("then", "spin")
 pushes = []
+EDITING = {}
 pending = getattr(plugin, "_pending_cuts", None)
 if THEN == "clear":
     project.clear()
@@ -987,6 +1006,7 @@ elif THEN == "unload":
     spin()
 else:
     spin()
+    EDITING = {key: layer.isEditable() for key, layer in LAYERS.items()}
     pushes = [str(call.args[-1]) for call in plugin.iface.messageBar().pushWarning.call_args_list]
     if THEN == "rollback":
         for layer in LAYERS.values():
@@ -1001,8 +1021,9 @@ else:
                 STATE["in_save"] -= 1
         spin()
 RESULT = {"cut": CUT, "new": NEW, "saved": SAVED, "errors": ERRORS, "passes": PASSES, "foreign": FOREIGN,
-          "started_in_save": STATE["started_in_save"], "pushes": pushes, "disk": on_disk(), "cable_layer": cables.id()
-          if not sip.isdeleted(cables) else None, "order": ORDER, "has_pass": cut_links is not None}
+          "started_in_save": STATE["started_in_save"], "pushes": pushes, "editing": EDITING, "starts": STARTS,
+          "disk": on_disk(), "cable_layer": cables.id() if not sip.isdeleted(cables) else None, "order": ORDER,
+          "has_pass": cut_links is not None}
 if THEN != "clear":
     RESULT["relations"] = json.loads(project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0])
     RESULT["latent"] = json.loads(project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0])
@@ -1161,6 +1182,63 @@ def test_save_layer_edits_in_an_automatic_group_moves_every_loop_and_break_and_m
     cables = result["disk"]["cables"]
     new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
     assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx(totals), output
+
+
+@pytest.mark.parametrize("mode", ["disabled", "buffered"])
+def test_a_read_only_slack_layer_leaves_your_session_and_edits_alone_and_the_totals_as_the_cut_set_them(
+        tmp_path, mode):
+    """The slack layer is read-only, which a buffered transaction group does not hold. The cut is saved with Save
+    Layer Edits, which keeps editing, and a pole is renamed before the pass runs. The slack layer is refused before
+    a session is asked for, and the message bar says so; the user's session and the pole's new name survive the
+    pass and are saved with the fibre breaks it moved, and the slack totals stay as the cut set them, 40 and 25 m,
+    since the loops did not follow. Before, in the buffered group the refusal ended the group's session, the
+    pole's new name and the fibre breaks' moves with it, and both modes counted the totals from the loops left on
+    C-1, 65 and 0 m."""
+    _skip_without(mode)
+    result, output = _drive(tmp_path, mode=mode, stop=False, then="save", readonly=["slack"], edit_after_save=True)
+    assert len(result["passes"]) == 1, output
+    assert any(text.startswith("Optical slack: it would not start editing, so 2 slack loop(s) or fibre break(s) "
+                               "still name the cut cable") for text in result["pushes"]), output
+    assert result["editing"]["cable"] and result["editing"]["poles"], output
+    disk = result["disk"]
+    assert disk["poles"]["p-300"] == "P-300 after", output
+    rows = _rows(result)
+    assert disk["slack"] == rows["slack"][1], output
+    assert disk["breaks"] == rows["breaks"][0], output
+    assert disk["distances"]["b-300"] == pytest.approx(101.970, abs=1e-3), output
+    new_uuid = next(uuid for uuid in disk["cables"] if uuid != "u-c1")
+    assert (disk["cables"]["u-c1"][1], disk["cables"][new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+
+
+@pytest.mark.parametrize("case", ["read-only, the save stops editing", "made writable, Save Layer Edits"])
+def test_in_a_buffered_group_a_slack_layer_it_does_not_hold_is_refused_and_no_session_is_opened_or_ended_for_it(
+        tmp_path, case):
+    """In a buffered transaction group, asking a layer the group does not hold to start editing starts the group's
+    session, or answers yes while one runs, and ending the session then ends the whole group's. A read-only slack
+    layer, when the save stops editing: it is refused before a session is asked for, so only the fibre breaks'
+    session starts the group's editing (mutant: refused once a session was asked for, which starts it twice). A
+    slack layer made writable once the project held it, which the group still leaves out, when Save Layer Edits
+    keeps editing and a pole is renamed: refused once the session answered yes, and the user's session is left as
+    it is, the pole's new name and the fibre breaks' moves saved with it (mutant: that session is ended). Either
+    way the loops stay on C-1 and the totals as the cut set them, 40 and 25 m."""
+    _skip_without("buffered")
+    if case.startswith("read-only"):
+        result, output = _drive(tmp_path, mode="buffered", readonly=["slack"])
+        assert result["starts"]["cable"] == 1, output
+    else:
+        result, output = _drive(tmp_path, mode="buffered", stop=False, then="save", readonly=["slack"],
+                                writable_after_add=["slack"], edit_after_save=True)
+        assert result["editing"]["cable"] and result["editing"]["poles"], output
+        assert result["disk"]["poles"]["p-300"] == "P-300 after", output
+    assert len(result["passes"]) == 1, output
+    assert any(text.startswith("Optical slack: it would not start editing, so 2 slack loop(s) or fibre break(s) "
+                               "still name the cut cable") for text in result["pushes"]), output
+    disk = result["disk"]
+    rows = _rows(result)
+    assert disk["slack"] == rows["slack"][1], output
+    assert disk["breaks"] == rows["breaks"][0], output
+    new_uuid = next(uuid for uuid in disk["cables"] if uuid != "u-c1")
+    assert (disk["cables"]["u-c1"][1], disk["cables"][new_uuid][1]) == pytest.approx((40.0, 25.0)), output
 
 
 @pytest.mark.parametrize("mode", ["auto", "buffered"])
