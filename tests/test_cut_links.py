@@ -459,6 +459,54 @@ def test_a_part_cut_again_before_the_save_takes_the_loops_nearest_to_it(hooked, 
     assert _findings(instance, "B1", "B2", "B3", "D4") == []
 
 
+def test_rows_naming_a_part_cut_again_before_the_save_go_to_the_nearest_of_it_and_the_parts_cut_from_it(
+        hooked, network, instance):
+    """The cut at 240 makes the new part 240 to 400. Before the save, rows name it by its FiberQ ID and its feature
+    number then: loops of 7 m at 380 and of 3 m at 230, and fibre breaks at 260, its distance typed as 99 m, and at
+    370; and it is cut again at 330, its piece 330 to 400 a third part. Once saved, the loop at 380 and the break
+    at 370 name the third part, and the break is measured again from 330, where the third part starts; the break
+    at 260 and the loop at 230 name the part they named by its saved feature number, and the break keeps its 99 m
+    since that part still starts at 240 (mutant: measured again unless its part starts where the cable did); the
+    loop at 230, nearer the part that keeps C-1, which was not cut from the part it names, stays there, and B3
+    reports it (mutant: every part may take it). Each part's slack total is its loops. Before, all four kept
+    naming the part they named by its old feature number, B3 found the loop at 380 and the break at 370 50 and 40
+    map units from it, and the break at 370 kept its distance from 240."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, 240.0)
+    new = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    new_uuid = new["fiberq_uuid"]
+    link = {"cable_layer_id": network.cables.id(), "cable_fid": new.id(), "cable_uuid": new_uuid}
+    loops = [_feature(network.slack, _point(x, 2.0), **dict(link, tip="Terminal", duzina_m=metres, lokacija="Objekat",
+                                                            strana="od", fiberq_uuid="m-%d" % x))
+             for x, metres in ((380, 7.0), (230, 3.0))]
+    assert network.slack.dataProvider().addFeatures(loops)[0]
+    breaks = [_feature(network.breaks, _point(x, 1.0), **dict(link, naziv="Fiber break", distance_m=metres,
+                                                              fiberq_uuid="mb-%d" % x))
+              for x, metres in ((260, 99.0), (370, _metres(_line(240.0, 370.0), instance)))]
+    assert network.breaks.dataProvider().addFeatures(breaks)[0]
+    assert _cut(tool, network.cables, 330.0, fid=new.id())
+    _save(network.cables)
+    _settle()
+
+    parts = network.parts()
+    third_uuid = next(uuid for uuid in parts if uuid not in ("u-c1", "u-c2", new_uuid))
+    third = network.link(parts[third_uuid][0], third_uuid)
+    new_part = network.link(parts[new_uuid][0], new_uuid)
+    root = network.link(1, "u-c1")
+    assert network.loops() == {"s-0": root, "s-100": root, "s-250": new_part, "s-400": third, "m-380": third,
+                               "m-230": new_part}
+    saved = network.breaks_saved()
+    assert {key: row[:2] for key, row in saved.items()} == {
+        "b-50": root[1:], "b-300": new_part[1:], "mb-260": new_part[1:], "mb-370": third[1:]}
+    assert saved["b-300"][2] == pytest.approx(_metres(_line(240.0, 300.0), instance), abs=1e-3)
+    assert saved["mb-260"][2] == pytest.approx(99.0)
+    assert saved["mb-370"][2] == pytest.approx(_metres(_line(330.0, 370.0), instance), abs=1e-3)
+    assert (parts["u-c1"][1], parts[new_uuid][1], parts[third_uuid][1]) == pytest.approx((25.0, 33.0, 17.0))
+    m230 = next(f.id() for f in network.slack.getFeatures() if f["fiberq_uuid"] == "m-230")
+    found = [(rule, layer, fid) for rule, layer, fid, _message in _findings(instance, "B1", "B2", "B3", "D4")]
+    assert found == [("B3", "Optical slack", m230)]
+
+
 def test_a_part_taken_back_with_qgis_undo_before_the_save_is_left_out(hooked, network, instance):
     """The new part (0 to 160) cut again at 60, then QGIS's Undo takes that second cut back before the save: the
     queue still lists the third part, which is not in the layer. It is left out, and everything moves as after the

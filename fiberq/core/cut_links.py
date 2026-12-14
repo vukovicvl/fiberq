@@ -63,7 +63,9 @@ a layer, unsaved, with one message-bar line naming the layers to save, or else
 in a session of its own, committed:
 
 * each slack loop and fibre break of the root goes to the part it lies
-  nearest to, the root included (a tie stays on the root), with that part's
+  nearest to, the root included (a tie stays on the root), and each one that
+  names a new part cut again before the save, to the nearest of that part and
+  the parts cut from it (a tie stays on the part it names), with that part's
   layer and feature number and its FiberQ ID where the ID names it alone
   (:func:`~fiberq.core.cable_links.link_uuid`); FiberQ Undo follows the move
   (:meth:`~fiberq.core.undo_manager.FiberQUndoManager.relinked`). Only the
@@ -72,10 +74,11 @@ in a session of its own, committed:
   source, such as the Preview Map's, is left as it is, and the log counts the
   rows of a layer left out although the cable layer's data source holds no
   layer of its name;
-* a fibre break whose part does not start where the cable started is measured
-  again from that part's start, with the fibre break tool's own measure
-  (:func:`fiberq.addons.fiber_break.distance_along`), in the CRS the cut was
-  made in;
+* a fibre break whose part does not start where the part it named started,
+  the cable's start for the root and a new part's first point at its cut, is
+  measured again from that part's start, with the fibre break tool's own
+  measure (:func:`fiberq.addons.fiber_break.distance_along`), in the CRS the
+  cut was made in;
 * each new part joins every relation that lists the root, next to the part it
   was cut from, before it or after it
   (:func:`~fiberq.core.link_entries.add_member_next_to`);
@@ -196,7 +199,9 @@ class Family:
     break is measured again; ``remainder`` the metres of the cable's slack
     total no loop accounted for at its latest cut, which the root keeps;
     ``left`` the slack total of each part as its latest cut left it, by
-    FiberQ ID, which tells a total typed since (empty: none is told).
+    FiberQ ID, which tells a total typed since (empty: none is told);
+    ``starts`` each new part's first point at its cut, by FiberQ ID, which
+    tells whether a fibre break naming it is measured again.
     :func:`move_links` reads nothing else, so a caller that cuts a cable
     another way can build one.
     """
@@ -208,6 +213,7 @@ class Family:
         self.crs = crs
         self.remainder = float(remainder or 0.0)
         self.left = {}
+        self.starts = {}
         self.cuts = []
         self.temporary = []
         #: What of 'relations' and 'pass-through elements' named the root when the family was made: what a flush
@@ -265,7 +271,8 @@ class PendingCuts:
                 return family
         return None
 
-    def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None, left=None):
+    def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None, left=None,
+            child_start=None):
         """Cut infrastructure cut the feature of ``layer`` holding the FiberQ ID ``parent`` in two.
 
         ``child`` is the FiberQ ID of the new part and ``child_fid`` its feature
@@ -276,7 +283,7 @@ class PendingCuts:
         canvas's CRS at the cut. ``remainder`` is the metres of the stored
         slack total no loop accounted for: it is kept when ``parent`` is the
         root. ``left`` is ``{FiberQ ID: slack total}`` of the two parts as the
-        cut left them.
+        cut left them, and ``child_start`` the new part's first point.
         """
         parent, child = _text(parent), _text(child)
         if not parent or not child:
@@ -290,6 +297,8 @@ class PendingCuts:
         elif parent == family.root and remainder is not None:
             family.remainder = float(remainder)
         family.left.update({_text(value): total for value, total in (left or {}).items() if _text(value)})
+        if child_start is not None:
+            family.starts[child] = QgsPointXY(child_start)
         family.cuts.append((parent, child, bool(after)))
         if child_fid is not None:
             family.temporary.append(int(child_fid))
@@ -666,10 +675,32 @@ def _same_value(old, new) -> bool:
     return str(old).strip() == str(new).strip()
 
 
+def _pools(family, parts) -> list:
+    """``[(index, [index, ...])]``: for the root and each new part cut again before the save, its index in
+    ``parts`` and the indices of the parts a row naming it may go to, itself and the parts cut from it, directly or
+    not, in the order of ``parts``."""
+    index_of = {_text(part.attribute(FIBERQ_UUID_FIELD)): index for index, part in enumerate(parts)}
+    children = {}
+    for parent, child, _after in family.cuts:
+        children.setdefault(parent, []).append(child)
+    pools = []
+    for value, index in sorted(index_of.items(), key=lambda item: item[1]):
+        found, waiting = set(), list(children.get(value, []))
+        while waiting:
+            child = waiting.pop()
+            if child in index_of:
+                found.add(index_of[child])
+            waiting.extend(children.get(child, []))
+        if index == 0 or found:
+            pools.append((index, [index] + sorted(found)))
+    return pools
+
+
 def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, done, opened) -> bool:
-    """The slack loops or fibre breaks of ``link_layer`` that name the root: each to its nearest part, a break
-    measured again where its part does not start where the cable started. False when the layer refused the
-    writes, which ``errors`` says."""
+    """The slack loops or fibre breaks of ``link_layer`` that name the root, each to its nearest part, and those that
+    name a part cut again, each to the nearest of that part and the parts cut from it; a break measured again where
+    its part does not start where the part it named started. False when the layer refused the writes, which
+    ``errors`` says."""
     from ..addons.fiber_break import distance_along
 
     fields = link_fields(link_layer)
@@ -679,47 +710,57 @@ def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, do
     is_break = canonical_layer_name(link_layer.name()) == _BREAK_LAYER
     distance = _DISTANCE_FIELD if is_break and names.indexOf(_DISTANCE_FIELD) >= 0 else ""
     transform = _transform(link_layer, cable_layer, project)
-    starts = [_starts_at(part, family.original_start) for part in parts]
-    links = {}
-    writes, moved = {}, []
-    # The rows are read whole first: link_uuid reads the project's FiberQ layers, this one included, and in an
-    # automatic transaction group a second read of a layer ends a read of it still open.
-    for row in list(rows_of_cable(link_layer, cable_layer, parts[0])):
-        geometry = _in_cable_crs(row.geometry(), transform)
-        target = nearest_part(geometry, parts)
-        part = parts[target]
-        changes = {}
-        if target:
-            if target not in links:
-                value = link_uuid(cable_layer, part, link_layer, errors=errors) if fields.uuid else None
-                links[target] = [(name, wanted) for name, wanted in (
-                    (fields.layer_id, cable_layer.id()), (fields.fid, int(part.id())), (fields.uuid, value)) if name]
-            changes.update(links[target])
-        if distance and not starts[target]:
-            point = _point_of(geometry)
-            metres = distance_along(part.geometry(), point, cable_layer, family.crs, errors)[0] if point else None
-            if metres is not None:
-                changes[distance] = round(metres, 3)
-        changes = {name: value for name, value in changes.items() if not _same_value(row[name], value)}
-        if not changes:
-            continue
-        writes[row.id()] = changes
-        if target:
-            moved.append((row, target))
-            done["breaks" if is_break else "loops"] += 1
-        if distance in changes:
-            done["measured"] += 1
+    links, kept_start = {}, {}
+    writes, relinked, moved, seen = {}, [], 0, set()
+    for named, pool in _pools(family, parts):
+        start = family.original_start if named == 0 else family.starts.get(
+            _text(parts[named].attribute(FIBERQ_UUID_FIELD)))
+        reach = [parts[index] for index in pool]
+        # The rows are read whole first: link_uuid reads the project's FiberQ layers, this one included, and in an
+        # automatic transaction group a second read of a layer ends a read of it still open.
+        for row in list(rows_of_cable(link_layer, cable_layer, parts[named])):
+            if row.id() in seen:
+                continue
+            seen.add(row.id())
+            geometry = _in_cable_crs(row.geometry(), transform)
+            target = pool[nearest_part(geometry, reach)]
+            part = parts[target]
+            changes = {}
+            if target:
+                if target not in links:
+                    value = link_uuid(cable_layer, part, link_layer, errors=errors) if fields.uuid else None
+                    links[target] = [(name, wanted) for name, wanted in (
+                        (fields.layer_id, cable_layer.id()), (fields.fid, int(part.id())), (fields.uuid, value))
+                        if name]
+                changes.update(links[target])
+            if distance and start is not None:
+                if (target, named) not in kept_start:
+                    kept_start[(target, named)] = _starts_at(part, start)
+                point = None if kept_start[(target, named)] else _point_of(geometry)
+                metres = distance_along(part.geometry(), point, cable_layer, family.crs, errors)[0] if point else None
+                if metres is not None:
+                    changes[distance] = round(metres, 3)
+            changes = {name: value for name, value in changes.items() if not _same_value(row[name], value)}
+            if not changes:
+                continue
+            writes[row.id()] = changes
+            if target and any(name in changes for name, _wanted in links[target]):
+                relinked.append((row, target))
+                if target != named:
+                    moved += 1
+            if distance in changes:
+                done["measured"] += 1
+    done["breaks" if is_break else "loops"] += moved
     if not writes:
         return True
     written = _write(project, link_layer, writes, errors)
     if written == "open":
         opened.append(link_layer.name())
     if not written:
-        for row, _target in moved:
-            done["breaks" if is_break else "loops"] -= 1
+        done["breaks" if is_break else "loops"] -= moved
         return False
     if undo is not None:
-        for row, target in moved:
+        for row, target in relinked:
             value = row[FIBERQ_UUID_FIELD] if names.indexOf(FIBERQ_UUID_FIELD) >= 0 else None
             undo.relinked(link_layer.id(), value, dict(links[target]))
     return True

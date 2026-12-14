@@ -499,8 +499,10 @@ class InfrastructureCutTool(QgsMapTool):
         ``keep`` is the part that keeps the feature and ``new`` the new part,
         as the cut wrote them; the family keeps the point the cable starts at
         and the canvas's CRS now, the CRS a fibre break is measured in again,
-        ``remainder``, the slack no loop accounts for, and the two parts' slack
-        totals, which tell a total typed before the save.
+        ``remainder``, the slack no loop accounts for, the two parts' slack
+        totals, which tell a total typed before the save, and the new part's
+        first point, which tells whether a fibre break naming it is measured
+        again once it is cut too.
         """
         root, new_uuid = keep.attribute(FIBERQ_UUID_FIELD), new.attribute(FIBERQ_UUID_FIELD)
         if not is_cable_layer(layer) or is_blank(root) or is_blank(new_uuid):
@@ -512,8 +514,11 @@ class InfrastructureCutTool(QgsMapTool):
             return False
         field = slack_total_field(layer)
         left = {str(part.attribute(FIBERQ_UUID_FIELD)): part.attribute(field) for part in (keep, new)} if field else {}
+        vertices = new.geometry().vertices()
+        first = vertices.next() if vertices.hasNext() else None
         pending.add(layer, str(root), str(new_uuid), new.id(), plan.keep_is_first, plan.original_start,
-                    self.canvas.mapSettings().destinationCrs(), remainder, left)
+                    self.canvas.mapSettings().destinationCrs(), remainder, left,
+                    QgsPointXY(first.x(), first.y()) if first is not None else None)
         return True
 
     @staticmethod
