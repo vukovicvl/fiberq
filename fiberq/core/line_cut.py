@@ -18,10 +18,12 @@ shares the parts out. A click at either end of the whole line is refused, since
 one half would be empty. Each half is built in the layer's geometry type.
 
 The half that is not shorter keeps the feature, its feature number and its
-FiberQ ID; the other half becomes a new feature. That is the rule of QGIS's own
-Split Features from QGIS 3.40 on: the planar length ``QgsGeometry.length()``
-measures, and the first half on a tie. QGIS 3.22's Split keeps the first part
-instead.
+FiberQ ID, the first half on a tie; the other half becomes a new feature.
+Cut infrastructure measures the halves on the ground, as its message gives
+their lengths and the user guide speaks of the longer part: in degrees, the
+planar length ``QgsGeometry.length()`` can take the shorter part on the ground
+for the longer one. :func:`plan_cut` compares planar lengths when it is given
+no measure.
 
 On a curve, the point clicked is located along the line as GEOS measures it, in
 straight segments, so the cut can land about a hundred-thousandth of the length
@@ -70,8 +72,8 @@ class CutPlan:
     first: QgsGeometry
     #: The half that holds the line's last vertex.
     second: QgsGeometry
-    #: True when the first half is not shorter than the second: it keeps the feature, its feature number and its
-    #: FiberQ ID.
+    #: True when the first half is not shorter than the second, as :func:`plan_cut`'s measure gives their lengths:
+    #: it keeps the feature, its feature number and its FiberQ ID.
     keep_is_first: bool
     #: Where the halves meet.
     cut_point: QgsPointXY
@@ -141,14 +143,17 @@ def _build(parts, wkb_type):
     return QgsGeometry(parts[0].clone())
 
 
-def plan_cut(geometry, point, tolerance, wkb_type=None) -> Union[CutPlan, str]:
+def plan_cut(geometry, point, tolerance, wkb_type=None, measure=None) -> Union[CutPlan, str]:
     """The cut of the line ``geometry`` at the point of it nearest ``point``, or the reason it cannot cut there.
 
     ``tolerance`` is how far from the line, in map units, the click may be
     (:data:`FAR` beyond it). ``wkb_type`` is the geometry type of the layer
     the line is in; the halves are built in it (the line's own type when it
-    is not given, or is no line type). The answer is a :class:`CutPlan`, or
-    one of :data:`FAR`, :data:`END`, :data:`EMPTY` and :data:`UNSUPPORTED`.
+    is not given, or is no line type). ``measure`` gives the length of a
+    half (a :class:`QgsGeometry`) by which the one that is not shorter keeps
+    the feature; the planar ``QgsGeometry.length`` when it is not given. The
+    answer is a :class:`CutPlan`, or one of :data:`FAR`, :data:`END`,
+    :data:`EMPTY` and :data:`UNSUPPORTED`.
     """
     if geometry is None or geometry.isNull() or geometry.isEmpty():
         return EMPTY
@@ -194,6 +199,8 @@ def plan_cut(geometry, point, tolerance, wkb_type=None) -> Union[CutPlan, str]:
     first_half, second_half = _build(first, wkb_type), _build(second, wkb_type)
     if first_half is None or second_half is None:
         return UNSUPPORTED
+    if measure is None:
+        measure = QgsGeometry.length
     return CutPlan(first=first_half, second=second_half,
-                   keep_is_first=not second_half.length() > first_half.length(),
+                   keep_is_first=not measure(second_half) > measure(first_half),
                    cut_point=cut_point, original_start=QgsPointXY(parts[0].startPoint()))

@@ -8,10 +8,10 @@ nearest line a click would cut; the cut is planned by
 :mod:`fiberq.core.line_cut`, over every part of the line, keeping its Z and M
 values and its curves.
 
-**The part that is not shorter keeps the feature**: its feature number, its
-FiberQ ID and every attribute. The other part is added as a new feature with
-every attribute of the line, ``od`` and ``do`` included, the key its data
-source numbers left to the data source, and a FiberQ ID of its own
+**The part that is not shorter on the ground keeps the feature**: its feature
+number, its FiberQ ID and every attribute. The other part is added as a new
+feature with every attribute of the line, ``od`` and ``do`` included, the key
+its data source numbers left to the data source, and a FiberQ ID of its own
 (``generate_uuid``), bound to it (``bind_carriers``) so that a QGIS copy of it
 made before the save does not take it. A line with no FiberQ ID gets an ID of
 its own on the part that keeps the feature (``fresh_uuid``), in the same edit.
@@ -303,7 +303,8 @@ class InfrastructureCutTool(QgsMapTool):
             self._flash(safe_format(_tr(_GONE), _GONE, what=feature_label(layer, feat), layer=layer.name()))
             return False
         what = feature_label(layer, current)
-        plan = line_cut.plan_cut(current.geometry(), cut_pt, self._map_tol(), layer.wkbType())
+        plan = line_cut.plan_cut(current.geometry(), cut_pt, self._map_tol(), layer.wkbType(),
+                                 measure=lambda half: self._metres(half, layer))
         if isinstance(plan, str):
             self._flash(self._refusal(plan, layer, what))
             return False

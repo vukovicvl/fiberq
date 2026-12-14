@@ -273,6 +273,31 @@ def test_the_longer_part_keeps_the_feature_and_the_other_gets_a_new_fid_and_id_a
         " Save cables to keep the cut, or take it back with QGIS's Undo."), tool.iface.bar.messages
 
 
+@pytest.mark.parametrize("crs, line, kept, new", [
+    ("EPSG:4326", [(20.46, 44.81), (20.4619, 44.81), (20.4619, 44.81162)], "180.0 m", "150.3 m"),
+    ("EPSG:3857", [(X, Y), (X, Y + 401.0), (X + 400.0, Y + 401.0)], "291.3 m", "291.0 m"),
+], ids=["degrees", "web-mercator"])
+def test_the_part_longer_on_the_ground_keeps_the_cable(instance, tool, crs, line, kept, new):
+    """An L cut at its corner. In EPSG:4326 at 44.81 N, the east leg is 0.0019 degrees, 150.3 m, and the north leg
+    0.00162 degrees, 180.0 m. In EPSG:3857 the north leg is 401 map units, 291.0 m, and the east leg 400, 291.3 m:
+    Web Mercator stretches north-south and east-west lengths differently on the ellipsoid. The leg longer on the
+    ground keeps C-1's feature and FiberQ ID, and the message's lengths say so. The planar length chose the other
+    leg: "the 150.3 m part keeps its FiberQ ID and the 180.0 m part is a new feature"."""
+    instance.setCrs(QgsCoordinateReferenceSystem(crs))
+    layer = QgsVectorLayer("LineString?crs=%s&%s" % (crs, CABLE_FIELDS), "Underground cables", "memory")
+    geometry = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in line])
+    cable = _feature(layer, geometry, naziv="C-1", od="P-1", do="P-2", fiberq_uuid="u-c1")
+    assert layer.dataProvider().addFeatures([cable])[0]
+    instance.addMapLayer(layer)
+    assert tool._split_feature_at_point(layer, layer.getFeature(1), QgsPointXY(*line[1]))
+    keep, other = _parts(_rows(layer))
+    assert keep["fiberq_uuid"] == "u-c1"
+    assert [(round(p.x(), 9), round(p.y(), 9)) for p in keep.geometry().asPolyline()] == [line[1], line[2]]
+    assert _ground(layer, keep, instance) > _ground(layer, other, instance)
+    said = tool.iface.bar.messages[-1]
+    assert "the %s part keeps its FiberQ ID and the %s part is a new feature" % (kept, new) in said, said
+
+
 def test_a_multipart_cable_keeps_every_part(instance, tool, tmp_path):
     """v1.7.0 walked only the part with the most vertices: a click on the short part found no line, and a cut
     kept that one part. The cut on the two-vertex part keeps both parts, the long one with the feature."""

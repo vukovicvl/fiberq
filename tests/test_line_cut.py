@@ -5,9 +5,9 @@ v1.7.0's Cut walked only the part of a multipart line with the most vertices, cu
 and Y alone, and kept that part only: every other part was lost, Z and M were dropped, and a curve came back as
 straight segments. The plan works over every part: the part clicked is cut with ``curveSubstring``, the parts
 before it go with the first half and the parts after it with the second, and each half is built in the layer's
-geometry type. The half that is not shorter keeps the feature, the first on a tie, as QGIS's own Split does from
-3.40 on. A click at either end of the whole line, beyond the tolerance, on no geometry or on halves the layer
-cannot hold is refused with a reason.
+geometry type. The half that is not shorter keeps the feature, the first on a tie, by the measure the caller gives
+(Cut infrastructure gives the length on the ground), the planar length without one. A click at either end of the
+whole line, beyond the tolerance, on no geometry or on halves the layer cannot hold is refused with a reason.
 
 The module touches no layer, so each test builds geometries from WKT. All of it is new API: each test names the
 mutant of ``line_cut`` it fails on.
@@ -51,6 +51,21 @@ def test_a_tie_keeps_the_first_part():
     plan = _plan("LineString (0 0, 100 0)", 50.0)
     assert plan.keep_is_first is True
     assert plan.keep_geometry.asWkt() == plan.first.asWkt()
+
+
+def test_the_measure_given_decides_which_part_is_not_shorter():
+    """A cut at 40 % keeps the second part by planar length; with a measure that counts the first part's 40 as
+    more than the second part's 60, the first keeps the feature. The halves are the same either way (new API:
+    plan_cut's measure; mutant: the measure is not used)."""
+    def weighed(half):
+        return half.length() * (2.0 if half.constGet().startPoint().x() == 0.0 else 1.0)
+
+    planar = _plan("LineString (0 0, 50 0, 100 0)", 40.0)
+    plan = line_cut.plan_cut(QgsGeometry.fromWkt("LineString (0 0, 50 0, 100 0)"), QgsPointXY(40.0, 0.0), 1.0,
+                             measure=weighed)
+    assert planar.keep_is_first is False
+    assert plan.keep_is_first is True
+    assert (plan.first.asWkt(), plan.second.asWkt()) == (planar.first.asWkt(), planar.second.asWkt())
 
 
 def test_a_multipart_line_keeps_every_part_and_their_order():
