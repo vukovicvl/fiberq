@@ -61,10 +61,10 @@ entries that name cables and elements by their pair
 (:func:`~fiberq.core.link_entries.heal_entries`), before QGIS writes them to
 the file. Only when they may be stale: the flag is set when the hook attaches,
 when a project is cleared (as another one opens), when a cable or FiberQ point
-layer is added or removed, at every save the dispatcher hands a cable or
-FiberQ point layer to :meth:`LinkSync.sweep` (in an automatic transaction
-group, every save of a group that holds one), and when FiberQ itself writes
-the entries or moves what they name
+layer is added or removed, at every save in which the dispatcher hands
+:meth:`LinkSync.sweep` a cable or FiberQ point layer with changes (in an
+automatic transaction group it hands every FiberQ layer of the group, changed
+or not), and when FiberQ itself writes the entries or moves what they name
 (:func:`~fiberq.core.link_entries.entries_changed`). A heal that ran to its
 end clears it, except in buffered transaction groups, where no save reaches
 the sweep: there the entries are healed at every save.
@@ -295,7 +295,10 @@ class LinkSync:
         """
         if not self._attached:
             return 0
-        if any(_names_entries(layer) for layer in layers):
+        # A layer this save changes: in an automatic transaction group every FiberQ layer of the group comes here,
+        # and isModified() tells the ones the session changed since its last save from the others (an Undo leaves
+        # it set), as measured on QGIS 3.22, 3.40 and 4.4, rows added and saved while editing went on included.
+        if any(_names_entries(layer) and layer.isModified() for layer in layers):
             self._stale = True
         written = 0
         for layer in layers:

@@ -749,6 +749,46 @@ def test_a_save_of_no_cable_or_point_layer_leaves_the_next_project_save_alone(ho
     assert heals == [1]
 
 
+def _automatic_groups(project, on):
+    """Project Properties > Data Sources > Automatic transaction groups, on or off (QGIS 3.22's own switch there)."""
+    from qgis.core import Qgis
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups if on
+                                          else Qgis.TransactionMode.Disabled)
+    else:
+        project.setAutoTransaction(on)
+
+
+def test_a_save_of_your_own_table_in_a_group_leaves_the_next_project_save_alone(hooked, tmp_path, monkeypatch):
+    """In automatic transaction groups the save of a table of your own in the GeoPackage commits the cables and
+    the terminal box too, unchanged: the next project save heals nothing (before, it healed after any save in the
+    group). A cable changed and saved through the same table still makes it heal."""
+    cables, _tb = _network(hooked, tmp_path)
+    path = tmp_path / "net.gpkg"
+    _table(path, "my_points", "Point", "field=note:string", [(_point(5.0, 5.0), {"note": "a"})])
+    own = _open(hooked, path, "my_points", "My points")
+    target = str(tmp_path / "net.qgs")
+    assert hooked.write(target)                 # the first save after the hooks attach heals
+    _automatic_groups(hooked, True)
+    try:
+        heals = _counting_heals(monkeypatch)
+        assert own.startEditing() and cables.isEditable()
+        assert own.addFeature(_feature(own, _point(6.0, 6.0), note="b"))
+        assert own.commitChanges(), own.commitErrors()
+        assert hooked.write(target)
+        assert heals == []
+        assert own.startEditing()
+        assert cables.changeAttributeValue(1, cables.fields().indexOf("naziv"), "C-1a")
+        assert own.commitChanges(), own.commitErrors()
+        assert hooked.write(target)
+        assert heals == [1]
+    finally:
+        for layer in (own, cables):
+            if layer.isEditable():
+                layer.rollBack()
+        _automatic_groups(hooked, False)
+
+
 def test_in_buffered_transaction_groups_every_project_save_heals(hooked, tmp_path, monkeypatch):
     """New API: buffered transaction groups emit no pre-commit signal, so no save there tells the hook that a
     cable moved: the entries are healed at every project save."""
