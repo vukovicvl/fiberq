@@ -52,7 +52,8 @@ class LatentElementsDialog(QDialog):
         # The cables first: the relation names are read from them, each under its current pair.
         self.cables = self.core.list_all_cables()
         self._rel_map = self.core._relation_name_by_cable(self.cables)
-        self._held = {(c["layer_id"], int(c["fid"])): uuid_text(c.get("fiberq_uuid")) for c in self.cables}
+        # As list_all_cables gives it, already stripped text: latent_record_key reads it through uuid_text again.
+        self._held = {(c["layer_id"], int(c["fid"])): c.get("fiberq_uuid") for c in self.cables}
 
         layout = QVBoxLayout(self)
         self.tbl = QTableWidget()

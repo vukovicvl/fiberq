@@ -141,6 +141,8 @@ def uuid_text(value) -> str:
     Blank is None, a NULL (a null QVariant on QGIS 3), QGIS's unset value of a
     new feature (3.28+), and text that is empty once stripped.
     """
+    if type(value) is str:
+        return value.strip()    # the common case, read first: the lists call this for every cable and element
     if value is None or type(value).__name__ == "QgsUnsetAttributeValue":
         return ""
     if hasattr(value, "isNull") and value.isNull():

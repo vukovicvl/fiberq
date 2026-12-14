@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 142 test files and 3,359 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 142 test files and 3,360 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -20,7 +20,7 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
 | Fast | `pure` | the python image, with no QGIS | the 44 test files that import with no QGIS, GDAL or Qt: 656 of their tests run, and the 490 that do not stop on QGIS or GDAL are its pure items (489 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,359 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,360 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 23 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -622,7 +622,7 @@ processes need QGIS.
 | `tests/test_cable_path_across_routes.py` | the cable path across several routes | memory layers on every leg: each path's order and length, worked out by hand, and the length Lay cable stores; two expected failures | 24 | 0 |
 | `tests/test_layer_ensure.py` | layer creation and legacy layer names | memory layers on every leg: layers under legacy names reused, nothing changed by a second call, groups and moves; six expected failures, eleven on QGIS 4.0 | 80 | 0 |
 | `tests/test_style_smoke.py` | the styling of every layer type | memory layers on every leg: renderers, categories, colours, shapes and labels, never a size or a unit; three expected failures, six on QGIS 3.38 and later | 22 | 0 |
-| `tests/test_relations_candidates.py` | the elements along a cable, and the relations | memory layers and one GeoPackage on every leg, against answers worked out by hand; the plugin's search compared with its second copy; five expected failures, six on QGIS 3 | 16 | 0 |
+| `tests/test_relations_candidates.py` | the elements along a cable, and the relations | memory layers and one GeoPackage on every leg, against answers worked out by hand; the plugin's search compared with its second copy; five expected failures, six on QGIS 3 | 17 | 0 |
 | `tests/test_route_ends.py` | the functions behind Route correction | memory layers and one GeoJSON file on every leg; ground distances worked out by hand | 27 | 0 |
 | `tests/test_legacy_names.py` | legacy names and the element catalogue | the phrase book's answers and round trip, the cable-layer test on legacy names, the icon each new element layer draws, the catalogue's icons in the two copies that draw and the names in the others | 10 | 0 |
 | `tests/test_element_catalogue.py` | the element catalogue | checks of `fiberq/models/element_defs.py`, which needs no QGIS | 3 | 3 |

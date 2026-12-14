@@ -659,7 +659,8 @@ class DataManager:
         cands = []
         for lyr, has_naziv, features in layers:
             try:
-                uuid_index = lyr.fields().indexFromName('fiberq_uuid')
+                # Looked up at the layer's first candidate: most layers near a cable hold none.
+                uuid_index = None
                 for f in features:
                     pgeom = f.geometry()
                     if pgeom is None or pgeom.isEmpty():
@@ -686,6 +687,8 @@ class DataManager:
                     if name and (name == od or name == do):
                         continue
 
+                    if uuid_index is None:
+                        uuid_index = lyr.fields().indexFromName('fiberq_uuid')
                     cands.append({
                         "layer_id": lyr.id(),
                         "layer_name": lyr.name(),
