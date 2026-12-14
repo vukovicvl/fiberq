@@ -685,6 +685,8 @@ only; nothing is drawn on the map.
   layer, save the project once with FiberQ 1.8.0 before you remove the layer: the marks and the
   relations then keep the FiberQ ID of each cable and element they name, when that ID belongs to it
   alone.
+- From FiberQ 1.8.0, the marks of a cable you delete are not given to the cable that takes its feature
+  number, after Save all for example: FiberQ keeps them with the deleted cable's FiberQ ID.
 - From FiberQ 1.8.0, when Cut infrastructure cuts a cable and you save the cable layer, the new part
   joins the cable's relations next to the part it was cut from, and the marks of the elements along
   the new part move to it (section 4.15). Save the project to keep them.

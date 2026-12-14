@@ -25,8 +25,8 @@ from qgis.core import QgsVectorLayer, QgsProject
 from ..core import link_entries
 from ..core.data_manager import PlacingElementIndex
 from ..core.interchange import latent_records
-from ..core.link_entries import (element_matches, element_uuid, latent_keys_by_uuid, latent_record_key,
-                                 record_uuid, uuid_text)
+from ..core.link_entries import (DETACHED, element_matches, element_uuid, is_detached_key, latent_keys_by_uuid,
+                                 latent_record, latent_record_key, record_uuid, set_aside_elements, uuid_text)
 from ..utils.batch import features_by_id
 
 # Phase 5.2: Logging
@@ -44,9 +44,7 @@ class LatentElementsDialog(QDialog):
         self.resize(820, 520)
 
         self.data = self.core._load_latent()
-        # Normalised once, not per row: every row asking latent_records for the
-        # whole store made opening the list quadratic again (WP4 PF-2).
-        self._records = latent_records(self.data)
+        self._records = self._read_records()
         # Each cable's record is found by its FiberQ ID first (core/link_entries.py).
         self._keys_by_uuid = latent_keys_by_uuid(self.data)
         # The cables first: the relation names are read from them, each under its current pair.
@@ -128,7 +126,7 @@ class LatentElementsDialog(QDialog):
                     d = CablePitstopsDialog(self.core, lyr, feat, cdict, self.data)
                     if d.exec() == QDialog.DialogCode.Accepted:
                         # save updated data already saved in dialog; just refresh counts
-                        self._records = latent_records(self.data)
+                        self._records = self._read_records()
                         self._keys_by_uuid = latent_keys_by_uuid(self.data)
                         m_cnt, sm_cnt = self._latent_counts_for_cable(cdict)
                         self.tbl.setItem(row, 3, QTableWidgetItem(str(m_cnt)))
@@ -137,6 +135,18 @@ class LatentElementsDialog(QDialog):
                     QMessageBox.critical(self, "Error", str(e))
             btn.clicked.connect(open_edit)
             self.tbl.setCellWidget(row, 5, btn)
+
+    def _read_records(self):
+        """Every record of the store, ``{key: [elements]}``, read once per opening.
+
+        Normalised once, not per row: every row asking latent_records for the
+        whole store made opening the list quadratic again (WP4 PF-2). The
+        records set aside for cables that are gone are read too: a cable that
+        comes back with one's FiberQ ID finds it (core/link_entries.py).
+        """
+        records = latent_records(self.data)
+        records.update(set_aside_elements(self.data))
+        return records
 
     def _latent_counts_for_cable(self, c):
         # The record keeping the cable's FiberQ ID, else the one under its key (core/link_entries.py).
@@ -201,7 +211,7 @@ class CablePitstopsDialog(QDialog):
         # The cable's record: the one keeping its FiberQ ID, else the one under its key (core/link_entries.py).
         self._found_key = latent_record_key(self.store, self.cable_dict["layer_id"], self.cable_dict["fid"],
                                             self._cable_uuid(), held_at=_held_at)
-        record = (self.store.get("cables") or {}).get(self._found_key) if self._found_key is not None else None
+        record = latent_record(self.store, self._found_key)
         saved = latent_records({"cables": {"record": record}}).get("record", []) if record is not None else []
         by_element, by_uuid = {}, {}
         for element in saved:
@@ -259,16 +269,25 @@ class CablePitstopsDialog(QDialog):
             rec["cable_uuid"] = cable_uuid
         data = dict(self.store)
         cables = dict(data.get("cables") or {})
-        if found is not None and found != key:
+        stored = data.get(DETACHED)
+        detached = dict(stored) if isinstance(stored, dict) else {}
+        if is_detached_key(found):
+            # Set aside when its cable was gone (core/link_entries.py): the cable is back, under this key.
+            detached.pop(found[1], None)
+        elif found is not None and found != key:
             # Found by the cable's FiberQ ID under the key it had: it moves to the key it has now.
             cables.pop(found, None)
-        if key != found and key in cables and not _move_aside(project, cables, key):
+        if key != found and key in cables and not _move_aside(project, cables, key, detached):
             QMessageBox.warning(self, "Latent elements",
                                 "The elements of another cable are stored under this cable's feature number and "
                                 "could not be moved to their own cable, so nothing was saved.")
             return
         cables[key] = rec
         data["cables"] = cables
+        if detached:
+            data[DETACHED] = detached
+        elif isinstance(stored, dict):
+            data.pop(DETACHED, None)
         self.core._save_latent(data)
         self.store.clear()
         self.store.update(data)
@@ -284,17 +303,36 @@ def _held_at(layer_id, fid):
     return uuid_text(feature["fiberq_uuid"]) if feature.isValid() else ""
 
 
-def _move_aside(project, cables, key):
-    """Move the record under ``key``, another cable's, to the key of the saved cable its FiberQ ID names; False,
-    with ``cables`` unchanged, when it keeps no FiberQ ID or that cable or its key cannot be had."""
-    from ..core.cable_links import OK, resolve_links
+def _move_aside(project, cables, key, detached, seen=None):
+    """Move the record under ``key``, another cable's, out of the way; False, with ``cables`` and ``detached``
+    unchanged, when it cannot be.
 
+    To the key of the saved cable its FiberQ ID names, the record under that
+    key moved aside first in the same way, each key once (``seen``); or, when
+    no cable holds its FiberQ ID, saved or not, into ``detached``, the
+    entry's part for the records of cables that are gone, under that ID
+    (core/link_entries.py), where the cable finds it if it comes back. Not
+    when it keeps no FiberQ ID, several cables or an unsaved one hold it,
+    ``detached`` already keeps a record under it, or the records want each
+    other's keys.
+    """
+    from ..core.cable_links import GONE, OK, resolve_links
+
+    seen = set() if seen is None else seen
+    if key in seen:
+        return False
+    seen.add(key)
     record = cables[key]
     value = record_uuid(record)
     pair = link_entries.key_pair(key)
     if not value or pair is None:
         return False
     resolution = resolve_links(project, {key: (value, pair[0], pair[1])})[key]
+    if resolution.status == GONE:
+        if any(uuid_text(kept) == value for kept in detached):
+            return False
+        detached[value] = cables.pop(key)
+        return True
     if resolution.status != OK or resolution.holder.fid < 0:
         return False
     layer = project.mapLayer(resolution.holder.layer_id)
@@ -302,7 +340,7 @@ def _move_aside(project, cables, key):
     if buffer is not None and buffer.isFeatureAdded(resolution.holder.fid):
         return False
     target = link_entries.cable_key(resolution.holder.layer_id, resolution.holder.fid)
-    if target == key or target in cables:
+    if target == key or (target in cables and not _move_aside(project, cables, target, detached, seen)):
         return False
     cables[target] = cables.pop(key)
     return True

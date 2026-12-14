@@ -1205,7 +1205,7 @@ class FiberQPlugin:
         ``new_fid`` of ``dst_layer`` (core/link_entries.py): its new pair once that is saved, and its FiberQ ID
         where the ID names the copy alone."""
         data = self._load_latent()
-        if not data.get("cables"):
+        if not data.get("cables") and not data.get(link_entries.DETACHED):
             return
         buffer = dst_layer.editBuffer()
         saved = new_fid >= 0 and (buffer is None or not buffer.isFeatureAdded(new_fid))

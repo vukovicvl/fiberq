@@ -1248,7 +1248,8 @@ class InterchangeBundleReader:
             QCoreApplication.translate('FiberQStore', "Pass-through elements"),
             expect="cables", project=self.project)
         cables = data.get("cables") if isinstance(data.get("cables"), dict) else {}
-        existing = ic.latent_records(data)
+        # A record set aside because its cable was gone is that cable's too (core/link_entries.py).
+        existing = link_entries.latent_elements(data)
         claimed = link_entries.latent_keys_by_uuid(data)
         storable = link_entries.storable_uuids(self.project, list(owners.values()))
         storable |= link_entries.storable_uuids(

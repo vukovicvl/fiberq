@@ -1227,7 +1227,11 @@ class InterchangeBundleWriter:
         keeps, and an element itself by its ``element_uuid``, when that
         identity is among the features exported, else by the pair, as
         before; one keeping an identity several exported features hold is
-        left out, as one whose pair names such a feature.
+        left out, as one whose pair names such a feature. A record set aside
+        because its cable is gone (:mod:`fiberq.core.link_entries`) has no
+        pair: its stops are written only under an exported cable holding its
+        cable's FiberQ ID, and are otherwise counted as references that did
+        not resolve.
         """
         raw = self.project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0]
         if not raw:
@@ -1237,7 +1241,7 @@ class InterchangeBundleWriter:
             self._unreadable_entries.append("pass-through elements")
             return 0, 0, set()
 
-        records = ic.latent_records(data)
+        records = link_entries.latent_elements(data)
         # A column a later 1.x version added to fq_path_stop rides in each stop's
         # "extra" (the importer put it there); it goes back as that column.
         extra_names = []
@@ -1261,10 +1265,14 @@ class InterchangeBundleWriter:
         written = unresolved = 0
         cables = set()
         exported = set(index.values())
-        stored_records = data.get("cables") if isinstance(data.get("cables"), dict) else {}
         for key, elements in records.items():
-            layer_id, _, fid = key.rpartition(":")
-            cable_uuid = self._stored_identity(link_entries.record_uuid(stored_records.get(key)), exported)
+            if link_entries.is_detached_key(key):
+                layer_id = fid = None
+                stored = link_entries.uuid_text(key[1])
+            else:
+                layer_id, _, fid = key.rpartition(":")
+                stored = link_entries.record_uuid(link_entries.latent_record(data, key))
+            cable_uuid = self._stored_identity(stored, exported)
             if cable_uuid is False:
                 continue
             if cable_uuid is None:

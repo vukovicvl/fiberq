@@ -30,6 +30,13 @@ FiberQ ID of its cable when exactly one record holds it, else under the
 cable's key, unless the record there holds another cable's FiberQ ID
 (:func:`latent_record_key`).
 
+**A record whose cable is gone** leaves the cables' keys for the entry's
+``detached`` part, ``{"<cable FiberQ ID>": record}``, once the key it was
+under names another cable (:func:`park_latent`): there it blocks no cable,
+and it is still found by its cable's FiberQ ID, so a cable that comes back
+with that ID finds its record, and the next heal puts it back under that
+cable's key. FiberQ 1.7.0 reads ``cables`` only.
+
 **The heal** (:func:`heal_entries`, run when the project is saved by
 :class:`fiberq.core.link_sync.LinkSync`, and by the keeping through Save all
 and auto-save in :mod:`fiberq.core.cable_links`). Each pair is read first,
@@ -46,7 +53,13 @@ and an element first on the layer its pair names:
   dialog's shape, with its ``cable_uuid``;
 * an ID no feature holds, or several do and the pair names none of them, an
   unsaved feature, and a feature number that is no whole number leave the
-  entry as it is. Nothing is guessed.
+  entry as it is. Nothing is guessed;
+* except a record keeping an ID no feature holds, saved or not, whose key
+  names a feature holding another FiberQ ID, or, after a save that numbered
+  the layer again, named no feature or such a feature before the save: it is
+  set aside as above, first, so that the cable now at its key can have it. A
+  key whose layer is not in the project, or whose feature holds no FiberQ ID,
+  keeps its record.
 
 An entry's own data source, for the near layers, is that of the layer its
 pair names, when that layer is in the project; otherwise every holder counts.
@@ -93,6 +106,8 @@ RECORD_UUID = "cable_uuid"
 ELEMENT_UUID = "element_uuid"
 #: The FiberQ ID of a listed cable or a candidate element, as the dialogs list them.
 LISTED_UUID = "fiberq_uuid"
+#: The part of the pass-through entry that keeps the records of cables that are gone, by their cable's FiberQ ID.
+DETACHED = "detached"
 
 #: What a feature number that is no whole number reads as.
 _REFUSED = object()
@@ -280,6 +295,55 @@ def _records(data) -> dict:
     return cables if isinstance(cables, dict) else {}
 
 
+def _detached(data) -> dict:
+    """The records of cables that are gone, ``{cable FiberQ ID: record}``, as stored (the module docstring)."""
+    found = data.get(DETACHED) if isinstance(data, dict) else None
+    return found if isinstance(found, dict) else {}
+
+
+def _all_records(data) -> list:
+    """Every record of the pass-through entry ``data``, under a cable's key or set aside, as stored."""
+    return list(_records(data).values()) + list(_detached(data).values())
+
+
+def detached_key(value) -> tuple:
+    """The key :func:`latent_keys_by_uuid` and :func:`latent_record_key` give the set-aside record stored under
+    ``value``, its cable's FiberQ ID: ``("detached", value)``, never a key of the entry's ``cables``."""
+    return (DETACHED, value)
+
+
+def is_detached_key(key) -> bool:
+    """True for a key :func:`detached_key` made."""
+    return isinstance(key, tuple) and len(key) == 2 and key[0] == DETACHED
+
+
+def latent_record(data, key):
+    """The record ``key`` names in the pass-through entry ``data``, as stored: one under a cable's key or one set
+    aside (:func:`detached_key`); None when there is none."""
+    if key is None:
+        return None
+    if is_detached_key(key):
+        return _detached(data).get(key[1])
+    return _records(data).get(key)
+
+
+def set_aside_elements(data) -> Dict[tuple, list]:
+    """``{key: [elements]}`` of the records set aside in the pass-through entry ``data``, each under
+    :func:`detached_key`, read as :func:`fiberq.core.interchange.latent_records` reads a record."""
+    detached = _detached(data)
+    if not detached:
+        return {}
+    return {detached_key(value): elements for value, elements in latent_records({"cables": detached}).items()}
+
+
+def latent_elements(data) -> Dict[object, list]:
+    """``{key: [elements]}`` of every record of the pass-through entry ``data``, read as
+    :func:`fiberq.core.interchange.latent_records` reads them, a set-aside record's under :func:`detached_key`."""
+    found = latent_records(data)
+    found.update(set_aside_elements(data))
+    return found
+
+
 def _elements(record) -> list:
     """The elements of a record of either shape, as stored (not copies)."""
     listed = record.get("elements") if isinstance(record, dict) else record
@@ -327,27 +391,33 @@ def relation_names(relations_data, cables) -> Dict[Tuple[str, int], str]:
     return names
 
 
-def latent_keys_by_uuid(data) -> Dict[str, str]:
-    """``{cable FiberQ ID: key}`` for every ID exactly one pass-through record keeps."""
+def latent_keys_by_uuid(data) -> Dict[str, object]:
+    """``{cable FiberQ ID: key}`` for every ID exactly one pass-through record keeps, a set-aside one
+    (:func:`detached_key`) included."""
     claims = {}
     for key, record in _records(data).items():
         value = record_uuid(record)
         if value:
             claims.setdefault(value, []).append(str(key))
+    for value in _detached(data):
+        if uuid_text(value):
+            claims.setdefault(uuid_text(value), []).append(detached_key(value))
     return {value: keys[0] for value, keys in claims.items() if len(keys) == 1}
 
 
-def latent_record_key(data, layer_id, fid, cable_uuid, by_uuid=None, held_at=None) -> Optional[str]:
+def latent_record_key(data, layer_id, fid, cable_uuid, by_uuid=None, held_at=None) -> Optional[object]:
     """The key of cable ``fid`` of ``layer_id``'s pass-through record, or None.
 
     The record keeping the cable's FiberQ ID ``cable_uuid``, when exactly one
-    does; else the record under the cable's own key, unless that record keeps
-    another cable's FiberQ ID. ``by_uuid`` is :func:`latent_keys_by_uuid`,
-    built once by a reader of many cables. ``held_at(layer_id, fid)``, when
-    given, tells the FiberQ ID the cable at a pair holds: a record keeping the
-    cable's ID under the key of another cable that holds it too, a copy of the
-    layer, say, is that cable's, as :func:`relation_names` gives a member to
-    the cable its pair names when several hold its ID.
+    does, a set-aside one included (:func:`detached_key`; read it through
+    :func:`latent_record`); else the record under the cable's own key, unless
+    that record keeps another cable's FiberQ ID. ``by_uuid`` is
+    :func:`latent_keys_by_uuid`, built once by a reader of many cables.
+    ``held_at(layer_id, fid)``, when given, tells the FiberQ ID the cable at a
+    pair holds: a record keeping the cable's ID under the key of another cable
+    that holds it too, a copy of the layer, say, is that cable's, as
+    :func:`relation_names` gives a member to the cable its pair names when
+    several hold its ID.
     """
     own = uuid_text(cable_uuid)
     if by_uuid is None:
@@ -355,6 +425,8 @@ def latent_record_key(data, layer_id, fid, cable_uuid, by_uuid=None, held_at=Non
     here = _pair(layer_id, fid)
     if own and own in by_uuid:
         claimed = by_uuid[own]
+        if is_detached_key(claimed):
+            return claimed
         there = key_pair(claimed)
         if held_at is None or there is None or there == here or uuid_text(held_at(*there)) != own:
             return claimed
@@ -419,6 +491,31 @@ def heal_relations(data, resolve_pair, resolve_uuid) -> bool:
     return changed
 
 
+def park_latent(data, dead) -> int:
+    """Set aside the pass-through records of ``data`` whose cable is gone while their key names another cable
+    (the module docstring); how many were set aside.
+
+    ``dead(layer_id, fid, value)`` is True when the record under the key of
+    cable ``fid`` of ``layer_id``, keeping the cable FiberQ ID ``value``, is
+    such a record. Each one leaves ``cables`` for ``detached``, under that ID.
+    A record whose ID ``detached`` already keeps stays where it is: two records
+    of one cable are not merged.
+    """
+    records = _records(data)
+    detached = _detached(data)
+    parked = 0
+    for key in list(records):
+        here = key_pair(key)
+        value = record_uuid(records[key])
+        if here is None or not value or any(uuid_text(kept) == value for kept in detached) or not dead(*here, value):
+            continue
+        detached[value] = records.pop(key)
+        parked += 1
+    if parked:
+        data[DETACHED] = detached
+    return parked
+
+
 def heal_latent(data, resolve_pair, resolve_uuid, resolve_element_pair, resolve_element_uuid,
                 notes=None) -> bool:
     """Heal every pass-through record and element of ``data`` in place; True when one changed.
@@ -427,11 +524,15 @@ def heal_latent(data, resolve_pair, resolve_uuid, resolve_element_pair, resolve_
     two for the elements. Each record's new key is worked out first, from its
     cable's FiberQ ID, and the records are moved after: a key two records want,
     or one whose record stays, keeps the records that wanted it where they
-    are. ``notes``, a :class:`collections.Counter`, counts them as ``kept``.
+    are. ``notes``, a :class:`collections.Counter`, counts them as ``kept``. A
+    set-aside record (:func:`park_latent`) whose cable's FiberQ ID names one
+    saved feature again, ``resolve_uuid(value, None, None)``, wants that
+    feature's key in the same way, and its elements are healed as any.
     """
     records = _records(data)
+    detached = _detached(data)
     changed = False
-    for record in records.values():
+    for record in _all_records(data):
         for element in _elements(record):
             changed |= _heal(element, ELEMENT_UUID, resolve_element_pair, resolve_element_uuid)
     targets, owners = {}, {}
@@ -452,6 +553,12 @@ def heal_latent(data, resolve_pair, resolve_uuid, resolve_element_pair, resolve_
         found = _settled(resolve_uuid(own, *here))
         if found is not None and not same_pair(found, here):
             targets[key] = cable_key(*found)
+    for value in detached:
+        address = detached_key(value)
+        targets[address] = address
+        found = _settled(resolve_uuid(uuid_text(value), None, None)) if uuid_text(value) else None
+        if found is not None:
+            targets[address] = cable_key(*found)
     kept = set()
     while True:
         claims = {}
@@ -475,8 +582,22 @@ def heal_latent(data, resolve_pair, resolve_uuid, resolve_element_pair, resolve_
             record = {"elements": latent_records({"cables": {key: record}}).get(str(key), []),
                       RECORD_UUID: owners[key]}
         rebuilt[target] = record
+    still = {}
+    for value, record in detached.items():
+        target = targets[detached_key(value)]
+        if is_detached_key(target):
+            still[value] = record
+            continue
+        if isinstance(record, list):
+            record = {"elements": latent_records({"cables": {"record": record}}).get("record", []),
+                      RECORD_UUID: uuid_text(value)}
+        rebuilt[target] = record
     records.clear()
     records.update(rebuilt)
+    if still:
+        data[DETACHED] = still
+    elif detached:
+        data.pop(DETACHED, None)
     return True
 
 
@@ -493,7 +614,7 @@ def rename_layers(relations_data, latent_data, renamed) -> bool:
                 member["layer_id"] = new
                 changed = True
     records = _records(latent_data)
-    for record in records.values():
+    for record in _all_records(latent_data):
         for element in _elements(record):
             new = renamed.get(uuid_text(element.get("layer_id")))
             if new:
@@ -594,7 +715,7 @@ def retarget_element(data, old_pair, new_pair, element_uuid, store=True) -> bool
     new = _settled(new_pair)
     value = uuid_text(element_uuid)
     changed = False
-    for record in _records(data).values():
+    for record in _all_records(data):
         for element in _elements(record):
             here = (element.get("layer_id"), element.get("fid"))
             own = uuid_text(element.get(ELEMENT_UUID))
@@ -734,6 +855,22 @@ class _Lookup:
         uuids = self.before.get(pair[0])
         return uuids.get(pair[1], "") if uuids is not None else ""
 
+    def dead(self, layer_id, fid, value) -> bool:
+        """The ``dead`` of :func:`park_latent`: no cable holds ``value``, saved or not, and the key's feature holds
+        another FiberQ ID; in a layer a save numbered again, the key named no feature before the save, or one
+        holding another FiberQ ID. False when the key's layer is not in the project, or its feature holds no
+        FiberQ ID."""
+        if not value or self.holders["cable"].get(value) or self.project.mapLayer(layer_id) is None:
+            return False
+        if layer_id in self.before:
+            uuids = self.before[layer_id]
+            if fid not in uuids:
+                return True
+            held = uuids[fid]
+        else:
+            held = self.at.get((layer_id, fid), "")
+        return bool(held) and held != value
+
     def _near(self, kind, value, layer_id) -> list:
         rules = self.rules[kind]
         own = rules.own_source(None, layer_id)
@@ -789,6 +926,10 @@ def _references(relations, latent) -> dict:
         cables.append((key_pair(key), record_uuid(record)))
         for element in _elements(record):
             elements.append((pair_of(element), element_uuid(element)))
+    for value, record in _detached(latent).items():
+        cables.append((None, uuid_text(value)))
+        for element in _elements(record):
+            elements.append((pair_of(element), element_uuid(element)))
     return {"cable": cables, "element": elements}
 
 
@@ -810,7 +951,7 @@ def heal_entries(project, before=None, renamed=None) -> bool:
         return False
     relations = _read(project, RELATIONS_KEY, "relations")
     latent = _read(project, LATENT_KEY, "cables")
-    if not _relations(relations) and not _records(latent):
+    if not _relations(relations) and not _records(latent) and not _detached(latent):
         return True
     renamed_now = rename_layers(relations, latent, renamed)
     lookup = _Lookup(project, before)
@@ -819,8 +960,13 @@ def heal_entries(project, before=None, renamed=None) -> bool:
     healed_relations = heal_relations(relations, lookup.fill("cable"), lookup.follow("cable")) if relations else False
     healed_latent = False
     if latent:
+        # First, so that the cable now at the key of a record set aside can have it.
+        parked = park_latent(latent, lookup.dead)
+        if parked:
+            logger.info(f"{parked} pass-through record(s) of cables that are gone were set aside under their "
+                        f"cable's FiberQ ID: the cables now at their keys can have records of their own")
         healed_latent = heal_latent(latent, lookup.fill("cable"), lookup.follow("cable"), lookup.fill("element"),
-                                    lookup.follow("element"), notes)
+                                    lookup.follow("element"), notes) or bool(parked)
     written = []
     if relations and (healed_relations or renamed_now):
         what = QCoreApplication.translate('FiberQStore', "Optical relations")
@@ -905,10 +1051,11 @@ def layers_named(project) -> set:
 
 
 __all__ = [
-    "ELEMENT_UUID", "LATENT_KEY", "LISTED_UUID", "MEMBER_UUID", "RECORD_UUID", "RELATIONS_KEY", "SCOPE",
-    "add_member_next_to", "cable_key", "cable_names", "element_matches", "element_uuid", "entries_changed",
-    "entries_naming", "heal_entries", "heal_latent", "heal_relations", "key_pair", "latent_keys_by_uuid",
-    "latent_record_key", "layers_named", "listed_cables", "member_matches", "member_names", "member_uuid", "pair_of",
-    "point_layers", "read_entries", "record_uuid", "relation_names", "rename_layers", "retarget_element", "same_pair",
-    "split_latent_record", "storable_uuids", "unwatch", "uuid_text", "watch",
+    "DETACHED", "ELEMENT_UUID", "LATENT_KEY", "LISTED_UUID", "MEMBER_UUID", "RECORD_UUID", "RELATIONS_KEY", "SCOPE",
+    "add_member_next_to", "cable_key", "cable_names", "detached_key", "element_matches", "element_uuid",
+    "entries_changed", "entries_naming", "heal_entries", "heal_latent", "heal_relations", "is_detached_key",
+    "key_pair", "latent_elements", "latent_keys_by_uuid", "latent_record", "latent_record_key", "layers_named",
+    "listed_cables", "member_matches", "member_names", "member_uuid", "pair_of", "park_latent", "point_layers",
+    "read_entries", "record_uuid", "relation_names", "rename_layers", "retarget_element", "same_pair",
+    "set_aside_elements", "split_latent_record", "storable_uuids", "unwatch", "uuid_text", "watch",
 ]

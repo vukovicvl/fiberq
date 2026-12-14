@@ -264,6 +264,75 @@ def test_records_that_cannot_all_take_their_key_stay_where_they_are():
     assert notes["kept"] == 1
 
 
+def test_a_record_whose_cable_is_gone_is_set_aside_and_still_found_by_its_cable_s_fiberq_id():
+    """C-2 is gone and C-3 is at its key now: C-2's record leaves the cables' keys for the entry's part for the
+    records of cables that are gone, under C-2's FiberQ ID, where a cable that comes back with that ID finds it,
+    and C-3 is shown its own record. A record keeping no ID, one whose ID that part keeps already, and one the rule
+    does not name stay where they are (new API: park_latent, detached_key, latent_record, latent_elements;
+    mutants: every record with an ID set aside, the set-aside records not read by their ID, and two records of one
+    ID merged)."""
+    rules = _rules()
+    gone = {"elements": [{"layer_id": "P", "fid": 2, "latent": True}], "cable_uuid": "u-2"}
+    again = {"elements": [], "cable_uuid": "u-8"}
+    data = {"cables": {"L:2": gone, "L:3": {"elements": [], "cable_uuid": "u-3"}, "L:4": {"elements": []},
+                       "L:5": again},
+            "detached": {"u-8": {"elements": [], "cable_uuid": "u-8"}}}
+    asked = []
+
+    def dead(layer_id, fid, value):
+        asked.append((layer_id, fid, value))
+        return value in ("u-2", "u-8")
+    assert rules.park_latent(data, dead) == 1
+    assert sorted(asked) == [("L", 2, "u-2"), ("L", 3, "u-3")]     # never for no ID, nor for an ID set aside
+    assert data["cables"] == {"L:3": {"elements": [], "cable_uuid": "u-3"}, "L:4": {"elements": []}, "L:5": again}
+    assert data["detached"] == {"u-8": {"elements": [], "cable_uuid": "u-8"}, "u-2": gone}
+    assert rules.latent_record_key(data, "L", 2, "u-3") == "L:3"     # C-3, at C-2's old key
+    assert rules.latent_record_key(data, "M", 7, "u-2") == rules.detached_key("u-2") == ("detached", "u-2")
+    assert rules.latent_record(data, rules.detached_key("u-2")) is gone
+    assert rules.latent_elements(data)[("detached", "u-2")] == [{"layer_id": "P", "fid": 2, "latent": True}]
+    assert rules.latent_keys_by_uuid(data) == {"u-2": ("detached", "u-2"), "u-3": "L:3"}    # u-8 twice: neither
+    assert rules.park_latent(data, lambda *args: False) == 0
+    assert rules.park_latent({"cables": {}}, dead) == 0
+
+
+def test_the_heal_puts_a_set_aside_record_back_under_the_key_of_the_cable_holding_its_id_again():
+    """The cable came back with the FiberQ ID of a record set aside: the heal puts the record under its key, its
+    elements healed as any. One that wants the key of a record that stays stays aside, counted; one whose ID no
+    saved feature holds stays aside; once all are back, the entry has no such part left (mutant: set-aside
+    records left out of the heal)."""
+    from collections import Counter
+
+    rules = _rules()
+    latent = {"cables": {"L:5": {"elements": [], "cable_uuid": "u-5"}},
+              "detached": {"u-2": {"elements": [{"layer_id": "P", "fid": 1, "latent": True}], "cable_uuid": "u-2"},
+                           "u-6": {"elements": [], "cable_uuid": "u-6"},
+                           "u-9": {"elements": [], "cable_uuid": "u-9"}}}
+    where = {"u-2": ("L", 7), "u-5": ("L", 5), "u-6": ("L", 5), "u-p1": ("P", 3)}
+    at = {("P", 1): "u-p1"}
+
+    def follow(value, _layer_id, _fid):
+        return where.get(value)
+
+    def fill(layer_id, fid):
+        return at.get((layer_id, fid))
+    notes = Counter()
+    assert rules.heal_latent(latent, _none, follow, fill, follow, notes)
+    assert latent == {"cables": {"L:5": {"elements": [], "cable_uuid": "u-5"},
+                                 "L:7": {"elements": [{"layer_id": "P", "fid": 3, "latent": True,
+                                                       "element_uuid": "u-p1"}], "cable_uuid": "u-2"}},
+                      "detached": {"u-6": {"elements": [], "cable_uuid": "u-6"},
+                                   "u-9": {"elements": [], "cable_uuid": "u-9"}}}
+    assert notes["kept"] == 1
+    where.update({"u-6": ("L", 6), "u-9": ("L", 9)})
+    assert rules.heal_latent(latent, _none, follow, fill, follow)
+    assert latent == {"cables": {"L:5": {"elements": [], "cable_uuid": "u-5"},
+                                 "L:6": {"elements": [], "cable_uuid": "u-6"},
+                                 "L:7": {"elements": [{"layer_id": "P", "fid": 3, "latent": True,
+                                                       "element_uuid": "u-p1"}], "cable_uuid": "u-2"},
+                                 "L:9": {"elements": [], "cable_uuid": "u-9"}}}
+    assert not rules.heal_latent(latent, _none, follow, fill, follow)
+
+
 def test_a_1_5_0_list_keeps_its_shape_unless_its_cable_moved():
     """A v1.5.0 bundle import stored a record as a list, ordered by m and all passed through: it stays a list where
     it stays, and takes the window's shape, with its cable's FiberQ ID, where it moves."""
@@ -310,6 +379,22 @@ def test_change_element_type_s_move_takes_the_element_s_marks_along():
     assert not rules.retarget_element(waiting, ("OTB", 4), None, "u-otb1", store=False)
     assert rules.retarget_element(waiting, ("OTB", 4), None, "u-otb1")
     assert waiting["cables"]["C:1"]["elements"] == [{"layer_id": "OTB", "fid": 4, "element_uuid": "u-otb1"}]
+
+
+def test_the_elements_of_a_record_set_aside_follow_a_layer_built_again_and_change_element_type():
+    """The elements of a record set aside because its cable is gone follow a layer built again under another id,
+    and an element Change element type moved, as the elements of the records under the cables' keys do (mutants:
+    the records set aside left out of each)."""
+    rules = _rules()
+    latent = {"cables": {"C:1": {"elements": [{"layer_id": "OLD", "fid": 5}]}},
+              "detached": {"u-2": {"elements": [{"layer_id": "OLD", "fid": 6}, {"layer_id": "OTB", "fid": 4}],
+                                   "cable_uuid": "u-2"}}}
+    assert rules.rename_layers({"relations": []}, latent, {"OLD": "NEW"})
+    assert rules.retarget_element(latent, ("OTB", 4), ("TB", 9), "u-otb1")
+    assert latent == {"cables": {"C:1": {"elements": [{"layer_id": "NEW", "fid": 5}]}},
+                      "detached": {"u-2": {"elements": [{"layer_id": "NEW", "fid": 6},
+                                                        {"layer_id": "TB", "fid": 9, "element_uuid": "u-otb1"}],
+                                           "cable_uuid": "u-2"}}}
 
 
 def test_a_cut_cable_s_new_part_joins_a_relation_next_to_the_part_it_was_cut_from():
@@ -777,6 +862,27 @@ def test_change_element_type_moves_the_element_s_pass_through_marks_with_it(hook
         {"layer_id": tb.id(), "fid": moved.id(), "naziv": "OTB 1", "latent": True, "element_uuid": "u-otb1"}]
 
 
+def test_change_element_type_moves_the_marks_kept_aside_for_a_cable_that_is_gone(hooked, tmp_path, monkeypatch):
+    """C-9 is gone and its record was kept aside, the entry's cables' keys empty: OTB 1, which C-9 passed through,
+    becomes a TB, and the record names the TB it is now (before, a pass-through entry with no record under a
+    cable's key was not read)."""
+    import fiberq.main_plugin as mp
+
+    path = tmp_path / "net.gpkg"
+    _cables(hooked, path, rows=(("C-1", "u-c1", 0.0),))
+    otb = _points(hooked, path, "OTB", [("OTB 1", "u-otb1", 50.0, 0.0)])
+    tb = _points(hooked, path, "TB", [])
+    _write_entries(hooked, latent={"cables": {}, "detached": {"u-c9": {"elements": [
+        {"layer_id": otb.id(), "fid": 1, "naziv": "OTB 1", "latent": True}], "cable_uuid": "u-c9"}}})
+    monkeypatch.setattr(mp, "_ensure_element_layer_with_style", lambda plug, name: tb)
+    mp.FiberQPlugin._change_element_type(_plugin(), otb, 1, tb.name())
+    (moved,) = [feature for feature in tb.getFeatures() if feature["fiberq_uuid"] == "u-otb1"]
+    assert otb.featureCount() == 0, "premise: the element moved"
+    assert _entries(hooked)[1] == {"cables": {}, "detached": {"u-c9": {"elements": [
+        {"layer_id": tb.id(), "fid": moved.id(), "naziv": "OTB 1", "latent": True, "element_uuid": "u-otb1"}],
+        "cable_uuid": "u-c9"}}}
+
+
 def test_a_project_save_never_points_an_entry_at_a_feature_that_is_not_saved(hooked, tmp_path):
     """C-2 was deleted and saved, and a cable holding its FiberQ ID was pasted and not saved yet: its feature
     number is temporary, so the member keeps its pair until that cable is saved."""
@@ -821,6 +927,229 @@ def test_the_editing_window_saves_the_cable_s_and_each_element_s_fiberq_id(hooke
     assert _entries(hooked)[1]["cables"] == {"%s:1" % cables.id(): {
         "elements": [{"layer_id": tb.id(), "fid": 1, "naziv": "TB 1", "latent": True, "element_uuid": "u-tb1"}],
         "cable_uuid": "u-c1"}}
+
+
+def _four_cables(project):
+    """Memory cables C-1 to C-4, features 1 to 4, and memory TB 1 to TB 4, one beside each cable."""
+    cables = _memory(project, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(100.0 * n), {"naziv": "C-%d" % n, "od": "", "do": "", "fiberq_uuid": "u-c%d" % n})
+                      for n in (1, 2, 3, 4)])
+    tb = _memory(project, "TB", "Point", POINT_FIELDS,
+                 [(_point(50.0, 100.0 * n + 1.0), {"naziv": "TB %d" % n, "fiberq_uuid": "u-tb%d" % n})
+                  for n in (1, 2, 3, 4)])
+    return cables, tb
+
+
+def _toggle_and_save(plugin, cables, naziv):
+    """Latent elements - editing of cable ``naziv``, opened as the list's Edit button opens it: the cable's own TB
+    toggled, then Save. True when the window saved."""
+    from qgis.PyQt.QtWidgets import QDialog
+
+    from fiberq.dialogs.latent_dialog import CablePitstopsDialog
+    feature = cables.getFeature(_fid_of(cables, naziv))
+    dialog = CablePitstopsDialog(plugin, cables, feature, {"layer_id": cables.id(), "fid": feature.id(),
+                                                           "fiberq_uuid": feature["fiberq_uuid"]},
+                                 plugin._load_latent())
+    (row,) = [row for row in range(dialog.tbl.rowCount())
+              if dialog.tbl.item(row, 1).text() == "TB " + naziv.split("-")[1]]
+    dialog._toggle_row(dialog.tbl.item(row, 2))
+    dialog._on_save()
+    return dialog.result() == QDialog.DialogCode.Accepted
+
+
+def _auto_save_on(monkeypatch, target):
+    """Auto save to GeoPackage switched on, ``target`` the project's GeoPackage: the memory layers move there."""
+    from fiberq.ui.routing_ui import RoutingUI
+
+    class _Button:
+        def blockSignals(self, _value):
+            return False
+
+        def setChecked(self, _value):
+            pass
+
+    core = _Iface()
+    core.action_auto_gpkg = _Button()
+    ui = RoutingUI.__new__(RoutingUI)
+    ui.core = core
+    ui._auto_gpkg_connected = False
+    monkeypatch.setattr(RoutingUI, "_project_gpkg_path", lambda self: str(target))
+    try:
+        ui._toggle_auto_gpkg(True)
+    finally:
+        from qgis.core import QgsProject
+        with contextlib.suppress(TypeError):
+            QgsProject.instance().layerWasAdded.disconnect(ui._on_layer_added_auto_gpkg)
+    return core.bar
+
+
+def _renumber(how, cables, tmp_path, monkeypatch):
+    """The memory cables numbered again from 1, as a move into a GeoPackage numbers them: by Save all, by Auto save
+    switched on, or outside FiberQ, by QGIS's writer and a new data source, as Make Permanent moves a layer."""
+    from qgis.core import QgsCoordinateTransformContext, QgsVectorFileWriter
+
+    from fiberq.core import export_manager
+    target = tmp_path / "saved.gpkg"
+    if how == "save_all":
+        monkeypatch.setattr(export_manager.QFileDialog, "getSaveFileName",
+                            staticmethod(lambda *args, **kwargs: (str(target), "")))
+        iface = _Iface()
+        export_manager.ExportManager(iface).save_all_layers_to_gpkg()
+        bar = iface.bar
+        assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    elif how == "auto_save":
+        bar = _auto_save_on(monkeypatch, target)
+        assert bar.successes == ["Autosave on GeoPackage."], (bar.successes, bar.warnings)
+    else:
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = "GPKG"
+        options.layerName = "Underground_cables"
+        written = QgsVectorFileWriter.writeAsVectorFormatV3(cables, str(target), QgsCoordinateTransformContext(),
+                                                            options)
+        assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+        cables.setDataSource("%s|layername=Underground_cables" % target, cables.name(), "ogr")
+    assert [_fid_of(cables, naziv) for naziv in ("C-1", "C-3", "C-4")] == [1, 2, 3], "premise: numbered again"
+
+
+def _delete_c2(how, plugin, cables, monkeypatch):
+    """C-2 deleted and saved: with QGIS's own tools, or with FiberQ's Delete selected."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    if how == "qgis":
+        assert cables.startEditing() and cables.deleteFeature(_fid_of(cables, "C-2"))
+        assert cables.commitChanges(), cables.commitErrors()
+    else:
+        monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args, **kwargs: None))
+        cables.selectByIds([_fid_of(cables, "C-2")])
+        plugin.delete_selected()
+    assert sorted(feature["naziv"] for feature in cables.getFeatures()) == ["C-1", "C-3", "C-4"], "premise: deleted"
+
+
+def _marks(cables, tb, n, latent):
+    """The record the editing window stores for cable C-``n`` with its TB marked ``latent``."""
+    return {"elements": [{"layer_id": tb.id(), "fid": n, "naziv": "TB %d" % n, "latent": latent,
+                          "element_uuid": "u-tb%d" % n}], "cable_uuid": "u-c%d" % n}
+
+
+@pytest.mark.parametrize("renumber, delete, order, between", [
+    (renumber, "fiberq" if (order == "c3_first") == between else "qgis", order, between)
+    for renumber in ("save_all", "auto_save", "qgis_move") for order in ("c3_first", "c4_first")
+    for between in (False, True)])
+def test_a_deleted_cable_s_marks_no_longer_block_the_cable_that_takes_its_number(
+        renumber, delete, order, between, hooked, tmp_path, monkeypatch):
+    """C-2, C-3 and C-4 each have their TB marked in the editing window. C-2 is deleted, with QGIS or with FiberQ's
+    Delete selected, and a move into a GeoPackage numbers the cables again: C-3 takes C-2's number and C-4 C-3's.
+    Then, with or without a Project > Save first, C-3's and C-4's windows, in either order, each change its mark
+    and Save, the project is saved, and C-3's window saves again. Every Save is taken; C-3 and C-4 each keep their
+    record under the key they have now, and C-2's record is kept aside under its FiberQ ID (before, the heal left
+    C-2's record under its key, which C-3 then held, and C-3's Save said that the elements of another cable could
+    not be moved, so nothing was saved; with C-4 first, C-4's Save said so too)."""
+    from fiberq.dialogs import latent_dialog
+    from fiberq.dialogs.latent_dialog import LatentElementsDialog
+
+    refused = []
+    monkeypatch.setattr(latent_dialog.QMessageBox, "warning", staticmethod(lambda *args: refused.append(args[2])))
+    cables, tb = _four_cables(hooked)
+    plugin = _plugin()
+    assert all(_toggle_and_save(plugin, cables, naziv) for naziv in ("C-2", "C-3", "C-4")), refused
+    _delete_c2(delete, plugin, cables, monkeypatch)
+    _renumber(renumber, cables, tmp_path, monkeypatch)
+    if between:
+        assert hooked.write(str(tmp_path / "net.qgs"))
+    first, second = ("C-3", "C-4") if order == "c3_first" else ("C-4", "C-3")
+    assert _toggle_and_save(plugin, cables, first), refused
+    assert _toggle_and_save(plugin, cables, second), refused
+    assert hooked.write(str(tmp_path / "net.qgs"))
+    assert _toggle_and_save(plugin, cables, "C-3"), refused
+    assert refused == []
+    assert _entries(hooked)[1] == {"cables": {"%s:2" % cables.id(): _marks(cables, tb, 3, True),
+                                              "%s:3" % cables.id(): _marks(cables, tb, 4, False)},
+                                   "detached": {"u-c2": _marks(cables, tb, 2, True)}}
+    listed = LatentElementsDialog(plugin)
+    assert {cables.getFeature(c["fid"])["naziv"]: (listed.tbl.item(row, 3).text(), listed.tbl.item(row, 4).text())
+            for row, c in enumerate(listed.cables)} == {"C-1": ("0", "0"), "C-3": ("1", "0"), "C-4": ("0", "1")}
+
+
+@pytest.mark.parametrize("then", ["project_save", "window"])
+def test_a_cable_that_comes_back_finds_the_marks_kept_aside_for_it(then, hooked, tmp_path, monkeypatch):
+    """C-2's record was kept aside: C-2 was deleted, and the cables were numbered again outside FiberQ. A cable
+    holding C-2's FiberQ ID comes back: the list shows it C-2's mark. The next Project > Save puts C-2's record
+    under its key again; or its editing window shows C-2's mark, which is changed and saved under its key. Either
+    way the part for records of cables that are gone is emptied (before, the record stayed under the key C-3
+    held, and C-2's ID found it there)."""
+    from fiberq.dialogs.latent_dialog import LatentElementsDialog
+
+    cables, tb = _four_cables(hooked)
+    plugin = _plugin()
+    assert _toggle_and_save(plugin, cables, "C-2")
+    _delete_c2("qgis", plugin, cables, monkeypatch)
+    _renumber("qgis_move", cables, tmp_path, monkeypatch)
+    assert hooked.write(str(tmp_path / "net.qgs"))
+    assert _entries(hooked)[1] == {"cables": {}, "detached": {"u-c2": _marks(cables, tb, 2, True)}}
+    assert cables.startEditing()
+    assert cables.addFeature(_feature(cables, _line(200.0), naziv="C-2", od="", do="", fiberq_uuid="u-c2"))
+    assert cables.commitChanges(), cables.commitErrors()
+    (back,) = [feature for feature in cables.getFeatures() if feature["naziv"] == "C-2"]
+    assert back["fiberq_uuid"] == "u-c2", "premise: the cable came back with C-2's FiberQ ID"
+    listed = LatentElementsDialog(plugin)
+    assert {cables.getFeature(c["fid"])["naziv"]: listed.tbl.item(row, 3).text()
+            for row, c in enumerate(listed.cables)} == {"C-1": "0", "C-2": "1", "C-3": "0", "C-4": "0"}
+    if then == "project_save":
+        assert hooked.write(str(tmp_path / "net.qgs"))
+    else:
+        assert _toggle_and_save(plugin, cables, "C-2")
+    assert _entries(hooked)[1] == {"cables": {"%s:%d" % (cables.id(), back.id()):
+                                              _marks(cables, tb, 2, then == "project_save")}}
+
+
+@pytest.mark.parametrize("held", ["set_aside_twice", "in_a_circle"])
+def test_the_window_saves_nothing_where_the_record_under_its_key_cannot_be_moved_aside(held, hooked, monkeypatch):
+    """The record under C-1's key is another cable's and cannot be moved aside: C-1's window says so and saves
+    nothing. A record of a cable that is gone, whose FiberQ ID a record set aside keeps already, is not merged
+    into it; and records that each want the key of the next one, back to the first, are not moved in a circle
+    (mutants: the record set aside written over, and the chain followed with no end)."""
+    from fiberq.dialogs import latent_dialog
+
+    refused = []
+    monkeypatch.setattr(latent_dialog.QMessageBox, "warning", staticmethod(lambda *args: refused.append(args[2])))
+    cables, _tb = _four_cables(hooked)
+    if held == "set_aside_twice":
+        stored = {"cables": {"%s:1" % cables.id(): {"elements": [], "cable_uuid": "u-gone"}},
+                  "detached": {"u-gone": {"elements": [{"layer_id": "P", "fid": 1}], "cable_uuid": "u-gone"}}}
+    else:       # C-2's record at C-1's key, C-3's at C-2's, and C-2's again at C-3's
+        stored = {"cables": {"%s:%d" % (cables.id(), fid): {"elements": [], "cable_uuid": value}
+                             for fid, value in ((1, "u-c2"), (2, "u-c3"), (3, "u-c2"))}}
+    _write_entries(hooked, latent=stored)
+    assert not _toggle_and_save(_plugin(), cables, "C-1")
+    assert refused == ["The elements of another cable are stored under this cable's feature number and could not "
+                       "be moved to their own cable, so nothing was saved."]
+    assert _entries(hooked)[1] == stored
+
+
+def test_a_record_of_a_cable_that_is_gone_stays_where_its_key_names_no_other_cable(hooked):
+    """No cable holds the FiberQ IDs the first three records keep. Only the record under the key of a cable
+    holding another FiberQ ID is kept aside; the record under the key of a cable that holds no FiberQ ID, and the
+    one under the key of a layer the project does not have, before a save that numbered that layer again or not,
+    stay where they are: nothing is guessed. The fourth record's cable is a paste not saved yet: it is not gone,
+    and its record stays too (mutants: a key whose cable holds no FiberQ ID taken as another cable's, a layer the
+    project does not have read from what the save held, and a cable not saved yet taken as gone)."""
+    from fiberq.core import link_entries
+
+    cables = _memory(hooked, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(100.0 * n), {"naziv": "C-%d" % n, "od": "", "do": "", "fiberq_uuid": value})
+                      for n, value in ((1, "u-c1"), (2, None), (3, "u-c3"))])
+    records = {"%s:1" % cables.id(): {"elements": [], "cable_uuid": "u-gone1"},
+               "%s:2" % cables.id(): {"elements": [], "cable_uuid": "u-gone2"},
+               "OTHER:5": {"elements": [], "cable_uuid": "u-gone3"},
+               "%s:3" % cables.id(): {"elements": [], "cable_uuid": "u-pasted"}}
+    _write_entries(hooked, latent={"cables": dict(records)})
+    assert cables.startEditing()
+    assert cables.addFeature(_feature(cables, _line(300.0), naziv="C-9", fiberq_uuid="u-pasted"))
+    assert link_entries.heal_entries(hooked, before={"OTHER": {1: "u-c9"}})
+    assert cables.rollBack()
+    kept = dict(records)
+    del kept["%s:1" % cables.id()]
+    assert _entries(hooked)[1] == {"cables": kept, "detached": {"u-gone1": records["%s:1" % cables.id()]}}
 
 
 def test_the_relations_window_follows_a_member_s_fiberq_id_and_stores_it(hooked, tmp_path):
@@ -908,6 +1237,54 @@ def test_the_bundle_leaves_out_a_member_and_a_path_stop_that_keep_a_shared_fiber
         assert _rows(path, "SELECT cable_uuid FROM fq_path_stop") == []
     finally:
         project.clear()
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["cable_gone", "cable_back"])
+def test_the_bundle_counts_the_stops_kept_aside_for_a_cable_that_is_gone_as_unresolved(held, qgis_app, tmp_path):
+    """C-2's record was kept aside under its FiberQ ID. With no cable holding that ID, its stop is left out and
+    counted among the references that did not resolve; with an exported cable holding it again, the stop is
+    written under that cable (before, the record was not read: its stop was neither written nor counted)."""
+    project, _cables, tb = _bundle_project(["u-c1", "u-c2"] if held else ["u-c1"])
+    try:
+        _write_entries(project, latent={"cables": {}, "detached": {"u-c2": {
+            "elements": [{"layer_id": tb.id(), "fid": 1, "naziv": "TB 1", "latent": True, "element_uuid": "u-tb1"}],
+            "cable_uuid": "u-c2"}}})
+        path = tmp_path / "out.gpkg"
+        result = _export(project, path)
+        unresolved = [warning for warning in result.warnings if "could not be resolved" in warning]
+        if held:
+            assert _rows(path, "SELECT cable_uuid, element_uuid FROM fq_path_stop") == [("u-c2", "u-tb1")]
+            assert unresolved == []
+        else:
+            assert _rows(path, "SELECT cable_uuid FROM fq_path_stop") == []
+            assert unresolved == ["1 reference(s) could not be resolved to a fiberq_uuid and were left out rather "
+                                  "than guessed at."]
+    finally:
+        project.clear()
+
+
+def test_an_import_takes_the_marks_kept_aside_for_a_cable_as_that_cable_s(qgis_app, tmp_path):
+    """C-1's record was kept aside, and C-1 is back with its FiberQ ID: a bundle carrying other marks for C-1 is
+    imported. The record kept aside is C-1's, which an import never writes over: the bundle's are not used, and
+    the import says so (before, the bundle's were stored under C-1's key beside it)."""
+    source, source_cables, source_tb = _bundle_project(["u-c1"])
+    target, _cables, tb = _bundle_project(["u-c1"])
+    aside = {"elements": [{"layer_id": tb.id(), "fid": 1, "naziv": "TB 1", "latent": False, "element_uuid": "u-tb1"}],
+             "cable_uuid": "u-c1"}
+    try:
+        _write_entries(source, latent={"cables": {"%s:1" % source_cables.id(): {"elements": [
+            {"layer_id": source_tb.id(), "fid": 1, "naziv": "TB 1", "latent": True, "element_uuid": "u-tb1"}],
+            "cable_uuid": "u-c1"}}})
+        path = tmp_path / "out.gpkg"
+        _export(source, path)
+        _write_entries(target, latent={"cables": {}, "detached": {"u-c1": aside}})
+        result = _import(target, path)
+        assert [warning for warning in result.warnings if "already had pass-through elements" in warning] == [
+            "1 cable(s) already had pass-through elements in this project; the bundle's for them were not used."]
+        assert _entries(target)[1] == {"cables": {}, "detached": {"u-c1": aside}}
+    finally:
+        source.clear()
+        target.clear()
 
 
 def test_an_import_stores_the_fiberq_ids_in_the_relations_and_pass_through_entries(qgis_app, tmp_path):
