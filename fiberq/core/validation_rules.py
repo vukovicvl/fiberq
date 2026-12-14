@@ -536,7 +536,9 @@ def _fk_rows(ctx, canonical):
         if not (layer_id_field and fid_field):
             continue
         uuid_field = fm.CABLE_REFERENCE_FIELD if fm.CABLE_REFERENCE_FIELD in names else ""
-        for feat in layer.getFeatures():
+        # Read whole first: the checks read the feature a row's pair names, in this layer when it names its own,
+        # and in an automatic transaction group whose layers edit, that read started this one over, endlessly.
+        for feat in list(layer.getFeatures()):
             raw_layer_id = feat.attribute(layer_id_field)
             raw_fid = feat.attribute(fid_field)
             raw_uuid = feat.attribute(uuid_field) if uuid_field else None
@@ -1207,7 +1209,9 @@ def _check_slack_totals(ctx):
         field = slack_total_field(layer)
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
         request.setSubsetOfAttributes([field], layer.fields())
-        for feat in layer.getFeatures(request):
+        # Read whole first: a finding reads its cable again, and in an automatic transaction group whose layers
+        # edit, that read started this one over, endlessly.
+        for feat in list(layer.getFeatures(request)):
             if (layer.id(), feat.id()) in shared:
                 continue  # B4's finding
             metres, loops = sums.get((layer.id(), feat.id()), (0.0, 0))

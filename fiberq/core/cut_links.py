@@ -662,7 +662,9 @@ def _move_rows(project, cable_layer, link_layer, parts, family, errors, undo, do
     starts = [_starts_at(part, family.original_start) for part in parts]
     links = {}
     writes, moved = {}, []
-    for row in rows_of_cable(link_layer, cable_layer, parts[0]):
+    # The rows are read whole first: link_uuid reads the project's FiberQ layers, this one included, and in an
+    # automatic transaction group a second read of a layer ends a read of it still open.
+    for row in list(rows_of_cable(link_layer, cable_layer, parts[0])):
         geometry = _in_cable_crs(row.geometry(), transform)
         target = nearest_part(geometry, parts)
         part = parts[target]

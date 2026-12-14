@@ -821,9 +821,10 @@ if MODE != "disabled":
 
 LINE = QgsGeometry.fromPolylineXY([QgsPointXY(X, Y), QgsPointXY(X + 200.0, Y), QgsPointXY(X + 400.0, Y)])
 METRES = ground_length(LINE, QgsVectorLayer("LineString?crs=EPSG:3857", "probe", "memory"), project=project)
+STORED = float(CFG.get("stored", 65.0))
 table("Underground_cables", "LineString", CABLE_FIELDS,
-      [(LINE, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": METRES, "slack_m": 65.0,
-               "total_len_m": METRES + 65.0, "fiberq_uuid": "u-c1"})])
+      [(LINE, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": METRES, "slack_m": STORED,
+               "total_len_m": METRES + STORED, "fiberq_uuid": "u-c1"})])
 cables = QgsVectorLayer("%s|layername=Underground_cables" % PATH, "Underground cables", "ogr")
 LINK = {"cable_layer_id": cables.id(), "cable_fid": 1, "cable_uuid": "u-c1"}
 table("Optical_slack", "Point", SLACK_FIELDS,
@@ -965,6 +966,7 @@ def on_disk():
                 'SELECT fiberq_uuid, cable_layer_id, cable_fid, cable_uuid FROM "Optical_slack"')},
             "breaks": {r[0]: [r[1], r[2]] for r in db.execute(
                 'SELECT fiberq_uuid, cable_fid, cable_uuid FROM "Fiber_break"')},
+            "distances": {r[0]: r[1] for r in db.execute('SELECT fiberq_uuid, distance_m FROM "Fiber_break"')},
             "poles": {r[0]: r[1] for r in db.execute('SELECT fiberq_uuid, naziv FROM "Poles"')}}
 
 
@@ -1141,6 +1143,24 @@ def test_a_buffered_save_that_keeps_editing_moves_once_and_loses_none_of_the_use
     assert result["disk"]["poles"]["p-50"] == "P-50 moved", output
     for table, (moved, kept) in _rows(result).items():
         assert result["disk"][table] in (moved, kept), table + "\n" + output
+
+
+@pytest.mark.parametrize("stored, totals", [(65.0, (40.0, 25.0)), (80.0, (55.0, 25.0))])
+def test_save_layer_edits_in_an_automatic_group_moves_every_loop_and_break_and_measures_again(
+        tmp_path, stored, totals):
+    """Save Layer Edits in an automatic transaction group (``autoTransaction`` on QGIS 3.22) keeps the layers
+    editing, then the user saves: both loops and the break along the new part follow it, the break on the part that
+    keeps C-1 is measured again from the cut, and each part's slack total is its own loops, 15 m typed beyond them
+    staying on the part that keeps C-1. Before, the pass's look at the project's FiberQ IDs for the first row going
+    to the new part ended its read of that layer: s-100 stayed on C-1, b-300 kept its 300 m, and the totals were
+    45 and 20 m, or 60 and 20 m."""
+    result, output = _drive(tmp_path, mode="auto", stop=False, then="save", stored=stored)
+    assert len(result["passes"]) == 1, output
+    assert _moved(result), output
+    assert result["disk"]["distances"]["b-300"] == pytest.approx(101.970, abs=1e-3), output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx(totals), output
 
 
 @pytest.mark.parametrize("mode", ["auto", "buffered"])

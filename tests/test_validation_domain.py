@@ -5,6 +5,9 @@ Geometry is in EPSG:3857 (metres) unless a test is specifically about a
 geographic CRS, so lengths in these fixtures are directly comparable to the
 stored values.
 """
+import os
+
+import pytest
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsFeature,
@@ -377,6 +380,107 @@ def test_d4_leaves_a_cable_whose_fiberq_id_another_cable_holds_to_b4(qgis_app):
     _loops(project, [(cables.id(), 1, "u-dup", 20.0, "s-1")])
     assert _d4(project) == [
         ("Underground cables", 3, D4_DIFFERS.format(field="slack_m", stored="5", count=0, expected="0"))]
+
+
+#: Validate on one GeoPackage in an automatic transaction group whose layers edit, in a child process: a check that
+#: never returns fails its test there and leaves the run going.
+GROUP_DRIVER = r'''
+import json
+import os
+import sys
+
+sys.path[:0] = [@@REPO@@]
+from qgis.core import (QgsApplication, QgsCoordinateTransformContext, QgsFeature, QgsGeometry, QgsPointXY,
+                       QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], False)
+APP.initQgis()
+PATH = os.path.join(os.getcwd(), "group.gpkg")
+
+
+def table(name, geometry, fields):
+    layer = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(PATH):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    assert QgsVectorFileWriter.writeAsVectorFormatV3(layer, PATH, QgsCoordinateTransformContext(), options)[0] == 0
+    return QgsVectorLayer("%s|layername=%s" % (PATH, name), name.replace("_", " "), "ogr")
+
+
+def add(layer, rows):
+    features = []
+    for xy, values in rows:
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(0, xy), QgsPointXY(100, xy)])
+                            if layer.name() == "Underground cables" else QgsGeometry.fromPointXY(QgsPointXY(*xy)))
+        for name, value in values.items():
+            feature.setAttribute(name, value)
+        features.append(feature)
+    assert layer.dataProvider().addFeatures(features)[0]
+
+
+link = "&field=cable_layer_id:string&field=cable_fid:integer&field=cable_uuid:string&field=fiberq_uuid:string"
+cables = table("Underground_cables", "LineString", "field=naziv:string&field=slack_m:double&field=fiberq_uuid:string")
+slack = table("Optical_slack", "Point", "field=duzina_m:double" + link)
+breaks = table("Fiber_break", "Point", "field=distance_m:double" + link)
+project = QgsProject.instance()
+if hasattr(project, "setTransactionMode"):
+    from qgis.core import Qgis
+    project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+else:
+    project.setAutoTransaction(True)
+project.addMapLayers([cables, slack, breaks])
+add(cables, [(100.0 * i, {"naziv": "C-%d" % i, "slack_m": 99.0 if i < 4 else 20.0, "fiberq_uuid": "u-c%d" % i})
+             for i in range(1, 5)])
+add(slack, [((50.0, 100.0 * i + 2), {"duzina_m": 20.0, "cable_layer_id": cables.id(), "cable_fid": i,
+                                     "cable_uuid": "u-c%d" % i, "fiberq_uuid": "s-%d" % i}) for i in range(1, 5)]
+    + [((10.0 * i, 900.0), {"duzina_m": 5.0, "cable_layer_id": cables.id(), "cable_fid": 998,
+                            "fiberq_uuid": "s-x%d" % i}) for i in (1, 2)])
+add(breaks, [((5.0, 1.0), {"cable_layer_id": breaks.id(), "cable_fid": 1, "fiberq_uuid": "b-self"})]
+    + [((10.0 * i, 1.0), {"cable_layer_id": cables.id(), "cable_fid": 999, "fiberq_uuid": "b-x%d" % i})
+       for i in (1, 2, 3)])
+assert cables.startEditing()
+from fiberq.core.validation_manager import run_validation
+from fiberq.core.validation_rules import RULES
+
+checked = run_validation(project, rules=[rule for rule in RULES if rule.id in ("B1", "B2", "B3", "D4")])
+print("RESULT " + json.dumps({
+    "editing": [layer.isEditable() for layer in (cables, slack, breaks)],
+    "issues": sorted([issue.rule_id, issue.layer_name, issue.feature_id] for issue in checked.issues),
+    "rule_errors": [str(error) for error in checked.rule_errors]}), flush=True)
+cables.rollBack()
+os._exit(0)
+'''
+
+
+def test_validate_reads_each_row_once_in_an_automatic_group_whose_layers_edit(tmp_path):
+    """Validate run while the layers of an automatic transaction group edit (``autoTransaction`` on QGIS 3.22):
+    D4 reports each of the three cables whose slack total its loop disagrees with, and B1 and B2 each slack loop
+    and fibre break naming no cable, a fibre break naming its own layer included. Before, on QGIS 3.40, 4.2 and
+    4.4, a D4 finding read its cable again inside D4's read of the cable layer, and B2 read the fibre break that
+    the break naming its own layer names inside its read of that layer: in such a group that read started the
+    layer's read over, and Validate never returned."""
+    import subprocess
+
+    from support.child import run_driver
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = tmp_path / "validate_in_group.py"
+    script.write_text(GROUP_DRIVER.replace("@@REPO@@", repr(repo)), encoding="utf-8")
+    try:
+        code, result, output = run_driver(tmp_path, script, timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("Validate did not return within 60 seconds")
+    assert code == 0 and result is not None, output
+    assert result["editing"] == [True, True, True], "premise: the group's layers edit\n" + output
+    assert result["rule_errors"] == [], output
+    expected = [["B1", "Optical slack", fid] for fid in (5, 6)]
+    expected += [["B2", "Fiber break", fid] for fid in (1, 2, 3, 4)]
+    expected += [["D4", "Underground cables", fid] for fid in (1, 2, 3)]
+    assert result["issues"] == sorted(expected), output
 
 
 # ---------------------------------------------------------------------------
