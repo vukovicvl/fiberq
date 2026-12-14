@@ -149,17 +149,23 @@ def _cable(layer, wkt, name, uuid):
 
 
 def _cables(project, tmp_path, storage, saved=()):
-    """The cable layer Kablovi_podzemni holding ``saved`` [(wkt, name, uuid)], in memory or in a GeoPackage."""
+    """The cable layer Kablovi_podzemni holding ``saved`` [(wkt, name, uuid)], in memory, in a GeoPackage or in a
+    shapefile, whose DBF keeps ten characters of a column's name: the shapefile has no ``fiberq_uuid`` column."""
     mem = QgsVectorLayer(CABLE_URI, "Kablovi_podzemni", "memory")
     assert mem.dataProvider().addFeatures([_cable(mem, *row) for row in saved])[0]
     layer = mem
-    if storage == "gpkg":
-        path = str(tmp_path / "cables.gpkg")
+    if storage in ("gpkg", "shapefile"):
         options = QgsVectorFileWriter.SaveVectorOptions()
-        options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+        if storage == "gpkg":
+            path = str(tmp_path / "cables.gpkg")
+            options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+            source = f"{path}|layername=Kablovi_podzemni"
+        else:
+            path = source = str(tmp_path / "cables.shp")
+            options.driverName = "ESRI Shapefile"
         written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
         assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
-        layer = QgsVectorLayer(f"{path}|layername=Kablovi_podzemni", "Kablovi_podzemni", "ogr")
+        layer = QgsVectorLayer(source, "Kablovi_podzemni", "ogr")
         assert layer.isValid()
     project.addMapLayer(layer)
     return layer
@@ -1203,6 +1209,66 @@ def test_fiberq_undo_and_redo_after_a_saved_cut_leave_both_parts(project, tmp_pa
     assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
     ids = [feature["fiberq_uuid"] for feature in cables.getFeatures() if feature["naziv"] == "C-new"]
     assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids
+
+
+def _added_with_no_id(project, tmp_path, undo):
+    """A shapefile cable layer with no ``fiberq_uuid`` column, holding the saved cable C-saved and the cable C, which
+    a placement tool adds and saves there and FiberQ Undo records (``add_and_save``, ``record_add``): (layer, C as
+    saved). Lay cable stops on a shapefile: a DBF keeps ten characters of a column's name, and it writes
+    ``broj_cevcica``."""
+    cables = _cables(project, tmp_path, "shapefile", [(STREET, "C-saved", "u-saved")])
+    assert cables.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    new = QgsFeature(cables.fields())
+    new.setGeometry(QgsGeometry.fromWkt(STREET))
+    new["naziv"] = "C-new"
+    errors = OperationErrors("test", None)
+    assert add_and_save(cables, [new], errors), errors.message()
+    undo.record_add(cables, new)
+    assert "fiberq_uuid" not in undo._undo_stack[-1].attributes, "premise: FiberQ Undo recorded no FiberQ ID"
+    return cables, QgsFeature(cables.getFeature(new.id()))
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+def test_fiberq_undo_removes_the_whole_cable_once_its_cut_is_taken_back_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, taken_back):
+    """On a shapefile with no FiberQ ID column the part Cut infrastructure adds has no FiberQ ID to look for. C is
+    added and recorded; Cut infrastructure cuts it, and FiberQ Undo refuses and keeps the operation, the cut being
+    unsaved. QGIS's Undo takes the cut back, or the user discards the session holding it: C is whole again under its
+    fid, and FiberQ Undo removes it and nothing else. FiberQ Undo refused again and dropped the operation: a cut
+    whose new part had no ID stood as long as the layer was in the project."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert len(_rows(cables)) == 3, "premise: the cut left the saved cable and two parts of C"
+    assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    if taken_back == "QGIS's Undo":
+        cables.undoStack().undo()
+    else:
+        assert cables.rollBack()
+    whole = cables.getFeature(added.id())
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: the cut was taken back"
+    assert whole.geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+def test_fiberq_undo_after_a_saved_cut_on_a_layer_with_no_id_column_leaves_both_parts(project, tmp_path, lay, cut):
+    """The same shapefile; C is cut and the user saves. FiberQ Undo removes nothing, says that Cut infrastructure has
+    cut the feature in two since, and drops the operation: the feature at C's fid is only the longer part."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the cut left the saved cable and two parts of C"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
 
 
 # ---------------------------------------------------------------------------

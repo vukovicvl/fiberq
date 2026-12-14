@@ -359,7 +359,7 @@ class InfrastructureCutTool(QgsMapTool):
         bind_carriers(layer, [new])
         undo = getattr(self.plugin, "undo_manager", None)
         if undo is not None:
-            undo.cut(layer.id(), current.id(), new_uuid)
+            undo.cut(layer.id(), current.id(), new_uuid, before=current.geometry())
         queued = False
         if not others and uuid_index >= 0:
             queued = self._queue(project, layer, current, keep, new, plan, remainder)
