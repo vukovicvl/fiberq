@@ -246,6 +246,9 @@ CRITICAL = {
         "_project_state",
         "_reader",
         "_release_held",
+        # v1.8.0, unclaimed: the commit of every layer a save may move, before
+        # the first one moves (Save all and export_planned_layers).
+        "_saved_first",
         "action_title",
         "ask_about_unused_tables",
         "auto_save_held",
@@ -1091,8 +1094,11 @@ def test_d_package_wide_silence_does_not_grow():
 #: of them (move_cuts, _write_plans, _write_jobs, and its edit command,
 #: _commanded), saves or ends its own sessions of transaction groups
 #: (_Sessions.save, _Sessions.end), and counts what each layer took
-#: (_counted_up). No R-row moved.
-HARDENED_FUNCTIONS = 299
+#: (_counted_up). No R-row moved. Then one, unclaimed (v1.8.0), in
+#: core/export_manager.py: the commit of every layer Save all or
+#: export_planned_layers may move, taken out of their loops so that it runs
+#: before the first move (_saved_first). No R-row moved.
+HARDENED_FUNCTIONS = 300
 HARDENED_FILES = 32
 
 

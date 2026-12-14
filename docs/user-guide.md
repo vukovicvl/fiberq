@@ -626,9 +626,12 @@ From FiberQ 1.8.0:
 - **Save all layers to GeoPackage** and **Auto save to GeoPackage** (section 2.2) can give a cable a
   new feature number. FiberQ then writes the cable's new layer and feature number into its loops and
   fibre breaks, and its FiberQ ID into an empty Cable FiberQ UUID when that ID belongs to that cable
-  alone. A slack or fibre break layer that the save itself could not save keeps the old numbers,
-  and the message bar names it. With Auto save, a slack or fibre break layer you are editing at that
-  moment takes the change into your editing session, to be saved with it.
+  alone. Each of them saves the layers it moves before it moves the first one, so a loop or fibre
+  break that you added or changed with QGIS's own tools, and had not saved, keeps naming the cable
+  its feature number named before the save, and that cable's slack total counts the loop. A slack
+  or fibre break layer that the save itself could not save keeps the old numbers, and the message
+  bar names it. With Auto save, a slack or fibre break layer you are editing at that moment takes
+  the change into your editing session, to be saved with it.
 - When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
   such a save keeps them naming their own cable, under the number the save gives it, and the
   message bar counts the loop; Validate project lists it under rule B3. A loop on a cable whose

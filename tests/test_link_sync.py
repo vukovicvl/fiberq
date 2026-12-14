@@ -40,6 +40,8 @@ CABLE_FIELDS = ("field=naziv:string&field=duzina_m:double&field=slack_m:double&f
 SLACK_FIELDS = ("field=tip:string&field=duzina_m:double&field=lokacija:string&field=strana:string"
                 "&field=cable_layer_id:string&field=cable_fid:integer&field=cable_uuid:string"
                 "&field=napomena:string&field=fiberq_uuid:string")
+BREAK_FIELDS = ("field=naziv:string&field=cable_layer_id:string&field=cable_fid:integer&field=distance_m:double"
+                "&field=cable_uuid:string&field=fiberq_uuid:string")
 
 #: The cables' lengths on the ground, in metres.
 C1, C2 = 120.52, 42.84
@@ -663,6 +665,100 @@ def test_save_all_retotals_a_loop_deleted_with_qgis_on_the_cable_it_named(
     three, four = _numbered(cables, "C-3"), _numbered(cables, "C-4")
     assert (three["slack_m"], three["total_len_m"]) == _figures((0.0, C1))
     assert (four["slack_m"], four["total_len_m"]) == _figures((99.0, C2 + 99.0))
+
+
+def _auto_save_on(monkeypatch, target):
+    """Auto save to GeoPackage ticked, ``target`` the project's GeoPackage: its memory layers move there."""
+    from fiberq.ui.routing_ui import RoutingUI
+
+    class _Button:
+        def blockSignals(self, _value):
+            return False
+
+        def setChecked(self, _value):
+            pass
+
+    core = _Iface()
+    core.action_auto_gpkg = _Button()
+    ui = RoutingUI.__new__(RoutingUI)
+    ui.core = core
+    ui._auto_gpkg_connected = False
+    monkeypatch.setattr(RoutingUI, "_project_gpkg_path", lambda self: str(target))
+    try:
+        ui._toggle_auto_gpkg(True)
+    finally:
+        with contextlib.suppress(TypeError):
+            QgsProject.instance().layerWasAdded.disconnect(ui._on_layer_added_auto_gpkg)
+    return core.bar
+
+
+def _references(layer):
+    """``{FiberQ ID: (cable layer id, cable fid, Cable FiberQ UUID)}`` of the rows of a slack or break layer."""
+    return {feature["fiberq_uuid"]: (feature["cable_layer_id"], feature["cable_fid"], feature["cable_uuid"])
+            for feature in layer.getFeatures()}
+
+
+def _b1_to_b3(project):
+    """Validate's rules B1, B2 and B3: ``[(rule, layer, fid, message)]``."""
+    from fiberq.core import validation_manager as vm
+    from fiberq.core import validation_rules as vr
+
+    result = vm.run_validation(project, rules=[rule for rule in vr.RULES if rule.id in ("B1", "B2", "B3")])
+    assert not result.rule_errors, result.rule_errors
+    return [(issue.rule_id, issue.layer_name, issue.feature_id, issue.message) for issue in result.issues]
+
+
+@pytest.mark.parametrize("path", ["save_all", "auto_save_on"])
+def test_save_all_saves_the_unsaved_loops_and_breaks_before_it_numbers_their_cables_again(
+        path, instance, hooked, tmp_path, monkeypatch):
+    """Memory 'Aerial cables' C-1 to C-4 with C-2 deleted: a save into a GeoPackage numbers C-3 (3) as 2 and C-4 as
+    3. The layer ids of 'Aerial cables' sort before those of 'Fiber break' and 'Optical slacks', and the project
+    lists its layers in that order. Saved: a 20 m loop and a break on C-3 and a 15 m loop on C-1, by both
+    references, the 15 m loop lying on C-3. Unsaved, as QGIS's own tools leave them: a 10 m loop and a break added
+    naming C-3 by its feature number alone, and the 15 m loop's cable feature number typed from C-1 to C-3, the
+    cable it lies on. Save all, or Auto save switched on, saves every layer before it moves any: each loop and
+    break names C-3 by its new number and its FiberQ ID, C-3 is re-totalled to 45 m and C-1 to 0 m, C-4 keeps 0 m,
+    nothing is reported and Validate finds nothing (before, the cables moved first, so the save gave the three
+    rows C-4's FiberQ ID, C-4 took the 25 m, C-3 kept 20 m, and the save warned of the conflict its own write
+    made)."""
+    cables = _memory(instance, "Aerial cables", "LineString", CABLE_FIELDS,
+                     [_cable("C-1", 0.0, 100.0, 15.0, "u-c1"), _cable("C-2", 200.0, 100.0, 0.0, "u-c2"),
+                      _cable("C-3", 400.0, C1, 20.0, "u-c3"), _cable("C-4", 600.0, C2, 0.0, "u-c4")])
+    assert cables.dataProvider().deleteFeatures([2])
+    slacks = _memory(instance, "Optical slacks", "Point", SLACK_FIELDS,
+                     [_loop(cables, 3, "u-c3", 20.0, "s-old", x=400.0),
+                      _loop(cables, 1, "u-c1", 15.0, "s-one", x=480.0)])
+    breaks = _memory(instance, "Fiber break", "Point", BREAK_FIELDS,
+                     [(_point(450.0), {"naziv": "Fiber break", "cable_layer_id": cables.id(), "cable_fid": 3,
+                                       "cable_uuid": "u-c3", "distance_m": 50.0, "fiberq_uuid": "b-old"})])
+    assert [layer.name() for layer in instance.mapLayers().values()][0] == "Aerial cables", "premise: moved first"
+    assert slacks.startEditing() and breaks.startEditing()
+    _add(slacks, _point(400.0 + C1), tip="Terminal", duzina_m=10.0, lokacija="Objekat", strana="do",
+         cable_layer_id=cables.id(), cable_fid=3, fiberq_uuid="s-new")
+    (one,) = [feature.id() for feature in slacks.getFeatures() if feature["fiberq_uuid"] == "s-one"]
+    _change(slacks, one, cable_fid=3)
+    _add(breaks, _point(460.0), naziv="Fiber break", cable_layer_id=cables.id(), cable_fid=3, distance_m=60.0,
+         fiberq_uuid="b-new")
+    target = tmp_path / "saved.gpkg"
+
+    if path == "save_all":
+        bar = _save_all(monkeypatch, target)
+        assert bar.successes == ["All layers saved to saved.gpkg."], (bar.successes, bar.warnings)
+    else:
+        bar = _auto_save_on(monkeypatch, target)
+        assert bar.successes == ["Autosave on GeoPackage."], (bar.successes, bar.warnings)
+
+    assert (_numbered(cables, "C-3").id(), _numbered(cables, "C-4").id()) == (2, 3), "premise: numbered again"
+    assert not slacks.isEditable() and not breaks.isEditable(), "premise: the edits were saved"
+    on_c3 = (cables.id(), 2, "u-c3")
+    assert _references(slacks) == {"s-old": on_c3, "s-new": on_c3, "s-one": on_c3}
+    assert _references(breaks) == {"b-old": on_c3, "b-new": on_c3}
+    one, three, four = (_numbered(cables, naziv) for naziv in ("C-1", "C-3", "C-4"))
+    assert (three["slack_m"], three["total_len_m"]) == _figures((45.0, C1 + 45.0))
+    assert (one["slack_m"], one["total_len_m"]) == _figures((0.0, 100.0))
+    assert (four["slack_m"], four["total_len_m"]) == _figures((0.0, C2))
+    assert bar.warnings == []
+    assert _b1_to_b3(instance) == []
 
 
 # ---------------------------------------------------------------------------

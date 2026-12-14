@@ -2578,14 +2578,17 @@ def test_saving_with_link_keeping_attached_does_not_crash_and_keeps_both_referen
         assert told == [] and _named(result) == [], output
 
 
-@pytest.mark.parametrize("mode", ["buffered", "plain"])
+@pytest.mark.parametrize("mode", ["buffered", "plain", "auto"])
 def test_save_all_keeps_a_conflict_row_on_the_cable_its_pair_names_and_counts_it(mode, tmp_path):
     """A loop whose cable_fid was set to C-2 while its Cable FiberQ UUID names C-1: edited with QGIS in a buffered
     transaction group, where nothing keeps the references at the save, or written outside FiberQ. Save all then
     numbers the memory cables again. The loop's pair still names C-2, under its new number, and its Cable FiberQ
     UUID still C-1: B3 names the conflict, and the save counts the row in its report (new API: before 1.8.0
     nothing kept the references through Save all; mutants: the stored ID taken first, which points the pair at
-    C-1, and, outside groups, link keeping run on the keeper's own save, which gives the loop C-2's ID)."""
+    C-1, and, outside groups, link keeping run on the keeper's own save, which gives the loop C-2's ID). In the
+    project mode of automatic transaction groups the layers are still memory layers, which join no group: that
+    case checks the branches that ask the project's mode only, not the keeping in a group's save (mutant: the
+    keeper's own save left alone in plain edit mode only, which gives the loop C-2's ID there)."""
     _grouped(mode)
     result, output = _run(tmp_path, "saveall_" + mode)
     (before,) = result["before"]
