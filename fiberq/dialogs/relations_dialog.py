@@ -224,15 +224,19 @@ class RelationsDialog(QDialog):
         # A member keeps its cable's FiberQ ID where the ID names that cable alone.
         storable = link_entries.storable_uuids(
             QgsProject.instance(), [(c.get("fiberq_uuid"), c["layer_id"], c["fid"]) for c in chosen])
+        # A cable is in the relation when a member names it as the column Relation shows it
+        # (core/link_entries.py): a copy holding the cable's FiberQ ID is not the cable.
+        named = {pair for pair in link_entries.member_targets(members, self.cables) if pair is not None}
         for c in chosen:
-            if any(link_entries.member_matches(m, c["layer_id"], c["fid"], c.get("fiberq_uuid")) for m in members):
+            here = link_entries.listed_pair(c)
+            if here in named:
                 continue
             member = {"layer_id": c["layer_id"], "fid": int(c["fid"])}
             value = link_entries.uuid_text(c.get("fiberq_uuid"))
             if (value, c["layer_id"], int(c["fid"])) in storable:
                 member["member_uuid"] = value
             rel.setdefault("cables", []).append(member)
-            members.append(member)
+            named.add(here)
         self.core._save_relations(self.data)
         self._refresh_cables_relation_column()
 
@@ -246,11 +250,12 @@ class RelationsDialog(QDialog):
         rows = {i.row() for i in self.tbl.selectedIndexes()}
         if not rows:
             return
-        # remove only from current relation: each member that names a selected cable, by its FiberQ ID first
-        chosen = [self.cables[row] for row in rows]
-        rel["cables"] = [m for m in rel.get("cables", [])
-                         if not any(link_entries.member_matches(m, c["layer_id"], c["fid"], c.get("fiberq_uuid"))
-                                    for c in chosen)]
+        # remove only from current relation: each member the column Relation shows on a selected cable
+        # (core/link_entries.py), so Remove on a copy holding a cable's FiberQ ID leaves the cable a member
+        chosen = {link_entries.listed_pair(self.cables[row]) for row in rows}
+        members = list(rel.get("cables", []))
+        named = link_entries.member_targets(members, self.cables)
+        rel["cables"] = [m for m, pair in zip(members, named) if pair is None or pair not in chosen]
         self.core._save_relations(self.data)
         self._refresh_cables_relation_column()
 

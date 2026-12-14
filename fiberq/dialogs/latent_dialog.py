@@ -7,6 +7,8 @@ tube is opened to splice a few fibres. The cable's order of elements is kept
 as listed, and a bundle carries it in its ``fq_path_stop`` table.
 """
 
+from collections import Counter
+
 from qgis.PyQt.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -228,9 +230,12 @@ class CablePitstopsDialog(QDialog):
         self._initial = {}
         self.elements = []
         self.tbl.setRowCount(len(cands))
+        # A stored element is the candidate holding its FiberQ ID when no other candidate holds it, else the one at
+        # its pair: a copy of the element, holding its FiberQ ID, is not the element (core/link_entries.py).
+        listed = Counter(uuid_text(it.get("fiberq_uuid")) for it in cands)
         for i, it in enumerate(cands, start=1):
-            # A stored element is the candidate holding its FiberQ ID, else the one at its pair.
-            before = by_uuid.get(uuid_text(it.get("fiberq_uuid")))
+            value = uuid_text(it.get("fiberq_uuid"))
+            before = by_uuid.get(value) if value and listed[value] == 1 else None
             if before is None:
                 before = by_element.get((it["layer_id"], int(it["fid"])))
                 before = before if before is not None and element_matches(before, it) else {}
@@ -380,7 +385,10 @@ def merged_record(saved, rows, initial):
         if key is not None:
             by_key.setdefault(key, row)
         if uuid_text(row.get("fiberq_uuid")):
-            by_uuid.setdefault(uuid_text(row.get("fiberq_uuid")), row)
+            by_uuid.setdefault(uuid_text(row.get("fiberq_uuid")), []).append(row)
+    # By FiberQ ID only where one row holds it: where a copy of the element holds it too, the row at the
+    # element's pair is the element's, as the editor showed it.
+    by_uuid = {value: held[0] for value, held in by_uuid.items() if len(held) == 1}
     changed = {key for key, row in by_key.items()
                if bool(row.get("latent")) != bool(initial.get(key, False))}
     merged, placed = [], set()

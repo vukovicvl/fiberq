@@ -1153,8 +1153,9 @@ def test_a_record_of_a_cable_that_is_gone_stays_where_its_key_names_no_other_cab
 
 
 def test_the_relations_window_follows_a_member_s_fiberq_id_and_stores_it(hooked, tmp_path):
-    """The member's pair names C-1 and its FiberQ ID C-2: the column Relation shows North on C-2, and C-1, added
-    to North, is a member of its own (before, North showed on C-1, and adding C-1 did nothing)."""
+    """The member's pair names C-1 and its FiberQ ID C-2: the column Relation shows North on C-2, C-1, added
+    to North, is a member of its own, and Remove on C-2 takes out the member that names C-2 (before, North
+    showed on C-1, and adding C-1 did nothing)."""
     from fiberq.dialogs.relations_dialog import RelationsDialog
 
     cables = _cables(hooked, tmp_path / "net.gpkg")
@@ -1166,6 +1167,138 @@ def test_the_relations_window_follows_a_member_s_fiberq_id_and_stores_it(hooked,
     dialog.tbl.selectRow(row)
     dialog._on_assign_to_relation()
     assert _members(hooked) == [stale, {"layer_id": cables.id(), "fid": 1, "member_uuid": "u-c1"}]
+    (row,) = [row for row, c in enumerate(dialog.cables) if c["fid"] == 2]
+    dialog.tbl.clearSelection()
+    dialog.tbl.selectRow(row)
+    dialog._on_remove_from_relation()
+    assert _members(hooked) == [{"layer_id": cables.id(), "fid": 1, "member_uuid": "u-c1"}]
+
+
+def _copy_layer(project, of, geometry, fields, rows, first):
+    """A memory layer named as ``of`` and holding ``rows``, as Preview Map adds a copy of a layer: its layer id
+    sorts before ``of``'s when ``first``, else after it, and the project lists layers as their ids sort."""
+    from qgis.core import QgsVectorLayer
+    for _attempt in range(64):
+        layer = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), of.name(), "memory")
+        if (layer.id() < of.id()) == first:
+            break
+    else:
+        raise AssertionError("premise: no layer id sorted as wanted")
+    assert layer.dataProvider().addFeatures([_feature(layer, geom, **attrs) for geom, attrs in rows])[0]
+    project.addMapLayer(layer)
+    return layer
+
+
+def _pasted(layer, geometry, **attrs):
+    """A feature added in ``layer``'s edit session and not saved: its pair, with the temporary feature number."""
+    assert layer.startEditing()
+    assert layer.addFeature(_feature(layer, geometry, **attrs))
+    (fid,) = [feature.id() for feature in layer.getFeatures() if feature.id() < 0]
+    return (layer.id(), fid)
+
+
+@pytest.mark.parametrize("copy", ["layer_first", "layer_last", "paste"])
+def test_remove_and_add_on_a_copy_s_row_leave_the_cable_in_its_relation(copy, hooked):
+    """C-3 is in North, and a copy of C-3 holds its FiberQ ID: a second layer of the same name, listed before or
+    after the cable's, or a paste not saved yet. The column Relation shows North on C-3 alone. Remove on the
+    copy's row leaves C-3 in North, and Add on it makes the copy a member of its own, by its pair, as FiberQ
+    1.7.0 did (new API: member_targets, listed_pair; before, Remove on the copy's row took C-3 out of North)."""
+    from fiberq.dialogs.relations_dialog import RelationsDialog
+
+    rows = [(_line(100.0 * n), {"naziv": "C-%d" % n, "od": "", "do": "", "fiberq_uuid": "u-c%d" % n})
+            for n in (1, 2, 3)]
+    cables = _memory(hooked, "Underground cables", "LineString", CABLE_FIELDS, rows)
+    member = {"layer_id": cables.id(), "fid": 3, "member_uuid": "u-c3"}
+    _write_entries(hooked, {"relations": [{"id": "r-1", "name": "North", "category": "Local", "cables": [member]}]})
+    if copy == "paste":
+        where = _pasted(cables, _line(300.0, x0=5.0), naziv="C-3", od="", do="", fiberq_uuid="u-c3")
+    else:
+        where = (_copy_layer(hooked, cables, "LineString", CABLE_FIELDS, rows, copy == "layer_first").id(), 3)
+
+    def window():
+        dialog = RelationsDialog(_plugin())
+        shown = {(c["layer_id"], c["fid"]): dialog.tbl.item(row, 2).text() for row, c in enumerate(dialog.cables)}
+        (row,) = [row for row, c in enumerate(dialog.cables) if (c["layer_id"], c["fid"]) == where]
+        dialog.tbl.selectRow(row)
+        return dialog, {pair: name for pair, name in shown.items() if name}
+    dialog, shown = window()
+    assert shown == {(cables.id(), 3): "North"}
+    dialog._on_remove_from_relation()
+    assert _members(hooked) == [member]
+    dialog, shown = window()
+    assert shown == {(cables.id(), 3): "North"}
+    dialog._on_assign_to_relation()
+    assert _members(hooked) == [member, {"layer_id": where[0], "fid": where[1]}]
+    assert window()[1] == {(cables.id(), 3): "North", where: "North"}
+    if copy == "paste":
+        assert cables.rollBack()
+
+
+def _editing(plugin, cables, naziv):
+    """Latent elements - editing of cable ``naziv``, as the list's Edit button opens it."""
+    from fiberq.dialogs.latent_dialog import CablePitstopsDialog
+    feature = cables.getFeature(_fid_of(cables, naziv))
+    return CablePitstopsDialog(plugin, cables, feature, {"layer_id": cables.id(), "fid": feature.id(),
+                                                         "fiberq_uuid": feature["fiberq_uuid"]}, plugin._load_latent())
+
+
+def _shown(dialog):
+    """``{(layer id, fid): YES or NO}``, each element as the editing window lists it."""
+    return {(element["layer_id"], int(element["fid"])): dialog.tbl.item(row, 2).text()
+            for row, element in enumerate(dialog.elements)}
+
+
+def _toggle(dialog, pair):
+    """The row of the element ``pair`` toggled in the editing window, then Save."""
+    row = [(element["layer_id"], int(element["fid"])) for element in dialog.elements].index(pair)
+    dialog._toggle_row(dialog.tbl.item(row, 2))
+    dialog._on_save()
+
+
+@pytest.mark.parametrize("flow", ["plain_save", "toggle"])
+@pytest.mark.parametrize("copy", ["layer_first", "layer_last", "paste"])
+def test_a_copy_of_a_marked_element_takes_none_of_its_mark(copy, flow, hooked, tmp_path):
+    """C-3 passes through TB 3, marked in C-3's editing window. A copy of TB 3 holds its FiberQ ID: a second
+    layer of the same name, listed before or after TB 3's, or a paste not saved yet. The window shows the mark on
+    TB 3 alone and keeps it there when it saves, unchanged, or with TB 3's mark taken off and put back. Once the
+    copy is gone, its layer removed or the paste saved, and the project saved, C-3 has one marked element, TB 3,
+    and the list counts 1 marked, as FiberQ 1.7.0 did (before, the window showed the copy marked too, and a Save
+    stored it so, with TB 3's FiberQ ID: the list then counted 2)."""
+    from fiberq.dialogs.latent_dialog import LatentElementsDialog
+
+    plugin = _plugin()
+    cables = _memory(hooked, "Underground cables", "LineString", CABLE_FIELDS,
+                     [(_line(0.0), {"naziv": "C-3", "od": "", "do": "", "fiberq_uuid": "u-c3"})])
+    rows = [(_point(50.0, 1.0), {"naziv": "TB 3", "fiberq_uuid": "u-tb3"})]
+    tb = _memory(hooked, "TB", "Point", POINT_FIELDS, rows)
+    own = (tb.id(), 1)
+    _toggle(_editing(plugin, cables, "C-3"), own)
+    if copy == "paste":
+        other = _pasted(tb, _point(52.0, 1.0), naziv="TB 3", fiberq_uuid="u-tb3")
+    else:
+        layer = _copy_layer(hooked, tb, "Point", POINT_FIELDS, rows, copy == "layer_first")
+        other = (layer.id(), 1)
+    dialog = _editing(plugin, cables, "C-3")
+    assert _shown(dialog) == {own: "YES", other: "NO"}
+    if flow == "plain_save":
+        dialog._on_save()
+    else:
+        for mark in ("NO", "YES"):
+            _toggle(dialog, own)
+            dialog = _editing(plugin, cables, "C-3")
+            assert _shown(dialog) == {own: mark, other: "NO"}
+    assert _shown(_editing(plugin, cables, "C-3")) == {own: "YES", other: "NO"}
+    if copy == "paste":
+        assert tb.commitChanges(), tb.commitErrors()
+        assert sorted(feature["fiberq_uuid"] == "u-tb3" for feature in tb.getFeatures()) == [False, True], (
+            "premise: the paste took a FiberQ ID of its own when it was saved")
+    else:
+        hooked.removeMapLayer(layer.id())
+    assert hooked.write(str(tmp_path / "net.qgs"))
+    (record,) = _entries(hooked)[1]["cables"].values()
+    assert [(element["layer_id"], element["fid"], element.get("element_uuid"))
+            for element in record["elements"] if element["latent"]] == [(tb.id(), 1, "u-tb3")]
+    assert LatentElementsDialog(plugin).tbl.item(0, 3).text() == "1"
 
 
 def _bundle_project(cable_uuids):

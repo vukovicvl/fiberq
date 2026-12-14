@@ -350,42 +350,68 @@ def _elements(record) -> list:
     return [element for element in listed if isinstance(element, dict)] if isinstance(listed, list) else []
 
 
-def relation_names(relations_data, cables) -> Dict[Tuple[str, int], str]:
-    """``{(layer id, fid): relation name}`` for the cables the relations list, each under its current pair.
+def listed_pair(cable) -> Optional[Tuple[str, int]]:
+    """The pair of a cable the dialogs list, ``{layer_id, fid, fiberq_uuid}``, as :func:`member_targets` gives
+    one, or None."""
+    found = _pair(cable.get("layer_id"), cable.get("fid")) if isinstance(cable, dict) else None
+    return None if found is _REFUSED else found
 
-    ``cables`` are the cables the dialogs list, ``{layer_id, fid, fiberq_uuid}``.
-    A member names the listed cable holding its FiberQ ID: the one its pair
-    names when several hold it, else the one. A member with no FiberQ ID, or
-    one no listed cable holds, or several hold and its pair names none of them,
-    keeps its stored pair, unless the cable listed there holds another FiberQ
-    ID: then it names none of them. A cable two relations list is named by the
-    later one, as before.
-    """
-    holders = {}
-    held = {}
+
+def _listed(cables) -> tuple:
+    """``(holders, held)`` of the cables the dialogs list: ``{FiberQ ID: [pairs of the cables holding it]}`` and
+    ``{pair: the FiberQ ID of the cable there}``."""
+    holders, held = {}, {}
     for cable in cables or ():
-        here = _pair(cable.get("layer_id"), cable.get("fid"))
-        if here is None or here is _REFUSED:
+        here = listed_pair(cable)
+        if here is None:
             continue
         value = uuid_text(cable.get(LISTED_UUID))
         held[here] = value
         if value:
             holders.setdefault(value, []).append(here)
+    return holders, held
+
+
+def _named_cable(member, holders, held):
+    """The pair of the listed cable ``member`` names, by the rule :func:`relation_names` gives, or None."""
+    stored = pair_of(member)
+    own = member_uuid(member)
+    found = holders.get(own, []) if own else []
+    if stored in found:
+        return stored
+    if len(found) == 1:
+        return found[0]
+    if own and stored is not None and held.get(stored):
+        return None     # its pair names a cable that holds another FiberQ ID
+    return stored
+
+
+def member_targets(members, cables) -> list:
+    """For each of ``members``, the pair of the cable it names among ``cables``, the cables the dialogs list,
+    by the rule of :func:`relation_names`, or None: the cable whose row shows the member's relation."""
+    holders, held = _listed(cables)
+    return [_named_cable(member, holders, held) if isinstance(member, dict) else None for member in members]
+
+
+def relation_names(relations_data, cables) -> Dict[Tuple[str, int], str]:
+    """``{(layer id, fid): relation name}`` for the cables the relations list, each under its current pair.
+
+    ``cables`` are the cables the dialogs list, ``{layer_id, fid, fiberq_uuid}``.
+    A member names the listed cable holding its FiberQ ID: the one its pair
+    names when several hold it, a copy of the cable, say, else the one. A
+    member with no FiberQ ID, or one no listed cable holds, or several hold and
+    its pair names none of them, keeps its stored pair, unless the cable listed
+    there holds another FiberQ ID: then it names none of them. A cable two
+    relations list is named by the later one, as before. The relations
+    window's Add and Remove read a member by the same rule
+    (:func:`member_targets`).
+    """
+    holders, held = _listed(cables)
     names = {}
     for relation in _relations(relations_data):
         name = relation.get("name", "")
         for member in _members(relation):
-            stored = pair_of(member)
-            own = member_uuid(member)
-            found = holders.get(own, []) if own else []
-            if stored in found:
-                key = stored
-            elif len(found) == 1:
-                key = found[0]
-            elif own and stored is not None and held.get(stored):
-                key = None      # its pair names a cable that holds another FiberQ ID
-            else:
-                key = stored
+            key = _named_cable(member, holders, held)
             if key is not None:
                 names[key] = name
     return names
@@ -1055,7 +1081,8 @@ __all__ = [
     "add_member_next_to", "cable_key", "cable_names", "detached_key", "element_matches", "element_uuid",
     "entries_changed", "entries_naming", "heal_entries", "heal_latent", "heal_relations", "is_detached_key",
     "key_pair", "latent_elements", "latent_keys_by_uuid", "latent_record", "latent_record_key", "layers_named",
-    "listed_cables", "member_matches", "member_names", "member_uuid", "pair_of", "park_latent", "point_layers",
+    "listed_cables", "listed_pair", "member_matches", "member_names", "member_targets", "member_uuid", "pair_of",
+    "park_latent", "point_layers",
     "read_entries", "record_uuid", "relation_names", "rename_layers", "retarget_element", "same_pair",
     "set_aside_elements", "split_latent_record", "storable_uuids", "unwatch", "uuid_text", "watch",
 ]
