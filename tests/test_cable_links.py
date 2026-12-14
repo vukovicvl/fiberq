@@ -853,6 +853,60 @@ def test_d4_counts_a_loop_toward_both_cables_its_id_and_pair_name_across_a_names
     assert _d4(instance) == []
 
 
+def _stored_totals(layer, totals):
+    """``{fid: slack_m}`` written straight through the provider, as a save made elsewhere leaves them."""
+    index = layer.fields().indexOf("slack_m")
+    assert layer.dataProvider().changeAttributeValues({fid: {index: metres} for fid, metres in totals.items()})
+
+
+def test_d4_leaves_alone_a_copy_of_the_cables_that_carries_their_totals(instance, tmp_path):
+    """A copy of the cables in another GeoPackage, as a backup or the Preview Map's, holds every FiberQ ID and
+    the totals the cables had when it was made, and no loop names it: D4 says nothing of it, while it still
+    reads the cables and their loops (mutants: a copy's cable judged when it is loop-less; no cable of another
+    data source asked for). In the parent the copy's C-1 was reported for its 20 m with no loop."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+    assert _recompute(cables, 1) == (20.0, [])
+    copy = _cables(instance, str(tmp_path / "copy.gpkg"))
+    _stored_totals(copy, {1: 20.0})
+    assert _d4(instance) == []
+    _stored_totals(cables, {1: 25.0})
+    assert _d4(instance) == [(cables.id(), 1, D4_DIFFERS.format(stored="25", count=1, expected="20"))]
+
+
+def test_d4_still_finds_a_loop_less_stale_cable_beside_a_copy_of_its_layer(instance, tmp_path):
+    """C-2 keeps 30 m of slack it no longer has a loop for, and a copy of the cables in another GeoPackage holds
+    every FiberQ ID and the same totals: D4 reports C-2, whose layer its loops name by its layer id, and not the
+    copy's C-2 (mutant: every loop-less cable whose ID another data source holds left alone, which misses C-2).
+    In the parent the copy's C-2 was reported too."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+    assert _recompute(cables, 1) == (20.0, [])
+    _stored_totals(cables, {2: 30.0})
+    copy = _cables(instance, str(tmp_path / "copy.gpkg"))
+    _stored_totals(copy, {1: 20.0, 2: 30.0})
+    assert _d4(instance) == [(cables.id(), 2, D4_DIFFERS.format(stored="30", count=0, expected="0"))]
+
+
+def test_d4_judges_a_second_network_whose_layer_has_the_same_name(instance, tmp_path):
+    """A second network in another GeoPackage under the same layer name, with FiberQ IDs of its own and no slack
+    layer of its own, so no loop names it: its cable N-1 keeps 15 m of slack with no loop, and D4 reports it, as
+    the parent did (a guard; mutant: a loop-less cable left alone whenever no loop names its layer, whoever holds
+    its ID)."""
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0))])
+    _open(instance, a, "Optical_slack", "Optical slack")
+    assert _recompute(cables, 1) == (20.0, [])
+    second = _cables(instance, str(tmp_path / "b.gpkg"), rows=(("N-1", "u-n1", 500.0), ("N-2", "u-n2", 600.0)))
+    _stored_totals(second, {1: 15.0})
+    assert _d4(instance) == [(second.id(), 1, D4_DIFFERS.format(stored="15", count=0, expected="0"))]
+
+
 # ---------------------------------------------------------------------------
 # The column, added when a project is opened
 # ---------------------------------------------------------------------------

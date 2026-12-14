@@ -1178,6 +1178,44 @@ def _slack_sums(index, slack_of):
     return sums
 
 
+def _copied_cable(index, layer, fid, slack_of, named) -> bool:
+    """True for a cable of a copy of the cables, such as the Preview Map's or a backup GeoPackage's, which D4
+    leaves alone: one that no loop counts toward (the caller asks only then), whose FiberQ ID a cable of another
+    data source holds, as a copy holds every ID of the cables it copies, and whose layer no loop of its slack
+    layers names by its layer id. ``named`` keeps that last answer for each layer, read once, and only for such a
+    cable: a project with no copy reads nothing more. A cable layer its loops name is judged whole, a loop-less
+    cable of it too."""
+    value = index.uuid_of(layer.id(), fid)
+    if not value:
+        return False
+    sources = index.rules.sources
+    own = sources.get(layer.id())
+    if all(sources.get(holder.layer_id) == own for holder in index.holders(value)):
+        return False
+    if layer.id() not in named:
+        named[layer.id()] = _names_layer(slack_of[layer.id()], layer.id())
+    return not named[layer.id()]
+
+
+def _names_layer(slack_layers, layer_id) -> bool:
+    """True when a loop of ``slack_layers`` names the cable layer ``layer_id`` by its layer id (the pair)."""
+    from qgis.core import QgsExpression, QgsFeatureRequest
+
+    from .cable_links import link_fields
+
+    for slack_layer in slack_layers:
+        field = link_fields(slack_layer).layer_id
+        if not field:
+            continue
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setFilterExpression("%s = %s" % (QgsExpression.quotedColumnRef(field),
+                                                 QgsExpression.quotedValue(layer_id)))
+        request.setSubsetOfAttributes([field], slack_layer.fields())
+        if any(str(feat.attribute(field)) == layer_id for feat in slack_layer.getFeatures(request)):
+            return True
+    return False
+
+
 def _check_slack_totals(ctx):
     """A cable's stored slack total should be the sum of the slack loops that name it.
 
@@ -1188,7 +1226,8 @@ def _check_slack_totals(ctx):
     cable layer with no slack layer, or with one the slack totals cannot sum,
     is skipped, and the run adds no layer and no column. A cable whose FiberQ
     ID another cable holds too is B4's finding, and a loop whose cable cannot
-    be named is B1's. Only a finding's cable is read with its geometry.
+    be named is B1's. A copy's cable is left alone (:func:`_copied_cable`).
+    Only a finding's cable is read with its geometry.
     """
     from qgis.core import NULL, QgsFeatureRequest
 
@@ -1209,6 +1248,7 @@ def _check_slack_totals(ctx):
     index = _cable_index(ctx)
     sums = _slack_sums(index, slack_of)
     shared = index.shared_cables()
+    named = {}
     for layer in cable_layers:
         field = slack_total_field(layer)
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
@@ -1218,6 +1258,8 @@ def _check_slack_totals(ctx):
         for feat in list(layer.getFeatures(request)):
             if (layer.id(), feat.id()) in shared:
                 continue  # B4's finding
+            if (layer.id(), feat.id()) not in sums and _copied_cable(index, layer, feat.id(), slack_of, named):
+                continue  # a copy's cable
             metres, loops = sums.get((layer.id(), feat.id()), (0.0, 0))
             raw = feat.attribute(field)
             stored = _as_number(raw, NULL)

@@ -341,6 +341,10 @@ D4 leaves alone what it cannot judge, and adds nothing to the project:
 - a cable whose FiberQ ID another cable holds too (B4), unless that other cable
   is a copy in a second data source under the same FiberQ name, as the Preview
   Map's database copy is;
+- a cable of a copy of the cables, such as the Preview Map's or a backup
+  GeoPackage's, which holds the totals the cables had when it was made: one no
+  loop counts toward, whose FiberQ ID a cable of another data source holds, in
+  a layer no loop names by its layer id;
 - a loop whose cable reference does not resolve (B1).
 
 **Typical causes:** a loop added, deleted, measured again or moved to another
