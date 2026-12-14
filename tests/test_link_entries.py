@@ -1216,14 +1216,16 @@ def test_the_relations_window_follows_a_member_s_fiberq_id_and_stores_it(hooked,
 
 def _copy_layer(project, of, geometry, fields, rows, first):
     """A memory layer named as ``of`` and holding ``rows``, as Preview Map adds a copy of a layer: its layer id
-    sorts before ``of``'s when ``first``, else after it, and the project lists layers as their ids sort."""
+    sorts before ``of``'s when ``first``, else after it, and the project lists layers as their ids sort.
+
+    QGIS makes a layer's id from the name the layer is made with and a random UUID, so a layer made with
+    ``of``'s name sorts on the wanted side of ``of`` only by chance: when ``of``'s UUID starts near 0 or f,
+    64 such layers in a row can miss. The copy is made as "0" or "z", whose ids sort before and after those of
+    the layers here, and then given ``of``'s name; its id stays as it was made."""
     from qgis.core import QgsVectorLayer
-    for _attempt in range(64):
-        layer = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), of.name(), "memory")
-        if (layer.id() < of.id()) == first:
-            break
-    else:
-        raise AssertionError("premise: no layer id sorted as wanted")
+    layer = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), "0" if first else "z", "memory")
+    layer.setName(of.name())
+    assert (layer.id() < of.id()) == first, ("premise: the copy's layer id sorts as wanted", layer.id(), of.id())
     assert layer.dataProvider().addFeatures([_feature(layer, geom, **attrs) for geom, attrs in rows])[0]
     project.addMapLayer(layer)
     return layer
