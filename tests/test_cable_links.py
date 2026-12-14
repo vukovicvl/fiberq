@@ -6,7 +6,8 @@ feature number, ``cable_layer_id`` and ``cable_fid``. Both are local to one proj
 digitised with QGIS and saved after the loop was placed on it, the new part of a QGIS Split, and a cable layer
 removed and added again all leave the pair naming a feature that is not there, and Validate's rule B1 reports the
 loop. From FiberQ 1.8.0 a loop and a break also keep the cable's FiberQ ID, in the column ``cable_uuid`` ("Cable
-FiberQ UUID") that a project open adds to GeoPackage and memory layers (``core/cable_links.py``). Place slack,
+FiberQ UUID") that a project open adds to file layers (GeoPackage, shapefile, GeoJSON and other files QGIS reads
+through OGR) and to memory layers, never to a database table (``core/cable_links.py``). Place slack,
 Generate and the fibre break tool write it where it names the cable alone; the save keeps a row's two references
 together (``core/link_sync.py``, a hook of the commit dispatcher); and the slack totals, Validate's B1-B3 and the
 bundle export and import follow the ID first. Validate's D4 counts the loops the slack totals count.
@@ -836,6 +837,46 @@ def test_no_column_is_added_to_a_database_table_at_the_open(project, tmp_path):
         assert cable_links.ensure_link_fields(project) == 0
     assert slack.fields().indexOf("cable_uuid") < 0 and "cable_uuid" not in _columns(a, "Optical_slack")
     assert lines == []
+
+
+@pytest.mark.parametrize("source", ["PG:dbname='network' host=localhost table=\"public\".\"optical_slack\" (geom)",
+                                    "/vsizip/{tmp}/network.zip/Optical_slack.gpkg|layername=Optical_slack"])
+def test_no_column_is_added_to_a_database_table_or_an_archive_read_through_ogr_at_the_open(source, project, tmp_path):
+    """OGR also reads tables in a database, such as PostgreSQL through "PG:", and files inside an archive: only a
+    file on this computer gets the column, so neither is altered at the open, and nothing is logged for them (new
+    API; mutant: any OGR layer altered). In the parent the open added the column to any OGR layer."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    slack = _open(project, a, "Optical_slack", "Optical slack")
+    assert slack.providerType() == "ogr"
+    slack.source = lambda: source.format(tmp=tmp_path)
+
+    with _warnings("fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+        assert cable_links.ensure_link_fields(project) == 0
+    assert slack.fields().indexOf("cable_uuid") < 0 and "cable_uuid" not in _columns(a, "Optical_slack")
+    assert lines == []
+
+
+def test_a_project_open_gives_a_slack_layer_in_a_shapefile_the_column(instance, tmp_path, monkeypatch):
+    """A file layer of any format OGR writes gets the column at the open, not a GeoPackage's alone: here a
+    shapefile, which keeps it in its file (mutant: GeoPackage files alone)."""
+    path = str(tmp_path / "slack.shp")
+    mem = QgsVectorLayer("Point?crs=EPSG:3857&field=tip:string&field=duzina_m:double", "slack", "memory")
+    assert mem.dataProvider().addFeatures([_feature(mem, _point(0.0), tip="Terminal", duzina_m=20.0)])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "ESRI Shapefile"
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+    slack = QgsVectorLayer(path, "Optical slack", "ogr")
+    assert slack.isValid()
+    instance.addMapLayer(slack)
+
+    _open_project(monkeypatch)
+    assert slack.fields().indexOf("cable_uuid") >= 0
+    again = QgsVectorLayer(path, "again", "ogr")
+    assert again.isValid() and again.fields().indexOf("cable_uuid") >= 0, "the file has no cable_uuid column"
 
 
 # ---------------------------------------------------------------------------

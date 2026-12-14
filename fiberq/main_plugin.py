@@ -2915,8 +2915,10 @@ class FiberQPlugin:
         prj = QgsProject.instance()
 
         # Standing step, at every open: the column a slack loop or fibre break
-        # keeps its cable's FiberQ ID in (core/cable_links.py), added to
-        # GeoPackage and memory layers only, and never to a layer being edited.
+        # keeps its cable's FiberQ ID in (core/cable_links.py), added to file
+        # layers (GeoPackage, shapefile, GeoJSON and other files QGIS reads
+        # through OGR) and to memory layers, never to a database table, and
+        # never to a layer being edited.
         # A refusal is one WARNING in the log, never a message: the layer then
         # names its cables by the pair alone, as before 1.8.0. So does a layer
         # with a column of that name the user made, which is left as it is.

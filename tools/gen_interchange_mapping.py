@@ -57,9 +57,10 @@ FIELD_NOTES = {
 #: The note an on-demand field gets in place of "created only when a feature
 #: needs it", where the plugin creates it at another moment.
 _CABLE_UUID_NOTE = (
-    "the cable's `fiberq_uuid`, stored from FiberQ 1.8.0: added when a project is opened (GeoPackage "
-    "and memory layers) and created on the layers FiberQ makes, so an older layer may not carry this "
-    "column; the export prefers it to `cable_layer_id` + `cable_fid`")
+    "the cable's `fiberq_uuid`, stored from FiberQ 1.8.0: added when a project is opened (on file "
+    "layers (GeoPackage, shapefile, GeoJSON and other files QGIS reads through OGR) and on memory "
+    "layers; never on a database table) and created on the layers FiberQ makes, so an older layer may "
+    "not carry this column; the export prefers it to `cable_layer_id` + `cable_fid`")
 ON_DEMAND_NOTES = {
     ("slack", "cable_uuid"): _CABLE_UUID_NOTE,
     ("fiber_break", "cable_uuid"): _CABLE_UUID_NOTE,

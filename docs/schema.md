@@ -169,7 +169,7 @@ Point. Canonical name `Optical slack`. FiberQ's slack tools create the layer as
 | lokacija | text | | Manhole→OKNO, Pole→Stub, Object→Objekat | Location |
 | cable_layer_id | text | | FK → cable layer | Cable layer ID |
 | cable_fid | int | | FK → cable feature | Cable feature ID |
-| cable_uuid | text | | FK → cable fiberq_uuid (added at open on GeoPackage and memory layers) | Cable FiberQ UUID |
+| cable_uuid | text | | FK → cable fiberq_uuid (added at open on file layers (GeoPackage, shapefile, GeoJSON and other files QGIS reads through OGR) and on memory layers; never on a database table) | Cable FiberQ UUID |
 | strana | text | | FROM→od, TO→do, MID SPAN→sredina | Side |
 | napomena | text | | | Note |
 | fiberq_uuid | text | | | FiberQ UUID |
@@ -276,8 +276,9 @@ Point. Legacy name `Prekid vlakna`.
 | vreme | text | | Time |
 | fiberq_uuid | text | | FiberQ UUID |
 
-`cable_uuid`, as in Optical slack: FK → cable fiberq_uuid (added at open on GeoPackage
-and memory layers).
+`cable_uuid`, as in Optical slack: FK → cable fiberq_uuid (added at open on file layers
+(GeoPackage, shapefile, GeoJSON and other files QGIS reads through OGR) and on memory layers;
+never on a database table).
 
 ## Colour catalogues
 

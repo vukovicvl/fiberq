@@ -378,9 +378,11 @@ ROUTE_FIELDS: List[FieldDefinition] = [
 
 # cable_uuid, on the slack and fibre break rosters, is the cable's FiberQ ID
 # (core/cable_links.py). It carries on_demand=True as branch_index does: the
-# project-open step adds the column to GeoPackage and memory layers and
-# FiberQ's own new layers are created with it, while make_city_project.py
-# skips it, so the benchmark dataset's content digest does not move.
+# project-open step adds the column to file layers (GeoPackage, shapefile,
+# GeoJSON and other files QGIS reads through OGR) and to memory layers, never
+# to a database table, and FiberQ's own new layers are created with it, while
+# make_city_project.py skips it, so the benchmark dataset's content digest
+# does not move.
 SLACK_FIELDS: List[FieldDefinition] = [
     FieldDefinition("tip", "Type", "text", ""),
     FieldDefinition("duzina_m", "Length", "double", 0.0, units="m"),

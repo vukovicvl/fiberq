@@ -7,8 +7,9 @@ feature) name their cable twice:
 * by the cable's layer and feature number, ``cable_layer_id`` and ``cable_fid``
   (the pair, ``kabl_layer_id`` and ``kabl_fid`` on a project from before 1.0);
 * by the cable's FiberQ ID, ``cable_uuid`` ("Cable FiberQ UUID"), a column the
-  project-open step adds to GeoPackage and memory layers and FiberQ's own new
-  layers carry (:func:`ensure_link_field`).
+  project-open step adds to file layers (GeoPackage, shapefile, GeoJSON and
+  other files QGIS reads through OGR) and to memory layers, never to a
+  database table, and FiberQ's own new layers carry (:func:`ensure_link_field`).
 
 The pair is local to one project and one edit session: a layer removed and
 added again, Save all, and a cable saved from an edit buffer give the cable
@@ -138,10 +139,11 @@ Foundation, either version 3 of the License, or (at your option) any later
 version.
 """
 
+import os
 from collections import Counter, namedtuple
 from contextlib import contextmanager
 
-from qgis.core import QgsExpression, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsWkbTypes
+from qgis.core import QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry, QgsVectorLayer, QgsWkbTypes
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
@@ -431,18 +433,35 @@ def link_fields(layer) -> LinkFields:
     return LinkFields(CABLE_UUID_FIELD if own else "", layer_id, fid)
 
 
+def _source_file(layer) -> str:
+    """The file on this computer that the OGR layer ``layer`` reads, or '': a database OGR reads ('PG:...'), a web
+    service or a file inside an archive is none."""
+    path = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("path") or ""
+    return path if os.path.isfile(path) else ""
+
+
+def _alterable_at_open(layer) -> bool:
+    """True for the layers the open may add the ``cable_uuid`` column to: a memory layer, and an OGR layer that
+    reads a file on this computer (a GeoPackage, a shapefile, a GeoJSON file, ...)."""
+    if layer.providerType() == "memory":
+        return True
+    return layer.providerType() == "ogr" and bool(_source_file(layer))
+
+
 def ensure_link_field(layer) -> bool:
     """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
-    Only on a file or a memory layer: a database table is never altered when a
-    project is opened. Straight to the provider, as
+    Only on a memory layer or a file layer, one OGR reads from a file on this
+    computer (:func:`_alterable_at_open`): a database table, read through OGR
+    or another provider, is never altered when a project is opened, and
+    nothing is logged for it. Straight to the provider, as
     :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
     session is started or committed, and marked as FiberQ's. A layer being
     edited is left for the next open: a column added there would join the
-    user's open session. Each refusal is one WARNING in the log, never a
-    message: the layer keeps naming its cables by the pair alone. A column of
-    that name the user made (:func:`owns_link_column`) is left as it is, with
-    no alias.
+    user's open session. Each other refusal is one WARNING in the log, never
+    a message: the layer keeps naming its cables by the pair alone. A column
+    of that name the user made (:func:`owns_link_column`) is left as it is,
+    with no alias.
     """
     if not isinstance(layer, QgsVectorLayer):
         return False
@@ -451,7 +470,7 @@ def ensure_link_field(layer) -> bool:
         if provider is None:
             return False
         if provider.fields().indexOf(CABLE_UUID_FIELD) < 0:
-            if layer.providerType() not in ("ogr", "memory"):
+            if not _alterable_at_open(layer):
                 return False
             if layer.editBuffer() is not None:
                 logger.warning(f"'{layer.name()}' is being edited, so its {CABLE_UUID_FIELD} column is added "
