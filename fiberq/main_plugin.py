@@ -2918,7 +2918,8 @@ class FiberQPlugin:
         # keeps its cable's FiberQ ID in (core/cable_links.py), added to file
         # layers (GeoPackage, shapefile, GeoJSON and other files QGIS reads
         # through OGR) and to memory layers, never to a database table, and
-        # never to a layer being edited.
+        # never to a layer being edited or in a file another program has
+        # locked.
         # A refusal is one WARNING in the log, never a message: the layer then
         # names its cables by the pair alone, as before 1.8.0. So does a layer
         # with a column of that name the user made, which is left as it is.

@@ -140,8 +140,10 @@ version.
 """
 
 import os
+import sqlite3
 from collections import Counter, namedtuple
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from urllib.parse import quote
 
 from qgis.core import QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry, QgsVectorLayer, QgsWkbTypes
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
@@ -448,7 +450,27 @@ def _alterable_at_open(layer) -> bool:
     return layer.providerType() == "ogr" and bool(_source_file(layer))
 
 
-def ensure_link_field(layer) -> bool:
+def _file_locked(path, asked) -> bool:
+    """True when another program holds the SQLite file ``path`` (a GeoPackage) locked, so that a column added
+    now would wait for it: OGR waits some seconds and fails. Asked without waiting, once per file (``asked``
+    keeps the answers by the file's real path), by taking the lock the column needs and giving it back at once:
+    an exclusive one, which a program reading the file in a transaction of its own holds up too, as one writing
+    to it does (in a file in WAL mode, a writer alone)."""
+    real = os.path.realpath(path)
+    if real not in asked:
+        asked[real] = False
+        try:
+            with closing(sqlite3.connect("file:%s?mode=rw" % quote(real), uri=True, timeout=0,
+                                         isolation_level=None)) as db:
+                db.execute("BEGIN EXCLUSIVE")
+                db.execute("ROLLBACK")
+        except sqlite3.Error as exc:
+            # Another refusal, a read-only file say, is the column's to report.
+            asked[real] = isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
+    return asked[real]
+
+
+def ensure_link_field(layer, asked=None) -> bool:
     """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
     Only on a memory layer or a file layer, one OGR reads from a file on this
@@ -458,10 +480,12 @@ def ensure_link_field(layer) -> bool:
     :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
     session is started or committed, and marked as FiberQ's. A layer being
     edited is left for the next open: a column added there would join the
-    user's open session. Each other refusal is one WARNING in the log, never
-    a message: the layer keeps naming its cables by the pair alone. A column
-    of that name the user made (:func:`owns_link_column`) is left as it is,
-    with no alias.
+    user's open session. So is a layer in a GeoPackage or SQLite file that
+    another program has locked (:func:`_file_locked`; ``asked`` keeps the
+    answer for each file across the layers of one open). Each other
+    refusal is one WARNING in the log, never a message: the layer keeps
+    naming its cables by the pair alone. A column of that name the user made
+    (:func:`owns_link_column`) is left as it is, with no alias.
     """
     if not isinstance(layer, QgsVectorLayer):
         return False
@@ -475,6 +499,11 @@ def ensure_link_field(layer) -> bool:
             if layer.editBuffer() is not None:
                 logger.warning(f"'{layer.name()}' is being edited, so its {CABLE_UUID_FIELD} column is added "
                                f"when the project is next opened")
+                return False
+            path = _source_file(layer) if provider.storageType() in ("GPKG", "SQLite") else ""
+            if path and _file_locked(path, asked if asked is not None else {}):
+                logger.warning(f"'{layer.name()}' is in a file another program has locked, so its "
+                               f"{CABLE_UUID_FIELD} column is added when the project is next opened")
                 return False
             log_only = OperationErrors(f"Adding the {CABLE_UUID_FIELD} column")
             if not add_columns(layer, [new_field(CABLE_UUID_FIELD, FieldType.String)], log_only):
@@ -497,9 +526,11 @@ def ensure_link_field(layer) -> bool:
 
 def ensure_link_fields(project) -> int:
     """:func:`ensure_link_field` for every slack and fibre break layer of ``project``; how many have FiberQ's
-    column. Run at each project open, so whose column each layer has is judged again first."""
+    column. Run at each project open, so whose column each layer has is judged again first, and whether a file is
+    locked is asked once."""
     forget_link_columns(opened=True)
-    return sum(1 for layer in link_layers(project) if ensure_link_field(layer))
+    asked = {}
+    return sum(1 for layer in link_layers(project) if ensure_link_field(layer, asked))
 
 
 # --- which cable a row names -----------------------------------------------

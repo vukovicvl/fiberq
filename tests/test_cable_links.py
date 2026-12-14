@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 
 import pytest
 from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
@@ -877,6 +878,84 @@ def test_a_project_open_gives_a_slack_layer_in_a_shapefile_the_column(instance, 
     assert slack.fields().indexOf("cable_uuid") >= 0
     again = QgsVectorLayer(path, "again", "ogr")
     assert again.isValid() and again.fields().indexOf("cable_uuid") >= 0, "the file has no cable_uuid column"
+
+
+#: What another program does with the GeoPackage while the project opens: SQLite statements on a connection of its
+#: own, the transaction they start kept open. A reader holds up a column added only while the file is in
+#: rollback-journal mode, as QGIS 3.40, 4.2 and 4.4 leave a GeoPackage they have only read; QGIS 3.22 puts it in WAL
+#: mode as it opens a layer of it, and there a writer alone holds the column up.
+LOCKS = {"writing": ("BEGIN IMMEDIATE",), "reading": ("BEGIN", "SELECT count(*) FROM Optical_slack")}
+
+
+@pytest.mark.parametrize("doing", sorted(LOCKS))
+def test_a_geopackage_another_program_has_locked_does_not_hold_up_the_open(instance, tmp_path, monkeypatch, doing):
+    """Another program has the GeoPackage locked at the open, writing to it or reading it in a transaction of its
+    own: the open asks the file once, without waiting, leaves its slack and fibre break layers without the column
+    and names each in a WARNING in the log, no message, and is done in well under a second; the next open, with
+    the lock given back, adds the column (new API; mutants: the file not asked, asked with a wait, asked for each
+    layer, asked for a writer's lock alone). A reader of a file in WAL mode holds nothing up: the open adds the
+    column at once. In the parent the open waited on the lock, seconds for each layer, and then went on without
+    the column."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    _cables(instance, a)
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    _table(a, "Fiber_break", "Point", OLD_BREAK_FIELDS, [])
+    layers = [_open(instance, a, "Optical_slack", "Optical slack"), _open(instance, a, "Fiber_break", "Fiber break")]
+
+    other = sqlite3.connect(a, timeout=0, isolation_level=None)
+    locked = doing == "writing" or other.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+    for sql in LOCKS[doing]:
+        other.execute(sql).fetchall()
+    asked = []
+    connect = sqlite3.connect
+    try:
+        with monkeypatch.context() as patch, _warnings("fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: asked.append(args[0]) or connect(*args, **kwargs))
+            started = time.perf_counter()
+            added = cable_links.ensure_link_fields(instance)
+            took = time.perf_counter() - started
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    assert took < 1.0, "the open waited %.1f s on the lock" % took
+    assert len(asked) == 1, asked
+    if not locked:
+        assert added == 2 and not [line for line in lines if "locked" in line], lines
+        assert "cable_uuid" in _columns(a, "Optical_slack") and "cable_uuid" in _columns(a, "Fiber_break")
+        return
+    assert added == 0 and [layer.fields().indexOf("cable_uuid") for layer in layers] == [-1, -1]
+    about = [line for line in lines if "cable_uuid" in line]
+    assert len(about) == 2 and all("next opened" in line for line in about), lines
+
+    pushed = _open_project(monkeypatch)
+    assert not [text for _method, text in pushed if "cable_uuid" in text], pushed
+    assert all(layer.fields().indexOf("cable_uuid") >= 0 for layer in layers)
+    assert "cable_uuid" in _columns(a, "Optical_slack") and "cable_uuid" in _columns(a, "Fiber_break")
+
+
+def test_a_geopackage_refused_for_another_reason_than_a_lock_gets_the_column_as_before(
+        instance, tmp_path, monkeypatch):
+    """SQLite refuses the open's question for another reason than a lock, as for a read-only file ("attempt to
+    write a readonly database", injected: the write bit does not stop root): the open adds the column as it did
+    before it asked, and says nothing of a lock (mutant: every refusal taken for a lock)."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    _cables(instance, a)
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+
+    def refused(*_args, **_kwargs):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    with monkeypatch.context() as patch, _warnings("fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+        patch.setattr(sqlite3, "connect", refused)
+        added = cable_links.ensure_link_fields(instance)
+    assert added == 1 and slack.fields().indexOf("cable_uuid") >= 0
+    assert not [line for line in lines if "locked" in line], lines
+    assert "cable_uuid" in _columns(a, "Optical_slack")
 
 
 # ---------------------------------------------------------------------------

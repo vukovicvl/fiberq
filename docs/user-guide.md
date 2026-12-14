@@ -596,9 +596,9 @@ From FiberQ 1.8.0:
 - A slack loop, like a fibre break, also keeps its cable's FiberQ ID, in the column **Cable FiberQ
   UUID**, when that ID belongs to that cable alone. Opening a project adds the column to the slack
   and fibre break layers kept in a GeoPackage or another file, or in temporary layers; a layer that
-  is being edited then gets it at the next open. A layer in a database such as PostgreSQL, or one
-  that cannot be changed, keeps naming its cable by the cable's layer and feature number only, as in
-  1.7.0.
+  is being edited, or whose GeoPackage another program has locked, then gets it at the next open.
+  A layer in a database such as PostgreSQL, or one that cannot be changed, keeps naming its cable by
+  the cable's layer and feature number only, as in 1.7.0.
 - A column named `cable_uuid` that a slack or fibre break layer already has is FiberQ's Cable FiberQ
   UUID when FiberQ made it, or when it is a text column that is empty or holds the FiberQ ID of a
   cable in the project. Any other, such as a column of your own made before 1.8.0, stays as it is:
