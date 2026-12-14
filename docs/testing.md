@@ -196,8 +196,9 @@ stage is the reference.
 
 Core logic is the modules of `fiberq/core/`, `fiberq/utils/` and `fiberq/models/`, without the packages'
 `__init__.py` files: 50 at v1.6.0 and v1.7.0, with 29,277 and 29,299 lines, blank lines and comments
-included, and 57 with v1.8.0's `utils/units.py`, `utils/commit_window.py`, `core/commit_dispatch.py`,
-`core/identity_sync.py`, `core/cable_links.py`, `core/link_sync.py` and `core/link_entries.py`. These are
+included, and 59 with v1.8.0's `utils/units.py`, `utils/commit_window.py`, `core/commit_dispatch.py`,
+`core/identity_sync.py`, `core/cable_links.py`, `core/link_sync.py`, `core/link_entries.py`,
+`core/line_cut.py` and `core/cut_links.py`. These are
 the managers, their helpers, and the schema. This command counts their lines on any checkout (29277 on
 v1.6.0):
 

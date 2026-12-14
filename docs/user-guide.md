@@ -789,7 +789,9 @@ route, a duct or a cable.
 1. In the Layers panel, click the layer you want to cut. For a cable this is required: otherwise the
    click cuts the route under the cable.
 2. Click **Cut infrastructure** and move along the line; a red cross shows the cut point.
-3. Left-click. The message bar says "Cut in layer: …". Press Esc to stop.
+3. Left-click. The message bar says what was cut: from FiberQ 1.8.0 it names the line, for example
+   "Underground cables 'C-12' (ID 7) was cut: …"; in 1.7.0 it says "Cut in layer: …". Right-click or
+   press Esc to stop.
 4. Save the layer's edits (**Layer → Save Layer Edits**). Until then QGIS's own Undo can reverse the
   cut.
 
