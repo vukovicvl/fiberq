@@ -609,6 +609,11 @@ From FiberQ 1.8.0:
 - The cable's slack total, Validate project and the interchange bundle follow that FiberQ ID first.
   A loop keeps naming its cable when the cable layer is removed and added again, and when the cable
   was drawn with QGIS's own tools and saved after the loop was placed on it.
+- **Place terminal slack (interactive)**, **Place mid span slack (interactive)** and **Generate
+  terminal slacks at the ends of selected cables** put each loop into a slack layer that its cable's
+  slack total counts: the one stored with the cable layer (in the same GeoPackage, say) when there is
+  one, even when a copy of the slack layer in another data source, such as the Preview Map's, comes
+  first in the project.
 - When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
   Validate project warns under rule B3, for example "'Optical slacks' feature 7: its cable reference
   names 'Underground cables' feature 2 and its Cable FiberQ UUID names 'Underground cables' feature

@@ -799,13 +799,15 @@ SLACK_LAYER_NAMES = ("Opticke_rezerve", "Optical slacks", "Optical slack")
 
 
 def find_slack_layer(project=None):
-    """The layer the slack tools write to, or None: found only, never created.
+    """The project's first slack layer, or None: found only, never created.
 
     The first point layer named Opticke_rezerve, Optical slacks or Optical
     slack, in the order ``project.mapLayers()`` gives, as
     :meth:`LayerManager.ensure_slack_layer` looks for it. Nothing is changed:
     no aliases, no column, no new layer, so a reader (a slack total) can ask
-    without adding a layer to the project.
+    without adding a layer to the project. The slack tools write a loop into
+    it when the cable's slack total counts it
+    (:func:`fiberq.core.cable_links.slack_target`).
     """
     project = project if project is not None else QgsProject.instance()
     for layer in project.mapLayers().values():
@@ -938,9 +940,14 @@ class LayerManager:
     # SLACK (OPTICAL RESERVE) LAYER
     # =========================================================================
 
-    def ensure_slack_layer(self):
+    def ensure_slack_layer(self, prefer=None):
         """
         Create or return the Optical slacks layer.
+
+        Args:
+            prefer: An existing slack layer to return instead of the project's
+                first, given the same aliases and FiberQ ID column: the one a
+                cable's slack total counts (cable_links.slack_target).
 
         Returns:
             QgsVectorLayer: The slack layer
@@ -949,7 +956,7 @@ class LayerManager:
 
         # Check if layer exists
         # Issue #2: Check for all possible slack layer names
-        lyr = find_slack_layer(project)
+        lyr = prefer if prefer is not None else find_slack_layer(project)
         if lyr is not None:
             self._apply_slack_aliases(lyr)
             ensure_uuid_field(lyr)

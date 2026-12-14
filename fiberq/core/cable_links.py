@@ -741,13 +741,14 @@ def resolve_links(project, links, link_layer=None) -> dict:
 def slack_layers_of(project, cable_layer) -> list:
     """The slack layers whose loops count toward ``cable_layer``'s cables' slack: S(cable).
 
-    The slack layers stored where the cable layer is, plus the layer the slack
-    tools write to (:func:`fiberq.core.layer_manager.find_slack_layer`) when it
+    The slack layers stored where the cable layer is, plus the project's first
+    slack layer (:func:`fiberq.core.layer_manager.find_slack_layer`) when it
     is stored there too, when no other data source holds a layer of its FiberQ
     name, or when the cable layer's data source holds no slack layer: then it
     is the layer every slack total read before 1.8.0. A copy of the slack layer
     in another data source, such as the Preview Map's, is left out. Each layer
-    once; every row of each counts.
+    once; every row of each counts. The slack tools write a new loop into one
+    of them (:func:`slack_target`).
     """
     from .layer_manager import find_slack_layer
 
@@ -760,6 +761,26 @@ def slack_layers_of(project, cable_layer) -> list:
         if not chosen or canonical_layer_name(pick.name()) not in namesake_names(known, data_source_key):
             chosen.append(pick)
     return chosen
+
+
+def slack_target(project, cable_layer):
+    """The slack layer a new loop on one of ``cable_layer``'s cables goes into, one of S(cable)
+    (:func:`slack_layers_of`), so that the cable's slack total counts it; None when S(cable) is empty, and the
+    slack tools then make their layer.
+
+    The project's first slack layer (:func:`fiberq.core.layer_manager.find_slack_layer`) when it is one of
+    them, else the first of them stored where the cable layer is. A copy of the slack layer in another data
+    source, such as the Preview Map's, that comes first in the project gets no loop for a cable layer whose
+    data source holds a slack layer.
+    """
+    from .layer_manager import find_slack_layer
+
+    layers = slack_layers_of(project, cable_layer)
+    pick = find_slack_layer(project)
+    if pick is not None and pick.id() in {layer.id() for layer in layers}:
+        return pick
+    source = data_source_key(cable_layer)
+    return next((layer for layer in layers if data_source_key(layer) == source), layers[0] if layers else None)
 
 
 def near_link_layers(project, cable_layer) -> list:
@@ -1690,6 +1711,6 @@ __all__ = [
     "cable_layers", "ensure_link_field", "ensure_link_fields", "forget_link_columns", "is_cable_layer",
     "is_fiberq_point_layer", "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer",
     "link_fields", "link_layers", "link_uuid", "links_a_save_changes", "mark_link_column", "near_link_layers",
-    "owns_link_column", "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "slack_total_field",
-    "write_link",
+    "owns_link_column", "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "slack_target",
+    "slack_total_field", "write_link",
 ]

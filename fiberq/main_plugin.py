@@ -1500,11 +1500,11 @@ class FiberQPlugin:
         if self.slack_manager:
             self.slack_manager.apply_slack_field_aliases(layer)
 
-    def _ensure_slack_layer(self):
-        """Create or return the Optical slack layer."""
+    def _ensure_slack_layer(self, prefer=None):
+        """Create or return the Optical slack layer: ``prefer``, an existing one, when given."""
         # Phase 3.1: Delegate to SlackManager
         if self.slack_manager:
-            return self.slack_manager.ensure_slack_layer()
+            return self.slack_manager.ensure_slack_layer(prefer)
         return None
 
     def _stylize_slack_layer(self, vl):

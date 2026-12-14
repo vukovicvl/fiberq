@@ -593,6 +593,100 @@ def test_loops_in_a_slack_layer_of_another_geopackage_are_counted(instance, tmp_
     assert _recompute(cables, 1) == (50.0, [])
 
 
+#: How a copy of the slack layer in another data source comes first in the project, which lists its layers in the
+#: order of their ids: ``(the name the copy's id is made from, the name the real layer's id is made from)``. The
+#: copy's id made to sort first, or the real layer's id begun as the tutorial project's ids are, which sort after
+#: the id QGIS gives a layer named "Optical slack".
+LISTED_FIRST = {"copy-id-first": ("A copy", "Optical slack"),
+                "tutorial-id": ("Optical slack", "fiberq_tutorial_optical_slack")}
+
+
+def _slack_beside_a_copy_listed_first(project, tmp_path, ids):
+    """Cables C-1 and C-2 and an empty "Optical slack" layer in a.gpkg, and a copy of that slack layer in
+    copy.gpkg, which the project lists first (:data:`LISTED_FIRST`): ``(cables, real, copy)``."""
+    from fiberq.core.layer_manager import find_slack_layer
+
+    a, b = str(tmp_path / "a.gpkg"), str(tmp_path / "copy.gpkg")
+    cables = _cables(project, a)
+    copy_id, real_id = LISTED_FIRST[ids]
+    layers = []
+    for path, id_name in ((a, real_id), (b, copy_id)):
+        _table(path, "Optical_slack", "Point", SLACK_FIELDS, [])
+        layer = QgsVectorLayer("%s|layername=Optical_slack" % path, id_name, "ogr")
+        assert layer.isValid()
+        layer.setName("Optical slack")
+        project.addMapLayer(layer)
+        layers.append(layer)
+    real, copy = layers
+    assert find_slack_layer(project).id() == copy.id(), "premise: the copy is the project's first slack layer"
+    return cables, real, copy
+
+
+#: The slack tools beside a copy of the slack layer listed first: ``(tool, ids, wiring)``. The plugin gives the
+#: slack tools their layer through its slack manager and that manager's layer manager; a slack manager with no
+#: layer manager, as the tests' Place slack has it, through its own.
+NEW_LOOPS = [("Place slack", "copy-id-first", "plugin"), ("Place slack", "tutorial-id", "plugin"),
+             ("Generate", "copy-id-first", "plugin"), ("Generate", "tutorial-id", "plugin"),
+             ("Place slack", "copy-id-first", "no layer manager")]
+
+
+@pytest.mark.parametrize("tool, ids, wiring", NEW_LOOPS, ids=["-".join(case) for case in NEW_LOOPS])
+def test_new_loops_go_where_the_cable_s_total_counts_them_beside_a_copy_listed_first(
+        instance, tmp_path, monkeypatch, tool, ids, wiring):
+    """A copy of the slack layer in another data source, such as the Preview Map's, which the project lists first:
+    Place slack and Generate terminal slacks put the loops into the slack layer stored with the cables, and the
+    cable's slack total counts them, with no message (new API; mutants: the loops put into the project's first
+    slack layer, as before, by the tool, by Generate, by the plugin, by either manager, or by all of them). In the
+    parent the loops went into the copy, and the total, which leaves the copy out, stayed 0."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.layer_manager import LayerManager
+    from fiberq.core.slack_manager import SlackManager
+    from fiberq.main_plugin import FiberQPlugin
+
+    said = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args: said.append(args[-1])))
+    cables, real, copy = _slack_beside_a_copy_listed_first(instance, tmp_path, ids)
+    iface = FakeIface()
+    manager = SlackManager(iface, LayerManager(iface) if wiring == "plugin" else None)
+    plugin = manager
+    if wiring == "plugin":
+        plugin = FiberQPlugin.__new__(FiberQPlugin)
+        plugin.iface, plugin.slack_manager = iface, manager
+    if tool == "Place slack":
+        _place_slack(cables, 1, manager=plugin)
+        loops = 1
+    else:
+        cables.selectByIds([1])
+        manager.generate_terminal_slack_for_selected()
+        loops = 2
+    assert said == (["Created 2 slacks."] if loops == 2 else []), (said, iface.messageBar().mock_calls)
+    assert (real.featureCount(), copy.featureCount()) == (loops, 0)
+    assert cables.getFeature(1)["slack_m"] == 20.0 * loops
+    assert _recompute(cables, 1) == (20.0 * loops, [])
+
+
+def test_a_total_that_leaves_out_loops_generate_has_not_made_yet_leaves_them_out_of_the_layer_they_went_into(
+        instance, tmp_path):
+    """Generate's replay re-totals a cable after each new loop, leaving out the loops it made after that one. They
+    are in the slack layer stored with the cables, beside a copy the project lists first, and are left out of it
+    (mutant: left out of the project's first slack layer, as before). In the parent they were looked for in the
+    copy, and counted."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.slack_manager import SlackManager
+    from fiberq.utils.errors import OperationErrors
+
+    cables, real, _copy = _slack_beside_a_copy_listed_first(instance, tmp_path, "copy-id-first")
+    fids = _write_rows(real, [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+                              (_point(100.0), _loop(cables.id(), 1, "u-c1", 30.0, "s-2"))])
+    errors = OperationErrors("Generate terminal slacks", FakeIface())
+    SlackManager(FakeIface()).recompute_slack_for_cable(cables.id(), 1, errors, excluding={fids[1]})
+    assert not errors.problems, errors.problems
+    assert cables.getFeature(1)["slack_m"] == 20.0
+
+
 def test_the_link_layers_near_a_cable_layer_leave_out_copies_and_take_the_tools_layers_where_it_has_none(
         instance, tmp_path):
     """The slack and fibre break layers whose rows FiberQ may change for a cable layer's cables (new API; mutants:

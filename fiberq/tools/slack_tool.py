@@ -16,7 +16,7 @@ from .base import (
 
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
-from ..core.cable_links import link_fields, write_link
+from ..core.cable_links import link_fields, slack_target, write_link
 from ..core.link_sync import fiberq_retotals
 from ..core.slack_manager import slack_operation
 from ..i18n import safe_format
@@ -397,7 +397,7 @@ class SlackPlaceTool(QgsMapTool):
             else:
                 lok = "Objekat"
 
-        vl = self._slack_layer()
+        vl = self._slack_layer(kl)
         if vl is None:
             errors.add(None, QCoreApplication.translate(
                 'FiberQSlack', "there is no optical slack layer to write to"))
@@ -462,20 +462,26 @@ class SlackPlaceTool(QgsMapTool):
                 slack_operation(),
                 QCoreApplication.translate('FiberQSlack', "Slack saved."))
 
-    def _slack_layer(self):
-        """The layer to write the slack into, or None.
+    def _slack_layer(self, cable_layer=None):
+        """The layer to write the slack into, or None: for a loop on one of
+        ``cable_layer``'s cables, the slack layer that cable's slack total
+        counts (:func:`~fiberq.core.cable_links.slack_target`), made when
+        there is none.
 
         Issue #2: the plugin exposes this as ``_ensure_slack_layer`` and the
         SlackManager as ``ensure_slack_layer``.
         """
+        prefer = slack_target(QgsProject.instance(), cable_layer) if cable_layer is not None else None
         if self.plugin:
             for name in ('_ensure_slack_layer', 'ensure_slack_layer'):
                 maker = getattr(self.plugin, name, None)
                 if maker is not None:
-                    vl = maker()
+                    vl = maker(prefer=prefer)
                     if vl is not None:
                         return vl
                     break
+        if prefer is not None:
+            return prefer
         for lyr in QgsProject.instance().mapLayers().values():
             if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and canonical_layer_name(lyr.name()) == "Optical slack":
                 return lyr
