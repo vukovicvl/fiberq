@@ -2225,6 +2225,11 @@ Type: {type}</source>
         <source>{count} of this feature&apos;s earlier values were refused by the layer</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <location filename="../core/undo_manager.py" line="220"/>
+        <source>FiberQ cannot tell which feature in {layer} it recorded, so nothing was removed: a save since then deleted, added or changed features in that layer, which can give its features new numbers</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>ObjectsUI</name>

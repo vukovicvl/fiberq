@@ -100,6 +100,29 @@ name nothing from then on too, and FiberQ Undo refuses them
 (``moved_into_geopackage``). The move reads the layer's fids, and tells FiberQ
 Undo, only for a layer one of its operations names (``names``).
 
+An operation that recorded no FiberQ ID, or a place in a layer with no
+``fiberq_uuid`` column, names the feature by its fid alone, and only while the
+layer, read through its edit buffer, has a feature at that fid, and, below
+QGIS 3.40, in a GeoJSON file no other one (``_exists``); FiberQ Undo never
+compares the geometry there. Some files give their features other fids
+at a save: a save that deletes features from a shapefile, a GeoJSON file or a
+CSV file gives the features after the first deleted one lower fids, and a
+FlatGeobuf file is written again in the order of its spatial index at a
+save that adds or deletes features or changes a geometry. From such a save of
+the layer on, each place named by its fid alone in it at the first deleted fid
+or above, or at any fid of a FlatGeobuf file, names nothing, and so does one at
+a temporary fid once a save stored the add there; FiberQ Undo then refuses it
+with a message of its own, and removes nothing (``_fids_lost``). The features
+of a GeoJSON file can carry "id" members, which QGIS reads as their fids:
+unless its fids were 0, 1, 2 and so on, a save that deletes features there,
+or changes an attribute or a geometry, can give a feature with no such member
+another fid, and every place named by its fid alone in the file names nothing
+from it on (``_fids_numbered``). At FiberQ's
+own save of its adds to a FlatGeobuf file, the fids the commit lists are the
+ones from before the file was written again, and FiberQ does not take them
+(``commit_and_take_ids``): it looks each add up by its FiberQ ID or, on a layer
+with no such column, by its shape, as FiberQ 1.7.0 did.
+
 Limits: in an automatic transaction group a GeoPackage can hand a recorded fid
 out again after Rollback Edits, or after QGIS's Undo of an add, and a QGIS copy
 holding the ID that takes that fid is then taken for the feature, as it is in a
@@ -154,14 +177,14 @@ from enum import Enum
 from uuid import uuid4
 
 from qgis.core import (
-    QgsExpression, QgsFeatureRequest, QgsProject, QgsRectangle, QgsVectorLayer, QgsFeature, QgsGeometry
+    Qgis, QgsExpression, QgsFeatureRequest, QgsProject, QgsRectangle, QgsVectorLayer, QgsFeature, QgsGeometry
 )
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
 from ..utils.commit_window import uses_buffered_groups
-from ..utils.errors import OperationErrors, commit_and_take_ids
+from ..utils.errors import OperationErrors, commit_and_take_ids, keeps_file_ids, sorts_on_save
 from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carrier, forget_trusted, is_blank, trust_once
 from ..utils.logger import get_logger
 from ..utils.spatial import indexable_box
@@ -194,6 +217,10 @@ _CUT = QT_TRANSLATE_NOOP(
     'FiberQUndo',
     "Cut infrastructure has cut the feature FiberQ recorded in {layer} in two since, so nothing was removed:"
     " take the cut back with QGIS's Undo before you save, or delete both parts yourself")
+_RENUMBERED = QT_TRANSLATE_NOOP(
+    'FiberQUndo',
+    "FiberQ cannot tell which feature in {layer} it recorded, so nothing was removed: a save since then deleted,"
+    " added or changed features in that layer, which can give its features new numbers")
 _FIELDS_GONE = QT_TRANSLATE_NOOP(
     'FiberQUndo',
     "{layer} no longer has the column(s) {columns}, so what was restored is missing those values")
@@ -250,7 +277,7 @@ class UndoOp:
     __slots__ = (
         'op_type', 'layer_id', 'layer_name', 'feature_id', 'layer_token',
         'geometry_wkt', 'attributes', 'old_geometry_wkt', 'old_attributes',
-        'timestamp', 'description', 'earlier', 'readds', 'cuts'
+        'timestamp', 'description', 'earlier', 'readds', 'cuts', 'renumbered'
     )
 
     def __init__(self, op_type, layer_id, layer_name, feature_id,
@@ -309,6 +336,12 @@ class UndoOp:
         # operation itself, so the note lasts as long as the operation does,
         # also when the project is read again.
         self.cuts = []
+        # True while the place the feature was put last names nothing because
+        # a save may have given the features of its layer other fids, and the
+        # place named the feature by its fid alone (FiberQUndoManager._fids_lost):
+        # FiberQ Undo and Redo then refuse the operation with a message of its
+        # own. A place with a fid given to the operation clears it (_set_places).
+        self.renumbered = False
 
     def __repr__(self):
         return (f"UndoOp({self.op_type.value}, {self.layer_name}, "
@@ -415,6 +448,19 @@ class FiberQUndoManager:
         #: to it, a FiberQ Undo or Redo once the call returned, and the layer
         #: let go (_unwatch: clear(), detach()) (_settle).
         self._pending = {}
+        #: layer id -> (layer, rule, connections) for a layer whose save can
+        #: give its features other fids (:func:`_renumbering` gives ``rule``)
+        #: while an operation names a feature of it by its fid alone
+        #: (:func:`_by_fid_alone`): ``connections`` lists the (signal name,
+        #: slot) pairs connected to :meth:`_fids_saved`. Kept to those layers by
+        #: :meth:`_watch_fids`.
+        self._fid_watch = {}
+        #: layer id -> True for a GeoJSON file in :attr:`_fid_watch` whose
+        #: saved features had the fids 0, 1, 2 and so on when it was connected
+        #: or at the end of its last save (:meth:`_fids_numbered`), as the next
+        #: save that deletes features, or changes an attribute or a geometry,
+        #: reads them (:meth:`_fids_saved`).
+        self._fid_order = {}
 
     # -----------------------------------------------------------------
     # Recording operations
@@ -619,7 +665,7 @@ class FiberQUndoManager:
             self._redo_stack.append(op)
             layer.triggerRepaint()
         elif refused:
-            self._refuse(op, layer, self._undo_stack, text=_CUT if cut else _GONE)
+            self._refuse(op, layer, self._undo_stack, text=_refusal(op, cut))
         else:
             self._stack_back(op, layer, errors)
         self._rescan()
@@ -661,9 +707,11 @@ class FiberQUndoManager:
     def _refuse(self, op, layer, stack, text=_GONE):
         """Say why FiberQ leaves the feature ``op`` is about alone, and decide whether ``op`` stays on ``stack``.
 
-        ``text`` is what the message says. :data:`_GONE`: FiberQ cannot name
-        the feature. No place FiberQ recorded for it holds it with the recorded
-        FiberQ ID, or, with no ID recorded, the place names no fid: the user
+        ``text`` is what the message says (:func:`_refusal` picks it).
+        :data:`_GONE`: FiberQ cannot name the feature. No place FiberQ
+        recorded for it holds it with the recorded FiberQ ID, or, where the
+        place names it by its fid alone, the place names no fid or the layer
+        has no feature there: the user
         deleted it, or changed it, outside FiberQ; Split route or the merge of
         routes replaced it; QGIS dropped it at a save of a buffered transaction
         group the data source refused, or, in a script that went on before the
@@ -677,6 +725,11 @@ class FiberQUndoManager:
         recorded them in (a memory layer, PostGIS, also one QGIS's Make
         Permanent moved into a GeoPackage since: _same_layer). The message names
         these causes. Nothing is removed or changed on a guess (_resolve).
+        :data:`_RENUMBERED`: the place named the feature by its fid alone, and
+        a save of its layer since may have given the feature another fid
+        (FiberQUndoManager._fids_lost): the message says that a save that
+        deleted, added or changed features in the layer can give its features
+        new numbers.
         :data:`_CUT`: Cut infrastructure has cut the feature in two since, and
         the part it added is still there (_cut_off): the feature at the place
         is only the longer part of what FiberQ recorded. The message says to
@@ -774,7 +827,7 @@ class FiberQUndoManager:
             self._undo_stack.append(op)
             layer.triggerRepaint()
         elif refused:
-            self._refuse(op, layer, self._redo_stack, text=_CUT if cut else _GONE)
+            self._refuse(op, layer, self._redo_stack, text=_refusal(op, cut))
         else:
             # Same reasoning as undo's, onto the stack this came off.
             try:
@@ -837,6 +890,8 @@ class FiberQUndoManager:
         """
         for layer_id in list(self._watched):
             self._unwatch(layer_id)
+        for layer_id in list(self._fid_watch):
+            self._unwatch_fids(layer_id)
 
     # -----------------------------------------------------------------
     # Following FiberQ's own features (by fid, never by a copied ID)
@@ -1048,13 +1103,15 @@ class FiberQUndoManager:
         is the one they are about (_resolve). FiberQ Redo's re-add of an added
         feature that waits in its session is also kept among ``op``'s re-adds,
         which only stop a later FiberQ Redo from vouching beside it
-        (_waits_holding).
+        (_waits_holding). A place with no fid names nothing: when ``op``'s
+        place has none, no other operation is taken to name the feature.
         """
         old = (op.layer_id, op.feature_id, op.layer_token)
         uuid = _uuid_of(op)
         new = (layer.id(), layer.name(), fid, _token(layer))
         for other in [op] + [o for o in self._ops() if o is not op]:
-            named = (other.layer_id, other.feature_id, other.layer_token) == old and _uuid_of(other) == uuid
+            here = (other.layer_id, other.feature_id, other.layer_token) == old
+            named = old[1] is not None and here and _uuid_of(other) == uuid
             if other is op or named:
                 _set_places(other, _places(other) + [new])
         if fid is not None and fid < 0:
@@ -1107,7 +1164,8 @@ class FiberQUndoManager:
 
     def _prune(self):
         """Disconnect each layer no operation names by a temporary fid any more, and in which no cut that a note
-        with no FiberQ ID keeps an edit command of (:class:`_NoIdCut`) waits for its save."""
+        with no FiberQ ID keeps an edit command of (:class:`_NoIdCut`) waits for its save; then
+        :meth:`_watch_fids`."""
         try:
             wanted = {str(layer_id) for op in self._ops() for layer_id, _name, fid, _token in _places(op)
                       if fid is not None and fid < 0}
@@ -1117,6 +1175,156 @@ class FiberQUndoManager:
                 self._unwatch(layer_id)
         except Exception as e:
             logger.warning(f"FiberQ Undo could not leave the saves of a layer: {e}")
+        self._watch_fids()
+
+    def _watch_fids(self):
+        """Connect the saves of each layer whose save can give its features other fids (:func:`_renumbering`), and
+        that an operation names a feature of by its fid alone (:func:`_by_fid_alone`), to :meth:`_fids_saved`;
+        let every other layer go.
+
+        Only the signals the layer's rule needs are connected: committedFeaturesRemoved for a file that a save
+        that deletes features numbers again, and also committedFeaturesAdded and committedGeometriesChanges for
+        a FlatGeobuf file, and committedGeometriesChanges, committedAttributeValuesChanges and
+        afterCommitChanges (:meth:`_fids_numbered`) for a GeoJSON file. A layer read again with the project, or
+        given another data source, is connected anew.
+        """
+        try:
+            project = QgsProject.instance()
+            wanted = {}
+            for op in self._ops():
+                for layer_id, _name, fid, token in _places(op):
+                    if fid is None or layer_id in wanted:
+                        continue
+                    layer = project.mapLayer(layer_id)
+                    rule = _renumbering(layer) if isinstance(layer, QgsVectorLayer) else None
+                    if rule is not None and _same_layer(layer, token) and _by_fid_alone(op, layer):
+                        wanted[layer_id] = (layer, rule)
+            for layer_id, entry in list(self._fid_watch.items()):
+                if wanted.get(layer_id) != entry[:2]:
+                    self._unwatch_fids(layer_id)
+            for layer_id, (layer, rule) in wanted.items():
+                if layer_id in self._fid_watch:
+                    continue
+                names = ("committedFeaturesRemoved",)
+                numbered = rule == "deletes" and keeps_file_ids(layer)
+                if rule == "saves":
+                    names += ("committedFeaturesAdded", "committedGeometriesChanges")
+                elif numbered:
+                    names += ("committedGeometriesChanges", "committedAttributeValuesChanges")
+                connections = []
+                for name in names:
+                    slot = functools.partial(self._fids_saved, name == "committedFeaturesRemoved")
+                    getattr(layer, name).connect(slot)
+                    connections.append((name, slot))
+                if numbered:
+                    slot = functools.partial(self._fids_numbered, layer_id)
+                    layer.afterCommitChanges.connect(slot)
+                    connections.append(("afterCommitChanges", slot))
+                    self._fid_order[layer_id] = _numbered_in_order(layer)
+                self._fid_watch[layer_id] = (layer, rule, connections)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow the saves of a layer it names features of by fid: {e}")
+
+    def _unwatch_fids(self, layer_id):
+        """Disconnect what :meth:`_watch_fids` connected to the layer ``layer_id``."""
+        layer, _rule, connections = self._fid_watch.pop(layer_id)
+        self._fid_order.pop(layer_id, None)
+        if sip.isdeleted(layer):
+            return      # a layer deleted since took its connections with it
+        for name, slot in connections:
+            try:
+                getattr(layer, name).disconnect(slot)
+            except (RuntimeError, TypeError) as e:
+                logger.warning(f"FiberQ Undo was not connected to the saves of layer {layer_id}: {e}")
+
+    def _fids_saved(self, removing, layer_id, changes=None):
+        """A save of a layer :meth:`_watch_fids` connected: the places that may have lost their feature name nothing.
+
+        ``removing`` is True for committedFeaturesRemoved, whose ``changes``
+        are the fids the save deleted. A save that deletes features from a
+        shapefile, a GeoJSON file or a CSV file gives the features after the
+        first deleted one lower fids, and a GeoJSON file can give a feature
+        the save adds a deleted fid (measured on 3.22, 3.40 and 4.4): each
+        place named by its fid alone at the lowest of those fids or above
+        names nothing from then on. The features of a GeoJSON file can carry
+        "id" members, which QGIS reads as their fids: such a save, and one
+        that changes an attribute or a geometry there, writes the file again
+        in the order of the fids, and QGIS reads a feature with no "id"
+        member at the fid after the one before it in the file, so it can take
+        a lower fid that was another feature's (measured on 3.40 and 4.4).
+        Unless the saved features had the fids 0, 1, 2 and so on before the
+        save (:meth:`_fids_numbered`), every place named by its fid alone
+        there names nothing from then on. A FlatGeobuf file is written again
+        in the order of its spatial index at a save that adds or deletes
+        features or changes a geometry, which QGIS says with any of the three
+        signals: every place named by its fid alone there names nothing from
+        then on (:meth:`_fids_lost`). A layer that no longer has such a data
+        source is left alone.
+        """
+        try:
+            entry = self._fid_watch.get(layer_id)
+            if entry is None or sip.isdeleted(entry[0]):
+                return
+            layer = entry[0]
+            rule = _renumbering(layer)
+            if rule == "saves":
+                self._fids_lost(layer, lambda _fid: True)
+            elif rule == "deletes" and removing:
+                deleted = {int(fid) for fid in changes or () if int(fid) >= 0}
+                in_order = self._fid_order.pop(layer_id, False) if keeps_file_ids(layer) else True
+                if deleted and not in_order:
+                    self._fids_lost(layer, lambda _fid: True)
+                elif deleted:
+                    low = min(deleted)
+                    self._fids_lost(layer, lambda fid: fid >= low)
+            elif rule == "deletes" and keeps_file_ids(layer) and not self._fid_order.get(layer_id, False):
+                self._fids_lost(layer, lambda _fid: True)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow a save of layer {layer_id}: {e}")
+
+    def _fids_numbered(self, layer_id):
+        """afterCommitChanges of a GeoJSON file :meth:`_watch_fids` connected: note whether its saved features have
+        the fids 0, 1, 2 and so on now (:func:`_numbered_in_order`), as the next save that deletes features, or
+        changes an attribute or a geometry, finds them (:meth:`_fids_saved`).
+
+        Such a save reads the fids of the file again before QGIS emits
+        committedGeometriesChanges, committedAttributeValuesChanges or
+        committedFeaturesRemoved, which come in that order in a save of the
+        layer alone (measured on 4.4), so that save cannot tell what they were
+        before it. :meth:`_fids_saved` reads the note at the first two and
+        takes it away at the last: a save that fails after its deletes leaves
+        none, which counts as fids out of order, and one that fails after it
+        changed only attributes or geometries leaves the note, since such a
+        save gives no feature of a file whose fids are 0, 1, 2 and so on
+        another fid. A save of a buffered transaction group emits
+        committedFeaturesRemoved first (measured on 4.4), so there the other
+        two find no note and count the fids as out of order.
+        """
+        try:
+            entry = self._fid_watch.get(layer_id)
+            if entry is not None and not sip.isdeleted(entry[0]):
+                self._fid_order[layer_id] = _numbered_in_order(entry[0])
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not read the fids of layer {layer_id} after a save: {e}")
+
+    def _fids_lost(self, layer, lost):
+        """Each place in ``layer`` named by its fid alone (:func:`_by_fid_alone`) at a fid that ``lost`` accepts
+        names nothing from now on; an operation whose last place it was is :attr:`UndoOp.renumbered`.
+
+        Only places recorded in ``layer`` itself (:func:`_same_layer`): one
+        recorded in another layer object with its id names nothing already.
+        FiberQ Undo and Redo refuse such an operation with :data:`_RENUMBERED`.
+        """
+        column = layer.fields().indexOf(FIBERQ_UUID_FIELD) != -1
+        for op in self._ops():
+            if column and _uuid_of(op) is not None:
+                continue
+            places = _places(op)
+            kept = [_without_fid(place, layer, lost) for place in places]
+            if kept != places:
+                _set_places(op, kept)
+                if places[-1][2] is not None and kept[-1][2] is None:
+                    op.renumbered = True
 
     def _committed(self, layer_id, features):
         """committedFeaturesAdded of a layer an operation names by a temporary fid: the saved fids take their place.
@@ -1131,7 +1339,12 @@ class FiberQUndoManager:
         feature was deleted before the save, given another ID, or saved beside
         another feature of this commit that holds the same ID, and QGIS never
         hands a temporary fid out again. Such a place keeps its layer and loses
-        its fid. An operation that recorded no FiberQ ID keeps its places.
+        its fid. A place named by its fid alone (an operation that recorded no
+        FiberQ ID, or a layer with no such column: :func:`_by_fid_alone`) at
+        a temporary fid among the commit's adds names nothing from now on, and
+        FiberQ Undo and Redo refuse it with :data:`_RENUMBERED`
+        (:meth:`_fids_lost`); at any other temporary fid it names no feature
+        once the commit is done (:func:`_resolve`).
 
         In a buffered transaction group the save can still fail after this
         signal: QGIS then drops the session's adds from its edit buffer, emits
@@ -1158,6 +1371,9 @@ class FiberQUndoManager:
             self._cut_saved(layer_id)
             layer = self._watched.get(layer_id, (None,))[0]
             buffer = layer.editBuffer() if layer is not None else None
+            if buffer is not None:
+                # The save gives each of its adds a fid of the data source.
+                self._fids_lost(layer, lambda fid: fid < 0 and buffer.isFeatureAdded(fid))
             index = layer.fields().indexOf(FIBERQ_UUID_FIELD) if buffer is not None else -1
             if index >= 0:
                 saved = {}
@@ -1743,9 +1959,105 @@ def _places(op):
 
 
 def _set_places(op, places):
-    """Give ``op`` the ``places`` :func:`_places` lists: all but the last are its earlier ones."""
+    """Give ``op`` the ``places`` :func:`_places` lists: all but the last are its earlier ones.
+
+    A last place with a fid clears :attr:`UndoOp.renumbered`.
+    """
     op.earlier = list(places[:-1])
     op.layer_id, op.layer_name, op.feature_id, op.layer_token = places[-1]
+    if op.feature_id is not None:
+        op.renumbered = False
+
+
+def _refusal(op, cut):
+    """The message FiberQ Undo and Redo refuse ``op`` with: :data:`_CUT` when a cut of its feature stands
+    (``cut``), :data:`_RENUMBERED` when a save took its place's fid (:attr:`UndoOp.renumbered`), else
+    :data:`_GONE`."""
+    if cut:
+        return _CUT
+    return _RENUMBERED if op.renumbered else _GONE
+
+
+def _by_fid_alone(op, layer):
+    """True when a place of ``op`` in ``layer`` names the feature by its fid alone, as :func:`_resolve` reads it:
+    ``op`` recorded no FiberQ ID, or ``layer`` has no ``fiberq_uuid`` column."""
+    return _uuid_of(op) is None or layer.fields().indexOf(FIBERQ_UUID_FIELD) == -1
+
+
+def _renumbering(layer):
+    """How a save can give the features of ``layer`` other fids: "deletes", "saves" or None.
+
+    "deletes" for an OGR shapefile, GeoJSON file or CSV file: a save that
+    deletes features gives the features after the first deleted one lower fids
+    (measured on 3.22, 3.40 and 4.4). "saves" for an OGR FlatGeobuf file,
+    written again in the order of its spatial index at a save that adds or
+    deletes features or changes a geometry (measured on 3.40 and 4.4, and on
+    3.22, where a save that only adds features to such a file crashes QGIS)
+    (:func:`~fiberq.utils.errors.sorts_on_save`). None for every other data
+    source: a GeoPackage, an SQLite file and a MapInfo file keep the fids at
+    such saves (measured on 3.22, 3.40 and 4.4), and an ODS or XLSX table,
+    which a save that deletes rows numbers again, holds no geometry, so no
+    FiberQ tool adds a feature to it.
+    """
+    provider = layer.dataProvider()
+    if provider is None or provider.name() != "ogr":
+        return None
+    if provider.storageType() in ("ESRI Shapefile", "GeoJSON", "CSV"):
+        return "deletes"
+    return "saves" if sorts_on_save(layer) else None
+
+
+def _numbered_in_order(layer):
+    """True when the saved features of ``layer`` have the fids 0, 1, 2 and so on, as a GeoJSON file numbers the
+    features that carry no "id" member, in their order in the file; False when they do not, or cannot be read.
+
+    Then a save that deletes features gives only the features after the
+    first deleted one other fids, as in a shapefile, and a save that changes
+    an attribute or a geometry gives none of them other fids.
+    """
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
+    try:
+        fids = {feature.id() for feature in layer.dataProvider().getFeatures(request)}
+    except (AttributeError, RuntimeError) as e:
+        logger.warning(f"FiberQ Undo could not read the fids of layer {layer.id()}: {e}")
+        return False
+    return fids == set(range(len(fids)))
+
+
+def _without_fid(place, layer, lost):
+    """``place`` with no fid when it was recorded in ``layer`` (:func:`_same_layer`) at a fid ``lost`` accepts;
+    ``place`` itself otherwise."""
+    layer_id, name, fid, token = place
+    if layer_id != layer.id() or fid is None or not lost(fid) or not _same_layer(layer, token):
+        return place
+    return (layer_id, name, None, token)
+
+
+#: Whether this QGIS can read a feature added to a GeoJSON file whose
+#: features carry "id" members at a fid that another feature's id gives it:
+#: QGIS 3.22 does, QGIS 3.40 and 4.4 do not (measured), and the versions
+#: between them, not measured, are treated as if they did (:func:`_exists`).
+_GEOJSON_SHARES_FIDS = Qgis.QGIS_VERSION_INT < 34000
+
+
+def _exists(layer, fid):
+    """True when ``layer``, read through its edit buffer, has a feature at ``fid``, and, below QGIS 3.40, only one in a
+    GeoJSON file.
+
+    QGIS 3.22 reads the features added to a GeoJSON file whose features carry
+    "id" members at the fids 0, 1, 2 and so on, which can be another
+    feature's id, and a delete at such a fid removes that other feature
+    (measured in the QGIS 3.22 image) (:func:`~fiberq.utils.errors.keeps_file_ids`).
+    QGIS 3.40 and 4.4 read the adds at fids of their own, and the check reads
+    every feature of the file (about 5 ms a thousand features on 4.4), so it
+    runs only where QGIS can share a fid there (:data:`_GEOJSON_SHARES_FIDS`).
+    """
+    if not layer.getFeature(int(fid)).isValid():
+        return False
+    if not _GEOJSON_SHARES_FIDS or not keeps_file_ids(layer):
+        return True
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
+    return sum(1 for feature in layer.getFeatures(request) if feature.id() == fid) == 1
 
 
 #: The Qt property of a layer that marks it for the places recorded in it
@@ -1917,7 +2229,11 @@ def _resolve(op):
     into a GeoPackage since), and nothing is deleted or rewritten on a guess,
     also not a QGIS copy of the feature that holds the ID. With no ID recorded,
     or none on the layer, the recorded fid, as before identities existed, while
-    the place still names its layer and a fid.
+    the place still names its layer and a fid and the layer, read through its
+    edit buffer, has a feature at that fid, and, below QGIS 3.40, in a GeoJSON
+    file no other one (:func:`_exists`); the geometry is never compared. A
+    save that can have given the features of the layer other fids took the
+    fid of such a place (:meth:`FiberQUndoManager._fids_lost`).
     """
     project = QgsProject.instance()
     uuid = _uuid_of(op)
@@ -1925,7 +2241,7 @@ def _resolve(op):
         layer = project.mapLayer(op.layer_id)
         if op.feature_id is None or not isinstance(layer, QgsVectorLayer) or not _same_layer(layer, op.layer_token):
             return None
-        return layer, op.feature_id
+        return (layer, op.feature_id) if _exists(layer, op.feature_id) else None
     places = _places(op)
     for i, place in enumerate(places):
         layer_id, _name, fid, token = place
@@ -1934,7 +2250,7 @@ def _resolve(op):
             continue
         if layer.fields().indexOf(FIBERQ_UUID_FIELD) == -1:
             if i == len(places) - 1:
-                return layer, fid
+                return (layer, fid) if _exists(layer, fid) else None
             continue
         there = layer.getFeature(fid)
         if there.isValid() and there[FIBERQ_UUID_FIELD] == uuid:

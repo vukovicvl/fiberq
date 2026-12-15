@@ -345,12 +345,24 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     (:func:`packs_on_save`), after the commit listed its adds, so the fids
     listed then are the ones before the pack: the features keep their
     temporary ids, and the undo record looks each one up by its shape, as it
-    did before.
+    did before. A FlatGeobuf file is written again in the order of its
+    spatial index at a save that adds features (:func:`sorts_on_save`), and
+    the fids the commit lists are the ones before that (measured on 3.22,
+    3.40 and 4.4): the same holds there at every save. The features of a
+    GeoJSON file can carry "id" members, which QGIS reads as their fids
+    (:func:`keeps_file_ids`), while the commit lists the first add at the
+    number of features before it and each next add one higher: with ids 1,
+    2 and 3 it lists the add at 3, which is the third feature's, and QGIS
+    reads the add at 4 (measured on 4.4). There a feature takes the fid
+    listed for it only when the feature read back at that fid agrees with it
+    the same way; otherwise it keeps its temporary id, and the undo record
+    looks it up by its shape.
     """
     try:
         buffer = layer.editBuffer()
         pending = sorted(buffer.addedFeatures(), reverse=True) if buffer is not None else []
         packed = bool(buffer is not None and buffer.deletedFeatureIds()) and packs_on_save(layer)
+        packed = packed or sorts_on_save(layer)
         signal = layer.committedFeaturesAdded
     except (AttributeError, RuntimeError) as exc:
         # Not a vector layer, or its C++ object is gone: check_commit says so.
@@ -367,7 +379,8 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     finally:
         signal.disconnect(took)
     if committed and not packed:
-        _take_saved_ids(features, pending, saved)
+        stored = _read_back(layer, saved, what) if keeps_file_ids(layer) else None
+        _take_saved_ids(features, pending, saved, stored)
     return committed
 
 
@@ -381,8 +394,41 @@ def packs_on_save(layer) -> bool:
         return False
 
 
-def _take_saved_ids(features, pending, saved) -> None:
-    """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``."""
+def sorts_on_save(layer) -> bool:
+    """True when a save that adds or deletes features, or changes a geometry, can give ``layer``'s features other
+    fids, whatever else it holds: an OGR FlatGeobuf file, written again in the order of its spatial index then."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "FlatGeobuf"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def keeps_file_ids(layer) -> bool:
+    """True when ``layer``'s features can be read under ids its file gives them, which the fids a commit lists for
+    its adds need not follow: an OGR GeoJSON file, whose features can carry "id" members."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "GeoJSON"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _read_back(layer, saved, what):
+    """The features ``layer`` holds at the fids ``saved`` lists, by fid; none when it cannot read them."""
+    from qgis.core import QgsFeatureRequest
+    try:
+        request = QgsFeatureRequest().setFilterFids([row.id() for row in saved])
+        return {feature.id(): feature for feature in layer.getFeatures(request)}
+    except (AttributeError, RuntimeError) as exc:
+        logger.warning("could not read back the features %s saved; the undo record looks them up: %s", what,
+                       describe(exc))
+        return {}
+
+
+def _take_saved_ids(features, pending, saved, stored=None) -> None:
+    """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``; when ``stored``
+    holds the features read back at those fids, only where the one read back agrees with it too."""
     if len(saved) != len(pending):
         # In an automatic transaction group nothing is listed, and each
         # feature already carries its saved fid: nothing to say then.
@@ -393,8 +439,11 @@ def _take_saved_ids(features, pending, saved) -> None:
     by_temporary_id = dict(zip(pending, saved))
     for feature in features:
         row = by_temporary_id.get(feature.id())
-        if row is not None and _same_feature(feature, row):
-            feature.setId(row.id())
+        if row is None or not _same_feature(feature, row):
+            continue
+        if stored is not None and (row.id() not in stored or not _same_feature(feature, stored[row.id()])):
+            continue
+        feature.setId(row.id())
 
 
 def _same_feature(feature, row) -> bool:
@@ -588,4 +637,4 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
 
 
 __all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',
-           'packs_on_save', 'report_error']
+           'packs_on_save', 'report_error', 'sorts_on_save']

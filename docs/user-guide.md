@@ -209,6 +209,16 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   or SQLite file. If the layer still has unsaved edits, the step stays in FiberQ's history: if you
   deleted the feature in this editing session, bring it back with QGIS's Undo and press Undo
   (FiberQ) again. Otherwise the step is dropped.
+- From FiberQ 1.8.0, on a layer with no FiberQ UUID column (a shapefile cannot hold one), Undo (FiberQ)
+  removes nothing after a save that may have given the feature FiberQ added another number, and says
+  so: "FiberQ cannot tell which feature in Underground cables it recorded, so nothing was removed: a
+  save since then deleted, added or changed features in that layer, which can give its features new
+  numbers". Such a save deletes a feature stored before it in a shapefile, a GeoJSON file or a CSV
+  file; deletes or changes any feature of a GeoJSON file whose features carry "id" members that are
+  not 0, 1, 2 and so on; adds or deletes features in a FlatGeobuf file, FiberQ's own adds included,
+  or changes their geometry; or saves a feature that FiberQ left in your editing session. FiberQ 1.7.0
+  could remove a different feature there. As above, the step stays in FiberQ's history while the
+  layer has unsaved edits, and is dropped otherwise.
 - From FiberQ 1.8.0, when Cut infrastructure has cut a feature that FiberQ added, Undo (FiberQ)
   removes neither part and says so: "Cut infrastructure has cut the feature FiberQ recorded in
   Underground cables in two since, so nothing was removed: take the cut back with QGIS's Undo before
