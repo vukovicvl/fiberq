@@ -37,8 +37,13 @@ the part that keeps the feature keeps the rest of the stored total, a
 hand-typed remainder included, or its own loops when the stored total is
 smaller than the new part's loops. A part of a cable cut earlier and not saved
 since counts the loops that still name the cable and lie nearer to it than to
-the cable's other parts. A slack total typed on a part after the cut is kept
-at the save (:mod:`fiberq.core.cut_links`).
+the cable's other parts, and, for a new part, the loops that name it, placed
+on it since its cut. The hand-typed remainder a cut leaves on the part that
+keeps the feature stays there at the save, whichever part of the cable was
+cut (:mod:`fiberq.core.cut_links`), except after a cut of a new part whose
+FiberQ ID a copy of it holds too: that cut counts only the loops that name the
+part, and records no remainder. A slack total typed on a part after the cut is
+kept at the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -419,7 +424,8 @@ class InfrastructureCutTool(QgsMapTool):
     def _share_slack(self, project, layer, current, plan, keep, new, shared):
         """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one;
         the metres of the stored total no loop accounts for, which the part that keeps the feature keeps, or None
-        when there is no slack total to share.
+        when there is no slack total to share, or when the loops of a part of a cable cut earlier could not be
+        told (:meth:`_loops_by_side`).
 
         ``shared``: another feature holds the cable's FiberQ ID, so the part
         that keeps it keeps the stored total and the new part gets 0. So it
@@ -438,39 +444,44 @@ class InfrastructureCutTool(QgsMapTool):
             if stored is not None:
                 new.setAttribute(index, self._fitted(column, 0.0))
             return None
-        keep_loops, new_loops = loops
+        keep_loops, new_loops, told = loops
         if stored is None and not new_loops:
-            return 0.0
+            return 0.0 if told else None
         rest = (stored or 0.0) - new_loops
         kept = max(rest, 0.0) if rest > -_ROUNDING else keep_loops
         keep.setAttribute(index, self._fitted(column, kept))
         new.setAttribute(index, self._fitted(column, new_loops))
-        return max(kept - keep_loops, 0.0)
+        return max(kept - keep_loops, 0.0) if told else None
 
     def _loops_by_side(self, project, layer, current, plan):
-        """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part)``, of the
-        loops that name ``current``; None when a slack layer has no cable reference or length columns.
+        """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part, told)``, of
+        the loops that name ``current``; None when a slack layer has no cable reference or length columns.
 
         For a part of a cable cut earlier and not saved since (a family of the
         plugin's queue), the loops still name the cable: those that lie
-        nearer to ``current`` than to the cable's other parts count. A loop
+        nearer to ``current`` than to the cable's other parts count, and, for
+        a new part, so do the loops that name ``current`` itself, which
+        FiberQ's slack tools wrote on it since its cut. ``told`` is False for
+        a new part of such a cable that is not found once among the cable's
+        parts, as when a copy of it holds its FiberQ ID: only the loops that
+        name it count then, and the metres beyond them are not told. A loop
         whose length is blank counts 0; one no number reads from is left out,
         as the slack totals leave it out.
         """
-        source, parts = current, None
+        source, parts, told = current, None, True
         family = self._family(layer, current)
         if family is not None:
             found = self._family_parts(layer, family)
             if found and any(part.id() == current.id() for part in found):
                 source, parts = found[0], found
+            elif str(current.attribute(FIBERQ_UUID_FIELD)) != family.root:
+                told = False
         keep_metres = new_metres = 0.0
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
             if not length or not link_fields(slack_layer).layer_id:
                 return None
-            for loop in rows_of_cable(slack_layer, layer, source):
-                if parts is not None and parts[nearest_part(loop.geometry(), parts)].id() != current.id():
-                    continue
+            for loop in self._counted_loops(slack_layer, layer, current, source, parts):
                 value = loop.attribute(length)
                 metres = _number(value)
                 if metres is None and not is_blank(value):
@@ -479,7 +490,22 @@ class InfrastructureCutTool(QgsMapTool):
                     new_metres += metres or 0.0
                 else:
                     keep_metres += metres or 0.0
-        return keep_metres, new_metres
+        return keep_metres, new_metres, told
+
+    @staticmethod
+    def _counted_loops(slack_layer, layer, current, source, parts):
+        """The loops of ``slack_layer`` that count for ``current`` (:meth:`_loops_by_side`): those that name
+        ``source``, the root of its family or ``current`` itself, and lie nearer to ``current`` than to the other
+        ``parts``, its family's parts (None: every one); then, for a part other than the root, those that name it
+        itself, each loop once (compared by feature number)."""
+        loops = list(rows_of_cable(slack_layer, layer, source))
+        if parts is None:
+            return loops
+        counted = [loop for loop in loops if parts[nearest_part(loop.geometry(), parts)].id() == current.id()]
+        if source.id() == current.id():
+            return counted
+        seen = {loop.id() for loop in loops}
+        return counted + [loop for loop in rows_of_cable(slack_layer, layer, current) if loop.id() not in seen]
 
     def _pending(self):
         """The plugin's queue of cut cables waiting for their save, or None for a tool built without the plugin."""

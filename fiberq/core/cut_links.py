@@ -89,10 +89,11 @@ layers, saved once:
 * the pass-through elements along a new part move to a record of its own,
   their order kept (:func:`~fiberq.core.link_entries.split_latent_record`); an
   element at the cut, or one whose feature cannot be found, stays on the root;
-* the slack totals: the root gets its loops plus the slack typed by hand
-  beyond them, as the cut left it, and every other part its own loops, counted
-  in the cable layer's slack layers
-  (:func:`~fiberq.core.cable_links.slack_layers_of`). With no slack layer
+* the slack totals: each part gets its own loops, counted in the cable
+  layer's slack layers (:func:`~fiberq.core.cable_links.slack_layers_of`),
+  and the root, and each new part cut again before the save, also the slack
+  typed by hand beyond them, as the latest cut of it that could tell its
+  loops left it (:mod:`fiberq.addons.infrastructure_cut`). With no slack layer
   there, the totals the cut set stay, and no layer or column is added; they
   stay too when one of those layers refused the moves. A part whose total was
   typed after the cut keeps it: one that reads neither what the cut left nor
@@ -216,12 +217,14 @@ class Family:
     first cut, and ``crs`` the canvas's CRS at that cut, in which a fibre
     break is measured again; ``remainder`` the metres of the cable's slack
     total no loop accounted for at its latest cut, which the root keeps;
-    ``left`` the slack total of each part as its latest cut left it, by
-    FiberQ ID, which tells a total typed since (empty: none is told);
-    ``starts`` each new part's first point at its cut, by FiberQ ID, which
-    tells whether a fibre break naming it is measured again.
-    :func:`move_links` reads nothing else, so a caller that cuts a cable
-    another way can build one.
+    ``remainders`` the metres of the slack total of each new part cut again
+    that no loop accounted for at its latest cut, by FiberQ ID, which that
+    part keeps; ``left`` the slack total of each part as its
+    latest cut left it, by FiberQ ID, which tells a total typed since
+    (empty: none is told); ``starts`` each new part's first point at its
+    cut, by FiberQ ID, which tells whether a fibre break naming it is
+    measured again. :func:`move_links` reads nothing else, so a caller that
+    cuts a cable another way can build one.
     """
 
     def __init__(self, layer_id, root, original_start, crs, remainder=0.0):
@@ -230,6 +233,7 @@ class Family:
         self.original_start = QgsPointXY(original_start)
         self.crs = crs
         self.remainder = float(remainder or 0.0)
+        self.remainders = {}
         self.left = {}
         self.starts = {}
         self.cuts = []
@@ -298,10 +302,13 @@ class PendingCuts:
         the cut. A part of a family already queued joins that family;
         otherwise ``parent`` is the root of a new one, which takes
         ``original_start``, the point the cable starts at, and ``crs``, the
-        canvas's CRS at the cut. ``remainder`` is the metres of the stored
-        slack total no loop accounted for: it is kept when ``parent`` is the
-        root. ``left`` is ``{FiberQ ID: slack total}`` of the two parts as the
-        cut left them, and ``child_start`` the new part's first point.
+        canvas's CRS at the cut. ``remainder`` is the metres of the slack
+        total of the part cut that no loop accounted for, which the part
+        keeping ``parent`` keeps: the family's ``remainder`` when ``parent``
+        is the root, else its ``remainders`` under ``parent``; None leaves
+        what the family holds. ``left`` is ``{FiberQ ID: slack total}`` of
+        the two parts as the cut left them, and ``child_start`` the new
+        part's first point.
         ``named`` is what of 'relations' and 'pass-through elements' names
         the cable, as the caller read it from the feature it cut
         (:func:`~fiberq.core.link_entries.entries_naming`): None, and a new
@@ -318,6 +325,8 @@ class PendingCuts:
             self._connect(layer)
         elif parent == family.root and remainder is not None:
             family.remainder = float(remainder)
+        elif remainder is not None:
+            family.remainders[parent] = float(remainder)
         family.left.update({_text(value): total for value, total in (left or {}).items() if _text(value)})
         if child_start is not None:
             family.starts[child] = QgsPointXY(child_start)
@@ -1346,10 +1355,10 @@ def _entries_naming(project, cable_layer, family) -> list:
 
 def _plan_totals(project, plan, errors):
     """Each part's slack total once the moves are written, counted from the loops read before them
-    (:func:`_counted`): the root its loops plus the family's remainder, every other part its own loops; only a
-    figure that differs is kept (``plan.totals``), and a part whose total was typed after the cut keeps its own
-    (:func:`_typed`). With no slack layer there, or one without the cable reference and slack length columns,
-    nothing is kept, and no layer or column is added."""
+    (:func:`_counted`): its loops, plus the family's remainder on the root and, on a new part cut again, the
+    remainder its latest cut left (``family.remainders``); only a figure that differs is kept (``plan.totals``),
+    and a part whose total was typed after the cut keeps its own (:func:`_typed`). With no slack layer there, or
+    one without the cable reference and slack length columns, nothing is kept, and no layer or column is added."""
     cable_layer, parts, family = plan.cable_layer, plan.parts, plan.family
     field = slack_total_field(cable_layer)
     slack_layers = slack_layers_of(project, cable_layer)
@@ -1367,7 +1376,8 @@ def _plan_totals(project, plan, errors):
     for index, part in enumerate(parts):
         if part.id() in typed or after[index] is None:
             continue
-        metres = after[index] + (family.remainder if index == 0 else 0.0)
+        beyond = family.remainders.get(_text(part.attribute(FIBERQ_UUID_FIELD)), 0.0)
+        metres = after[index] + (family.remainder if index == 0 else beyond)
         changes = {field: _fitted(fields.field(field), metres)}
         if has_total:
             changes["total_len_m"] = float(ground_length(part.geometry(), cable_layer, project=project)) + metres

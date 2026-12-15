@@ -10,7 +10,7 @@ layer's save went through, each loop and break goes to the part it lies nearest 
 longer starts where the cable did is measured again from that part's start, in the CRS the cut was made in, each
 new part joins the relations next to the part it was cut from, the pass-through elements along it move to a record
 of its own, and each part's slack total is its own loops, a hand-typed remainder staying on the part that kept the
-cable.
+feature at each cut, of the cable or of a new part cut again.
 
 The first part drives the tool on GeoPackage layers of QgsProject.instance(), which the tool reads, with the
 commit-time hooks attached as initGui attaches them and the plugin's queue of cut cables made as the plugin makes
@@ -538,6 +538,57 @@ def test_a_part_taken_back_with_qgis_undo_before_the_save_is_left_out(hooked, ne
     parts = network.parts()
     assert (parts["u-c1"][1], parts[new_uuid][1]) == pytest.approx((40.0, 25.0))
     assert _findings(instance, "B1", "B2", "B3", "D4") == []
+
+
+def _totals_along(network):
+    """C-1's parts' slack totals as saved, in their order along the cable."""
+    parts = network.parts()
+    starts = {f["fiberq_uuid"]: f.geometry().boundingBox().xMinimum() for f in network.cables.getFeatures()
+              if f["naziv"] == "C-1"}
+    return tuple(parts[uuid][1] for uuid in sorted(starts, key=starts.get))
+
+
+@pytest.mark.parametrize("again", [(60.0,), (60.0, 120.0)], ids=["cut again once", "cut again twice"])
+def test_a_slack_total_typed_on_a_new_part_cut_again_before_the_save_stays_on_the_part_keeping_its_id(
+        hooked, network, instance, again):
+    """Cut at 160, then 50 m typed as the new part's slack total, 25 m beyond its two loops, and the new part cut
+    again at 60 before the save (and once more at 120): the part 60 to 160 (60 to 120) keeps the new part's FiberQ
+    ID, its 5 m loop and the 25 m typed beyond the loops, as the cut left them, so the save keeps 20, 30 and 40 m
+    along the cable (20, 30, 0 and 40 m), and Validate's D4 reports that part alone. Before, the save counted that
+    part again from its loop alone, 5 m: the 25 m typed were gone, and D4 found nothing to report."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    middle = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    assert network.cables.changeAttributeValue(middle.id(), network.cables.fields().indexOf("slack_m"), 50.0)
+    for x in again:
+        assert _cut(tool, network.cables, x, fid=middle.id())
+    _save(network.cables)
+    _settle()
+
+    expected = (20.0, 30.0, 40.0) if len(again) == 1 else (20.0, 30.0, 0.0, 40.0)
+    assert _totals_along(network) == pytest.approx(expected)
+    middle_fid = network.parts()[middle["fiberq_uuid"]][0]
+    assert [(rule, fid) for rule, _layer, fid, _message in _findings(instance, "D4")] == [("D4", middle_fid)]
+
+
+def test_terminal_slacks_generated_on_a_new_part_cut_again_before_the_save_count_once(hooked, network, instance):
+    """Cut at 160, Generate terminal slacks on the new part, a 20 m loop naming it at each of its ends, and the new
+    part cut again at 60 before the save: that cut counts those two loops beside the loops still naming C-1, so
+    none of the new part's total is left over as typed, and the save gives each part its loops, 40, 25 and 40 m
+    along the cable; D4 finds nothing (guard; mutant: the second cut counts only the loops naming C-1, and the
+    15 m it leaves beyond them stay on the part 60 to 160 as typed, 40 m)."""
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    middle = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
+    network.cables.selectByIds([middle.id()])
+    hooked.slack_manager.generate_terminal_slack_for_selected()
+    assert network.cables.isEditable(), "premise: Generate leaves the cable layer's edit session open"
+    assert _cut(tool, network.cables, 60.0, fid=middle.id())
+    _save(network.cables)
+    _settle()
+
+    assert _totals_along(network) == pytest.approx((40.0, 25.0, 40.0))
+    assert _findings(instance, "D4") == []
 
 
 @pytest.mark.parametrize("stored, remainder", [(65.0, 0.0), (80.0, 15.0)])
@@ -1552,9 +1603,9 @@ for key in EDIT:
     if not LAYERS[key].isEditable():
         assert LAYERS[key].startEditing(), key
 tool = InfrastructureCutTool(plugin.iface, plugin)
-if CFG.get("paste"):
-    # QGIS's Paste Features of C-1 into its own layer: its attributes by name, never the fid, in one edit command.
-    original = cables.getFeature(1)
+def paste(original):
+    """QGIS's Paste Features of ``original`` into its own layer: its attributes by name, never the fid, in one edit
+    command."""
     copy = QgsFeature(cables.fields())
     copy.setGeometry(QgsGeometry(original.geometry()))
     for name in cables.fields().names():
@@ -1564,10 +1615,25 @@ if CFG.get("paste"):
     cables.beginEditCommand("Features pasted")
     assert cables.addFeature(copy), "the paste"
     cables.endEditCommand()
+
+
+if CFG.get("paste"):
+    paste(cables.getFeature(1))
 CUT = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
 CUT_SAID = {push: [str(call.args[-1]) for call in getattr(plugin.iface.messageBar(), push).call_args_list]
             for push in ("pushSuccess", "pushWarning")}
 NEW = [f["fiberq_uuid"] for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1"]
+RECUT = None
+if CFG.get("recut"):
+    # The new part, 50 m typed as its slack total or a copy of it pasted, cut again at 60 before the save.
+    middle = next(f for f in cables.getFeatures() if f["fiberq_uuid"] == NEW[0])
+    if CFG["recut"] == "typed":
+        cables.beginEditCommand("typed")
+        assert cables.changeAttributeValue(middle.id(), cables.fields().indexOf("slack_m"), 50.0), "the total"
+        cables.endEditCommand()
+    else:
+        paste(middle)
+    RECUT = tool._split_feature_at_point(cables, cables.getFeature(middle.id()), QgsPointXY(X + 60.0, Y))
 if CFG.get("edit_others"):
     poles.changeAttributeValue(1, poles.fields().indexOf("naziv"), "P-50 moved")
 if CFG.get("edit_slack"):
@@ -1676,6 +1742,12 @@ RESULT = {"cut": CUT, "cut_said": CUT_SAID, "new": NEW, "saved": SAVED, "errors"
           "pushes": pushes, "editing": EDITING, "starts": STARTS,
           "disk": on_disk(), "cable_layer": cables.id() if not sip.isdeleted(cables) else None, "order": ORDER,
           "has_pass": cut_links is not None}
+if CFG.get("recut"):
+    from fiberq.core.validation_manager import run_validation
+    from fiberq.core.validation_rules import RULES
+    RESULT["recut"] = RECUT
+    RESULT["d4"] = [[issue.feature_id, issue.message] for issue in run_validation(
+        project, rules=[rule for rule in RULES if rule.id == "D4"]).issues]
 if THEN != "clear":
     RESULT["relations"] = json.loads(project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0])
     RESULT["latent"] = json.loads(project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0])
@@ -1874,6 +1946,33 @@ def test_save_layer_edits_in_an_automatic_group_moves_every_loop_and_break_and_m
     cables = result["disk"]["cables"]
     new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
     assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx(totals), output
+
+
+@pytest.mark.parametrize("recut", ["typed", "pasted"])
+def test_in_an_automatic_group_a_new_part_cut_again_keeps_the_slack_typed_on_it_and_no_more(tmp_path, recut):
+    """In an automatic transaction group (``autoTransaction`` on QGIS 3.22), the new part of the cut at 160, the
+    first 160 map units, is cut again at 60 before the save. With 50 m typed as its slack total, 25 m beyond its two
+    loops, the part 60 to 160 keeps its FiberQ ID, its 5 m loop and the 25 m, so the save keeps 20, 30 and 40 m
+    along the cable, and Validate's D4 reports that part alone (before, the save counted it again from its loop:
+    5 m). With a copy of it pasted, unsaved, the second cut cannot tell its loops from the copy's: the save gives
+    the part its loop alone, 5 m, and the copy, which the save gives a FiberQ ID of its own, keeps the 25 m (guard;
+    mutant: the 25 m no loop accounts for at the second cut kept on the part 60 to 160 as typed, 30 m)."""
+    result, output = _drive(tmp_path, mode="auto", recut=recut)
+    assert result["recut"] is True, output
+    rows = result["disk"]["cable_rows"]
+    middle = result["new"][0]
+    first = next(row for row in rows if row[1] == "C-1" and row[2] not in ("u-c1", middle))
+    totals = {row[2]: row[3] for row in rows if row[1] == "C-1"}
+    assert len(totals) == 3, output
+    pasted = [row for row in rows if row[1] == "pasted"]
+    fids = {row[2]: row[0] for row in rows}
+    if recut == "typed":
+        assert (totals[first[2]], totals[middle], totals["u-c1"]) == pytest.approx((20.0, 30.0, 40.0)), output
+        assert [fid for fid, _message in result["d4"]] == [fids[middle]], output
+    else:
+        assert (totals[first[2]], totals[middle], totals["u-c1"]) == pytest.approx((20.0, 5.0, 40.0)), output
+        assert len(pasted) == 1 and pasted[0][2] not in totals and pasted[0][3] == pytest.approx(25.0), output
+        assert [fid for fid, _message in result["d4"]] == [pasted[0][0]], output
 
 
 @pytest.mark.parametrize("mode", ["disabled", "buffered"])
