@@ -2632,23 +2632,47 @@ table(NET, "Optical_slack", "Point", SLACK_FIELDS,
 table(NET, "Fiber_break", "Point", BREAK_FIELDS,
       [(point(x, 1.0), dict(LINK, naziv="Fiber break", distance_m=float(x), fiberq_uuid="b-%d" % x))
        for x in (50, 300)])
-if CFG.get("aerial"):
+if CFG.get("aerial") is True:
     table(AERIAL, "Aerial_cables", "LineString", CABLE_FIELDS, [])
-if CFG.get("namesake"):
+COPIED = [(line(0, 200, 400), {"naziv": "C-1", "slack_m": 65.0, "fiberq_uuid": "u-c1"})]
+if CFG.get("namesake") is True:
     # The Preview Map's copy of the cables: another data source, the same layer name, every ID.
-    table(COPY, "Underground_cables", "LineString", CABLE_FIELDS,
-          [(line(0, 200, 400), {"naziv": "C-1", "slack_m": 65.0, "fiberq_uuid": "u-c1"})])
+    table(COPY, "Underground_cables", "LineString", CABLE_FIELDS, COPIED)
+if CFG.get("backup"):
+    # A copy of the cable table kept in the aerial cables' GeoPackage (a backup of the project's, say).
+    table(AERIAL, "Underground_cables", "LineString", CABLE_FIELDS, COPIED)
+
+
+def memory(name):
+    """A memory layer ``name`` of cables, ``COPIED`` in it for the copy of the cables."""
+    layer = QgsVectorLayer("LineString?crs=EPSG:3857&%s" % CABLE_FIELDS, name, "memory")
+    if name == "Underground cables":
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(COPIED[0][0])
+        for key, value in COPIED[0][1].items():
+            feature.setAttribute(key, value)
+        assert layer.dataProvider().addFeatures([feature])[0]
+    return layer
+
+
 # The cable layer reads its GeoPackage again, now that every table is written, as in the child above.
 cables.setDataSource("%s|layername=Underground_cables" % NET, "Underground cables", "ogr")
 slack = QgsVectorLayer("%s|layername=Optical_slack" % NET, "Optical slack", "ogr")
 breaks = QgsVectorLayer("%s|layername=Fiber_break" % NET, "Fiber break", "ogr")
 layers = [cables, slack, breaks]
 aerial = None
-if CFG.get("aerial"):
+if CFG.get("aerial") == "memory":
+    aerial = memory("Aerial cables")
+    layers.append(aerial)
+elif CFG.get("aerial"):
     aerial = QgsVectorLayer("%s|layername=Aerial_cables" % AERIAL, "Aerial cables", "ogr")
     layers.append(aerial)
-if CFG.get("namesake"):
+if CFG.get("namesake") == "memory":
+    layers.append(memory("Underground cables"))
+elif CFG.get("namesake"):
     layers.append(QgsVectorLayer("%s|layername=Underground_cables" % COPY, "Underground cables", "ogr"))
+if CFG.get("backup"):
+    layers.append(QgsVectorLayer("%s|layername=Underground_cables" % AERIAL, "Underground cables", "ogr"))
 for layer in layers:
     assert layer.isValid(), layer.name()
 project.addMapLayers(layers)
@@ -2744,7 +2768,9 @@ RESULT = {"cut": bool(CUT), "said": SAID, "holder": HOLDER, "target": target, "s
           "cables": on_disk(NET, "Underground_cables", ("fid", "naziv", "fiberq_uuid", "slack_m")),
           "slack": {r[0]: r[1:] for r in on_disk(NET, "Optical_slack", ("fiberq_uuid", "cable_fid", "cable_uuid"))},
           "breaks": {r[0]: r[1:] for r in on_disk(NET, "Fiber_break", ("fiberq_uuid", "cable_fid", "cable_uuid"))},
-          "aerial": on_disk(AERIAL, "Aerial_cables", ("fid", "naziv", "fiberq_uuid")) if aerial else []}
+          "aerial": [] if aerial is None else (
+              [[f.id(), f["naziv"], f["fiberq_uuid"]] for f in aerial.getFeatures()] if CFG["aerial"] == "memory"
+              else on_disk(AERIAL, "Aerial_cables", ("fid", "naziv", "fiberq_uuid")))}
 print("RESULT " + json.dumps(RESULT, default=str), flush=True)
 plugin.unload()
 print("DONE", flush=True)
@@ -2819,6 +2845,44 @@ def test_an_unsaved_copy_in_a_third_data_source_with_no_namesake_gives_way_at_it
     named = {key: row[1] for key, row in {**result["slack"], **result["breaks"]}.items()}
     assert named == {"s-0": new[0][2], "s-100": new[0][2], "b-50": new[0][2], "s-250": "u-c1", "s-400": "u-c1",
                      "b-300": "u-c1"}, output
+
+
+def _gave_way(result, output):
+    """The cut said that the rows follow; the paste in Aerial cables got an ID of its own at its save; the parts of
+    C-1 hold 40 and 25 m, and the loops and the break along the new part name it."""
+    assert _followed(result), output
+    pasted = [row[2] for row in result["aerial"]]
+    new = [row for row in result["cables"] if row[1] == "C-1" and row[2] != "u-c1"]
+    assert len(pasted) == 1 and len(new) == 1 and pasted[0] not in ("u-c1", new[0][2]), output
+    totals = {row[2]: row[3] for row in result["cables"] if row[1] == "C-1"}
+    assert (totals["u-c1"], totals[new[0][2]]) == pytest.approx((40.0, 25.0)), output
+    named = {key: row[1] for key, row in {**result["slack"], **result["breaks"]}.items()}
+    assert named == {"s-0": new[0][2], "s-100": new[0][2], "b-50": new[0][2], "s-250": "u-c1", "s-400": "u-c1",
+                     "b-300": "u-c1"}, output
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_an_unsaved_copy_in_a_geopackage_that_keeps_a_copy_of_the_cable_layer_gives_way_at_its_save(tmp_path, mode):
+    """C-1 pasted, unsaved, into Aerial cables of another GeoPackage, which also keeps a copy of the cable table,
+    loaded beside it under the cable layer's name (a backup of the project's GeoPackage, say). The save of the aerial
+    cables reads the layers of its own GeoPackage, where the copy of C-1 holds the ID, and gives the paste an ID of
+    its own: the cut shares the slack out, 40 and 25, says that the rows follow, and the loops and the break along
+    the new part name it once the cable layer is saved. The cut said that the ID was also used by the aerial copy,
+    kept the 65 m on the part that keeps C-1's ID and moved no row, though the paste had an ID of its own once
+    saved."""
+    result, output = _holders(tmp_path, mode=mode, case="paste", aerial=True, backup=True)
+    _gave_way(result, output)
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_an_unsaved_copy_in_a_memory_layer_beside_a_memory_copy_of_the_cables_gives_way_at_its_save(tmp_path, mode):
+    """C-1 pasted, unsaved, into Aerial cables held in memory, beside a copy of the cables held in memory under
+    the cable layer's name. Every memory layer of the session is one data source: the save of the aerial cables
+    reads the copy, which holds C-1's ID, and gives the paste an ID of its own, so the cut shares the slack out,
+    40 and 25, and says that the rows follow. The cut said that the ID was also used by the aerial copy, kept the
+    65 m on the part that keeps C-1's ID and moved no row."""
+    result, output = _holders(tmp_path, mode=mode, case="paste", aerial="memory", namesake="memory")
+    _gave_way(result, output)
 
 
 @pytest.mark.parametrize("mode", HOLDER_MODES)

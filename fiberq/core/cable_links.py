@@ -961,9 +961,10 @@ def other_holders(project, cable_layer, fid, value, standing=False, sweep=None) 
     ``sweep``, the FiberQ ID sweep that runs at the saves
     (:class:`~fiberq.core.identity_sync.IdentitySync`), will name the cable
     its original (:func:`_named_original`) and the add's own save reads the
-    cable's layer (:func:`_read_at_its_save`), so that the add gets an ID of
-    its own at that save. The namesake copies of other data sources are not
-    read.
+    cable's layer, or a saved feature holding ``value`` in the add's own data
+    source, such as a copy of the cable's layer kept there
+    (:func:`_read_at_its_save`), so that the add gets an ID of its own at that
+    save. The namesake copies of other data sources are not read.
     """
     followed = [layer for layer in (cable_layers(project) if standing else followed_layers(project))
                 if layer.fields().indexOf(UUID_FIELD) >= 0]
@@ -980,7 +981,7 @@ def other_holders(project, cable_layer, fid, value, standing=False, sweep=None) 
     others = [holder for holder in found if (holder.layer_id, holder.fid) != here]
     if standing:
         if _named_original(project, cable_layer, fid, value, sweep):
-            read = _read_at_its_save(project, cable_layer, sources, own)
+            read = _read_at_its_save(project, cable_layer, sources, own, value, sweep)
             others = [holder for holder in others if not (_waiting_holder(project, holder, sweep) and read(holder))]
         return others
     wider = [holder for holder in others
@@ -1029,9 +1030,10 @@ def _waiting_holder(project, holder, sweep=None) -> bool:
     return isinstance(layer, QgsVectorLayer) and _unsaved(layer, holder.fid, sweep)
 
 
-def _read_at_its_save(project, cable_layer, sources, own):
-    """A test of a holder of the cable's FiberQ ID in a cable layer: True when the FiberQ ID sweep at the save of
-    the holder's layer reads ``cable_layer``.
+def _read_at_its_save(project, cable_layer, sources, own, value, sweep):
+    """A test of a holder of the cable's FiberQ ID ``value`` in a cable layer: True when the FiberQ ID sweep
+    ``sweep`` at the save of the holder's layer reads ``cable_layer``, or a saved feature holding ``value`` in the
+    holder's own data source.
 
     The sweep reads the FiberQ layers of the saved layer's data source, and
     those of other data sources whose name no other data source holds
@@ -1040,21 +1042,43 @@ def _read_at_its_save(project, cable_layer, sources, own):
     read when the holder's layer is in its data source ``own`` (``sources``
     maps the cable layers to theirs), or when no other data source holds a
     FiberQ layer of the cable layer's name, as the sweep counts them over
-    the project's FiberQ layers with an ID column. Otherwise the save may
-    leave the holder the ID, and the holder counts.
+    the project's FiberQ layers with an ID column. The holder's own data
+    source counts too: there a saved feature holding ``value``, such as one
+    of a copy of the cable's layer kept in that data source, makes the
+    holder the add that gets an ID of its own (:func:`_saved_holder_in`).
+    Otherwise the save may leave the holder the ID, and the holder counts.
     """
     name = canonical_layer_name(cable_layer.name())
     shared = []
+    held = {}       # data source -> a saved feature there holds value
 
     def read(holder) -> bool:
-        if sources.get(holder.layer_id) == own:
+        source = sources.get(holder.layer_id)
+        if source == own:
             return True
         if not shared:
             layers = [layer for layer in followed_layers(project) if layer.fields().indexOf(UUID_FIELD) >= 0]
             shared.append(name in namesake_names(layers, data_source_key))
-        return not shared[0]
+        if not shared[0]:
+            return True
+        if source not in held:
+            held[source] = _saved_holder_in(project, source, value, sweep)
+        return held[source]
 
     return read
+
+
+def _saved_holder_in(project, source, value, sweep) -> bool:
+    """True when a feature of a FiberQ layer with an ID column in the data source ``source``
+    (:func:`~fiberq.core.identity_sync.data_source_key`) holds ``value``, read through the edit buffers, and is not
+    an add that no save of its edit session stored (:func:`_unsaved`)."""
+    layers = [layer for layer in followed_layers(project)
+              if layer.fields().indexOf(UUID_FIELD) >= 0 and data_source_key(layer) == source]
+    for holder in holders_of(project, [value], layers=layers).get(value, []):
+        layer = project.mapLayer(holder.layer_id)
+        if isinstance(layer, QgsVectorLayer) and not _unsaved(layer, holder.fid, sweep):
+            return True
+    return False
 
 
 def _uuid_for_waiting(project, cable_layer, fid, value, errors):
