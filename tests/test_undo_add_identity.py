@@ -28,7 +28,13 @@ whole cable once the cut is taken back (driven through the tool's own cut). On a
 shapefile or a memory layer, the same holds for one cut or several: a cut stands once saved, and until then while
 its own edit command is applied in QGIS's undo list or the part it added is still there; a cut taken back stays
 taken back once QGIS dropped that command, also when QGIS makes a later command where it was.
+
+A save that deletes features packs a shapefile, after the commit listed the fids of its adds, and the pack gives
+every later feature another fid: an add saved with such a delete is looked up by its shape, as before the commit
+said the fids (``utils.errors.packs_on_save``).
 """
+import contextlib
+
 import pytest
 from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
                        QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
@@ -1699,6 +1705,170 @@ def test_fiberq_undo_of_a_cable_cut_twice_in_an_automatic_transaction_group_on_a
             if layer.isEditable():
                 layer.rollBack()
         _automatic_groups(project, False)
+
+
+# ---------------------------------------------------------------------------
+# a shapefile, which a save that deletes packs
+# ---------------------------------------------------------------------------
+
+#: The transaction modes of Project Properties > Data Sources a shapefile is edited in: none, automatic transaction
+#: groups, which leave a shapefile out of every group, and buffered transaction groups (QGIS 3.26 and later).
+SHAPEFILE_MODES = ["disabled", "auto", "buffered"]
+
+
+@contextlib.contextmanager
+def _transaction_mode(project, mode):
+    """The project's transaction mode is ``mode`` (:data:`SHAPEFILE_MODES`) during the test, and none afterwards."""
+    from qgis.core import Qgis
+    if mode == "buffered":
+        if not hasattr(Qgis, "TransactionMode"):
+            pytest.skip("buffered transaction groups came with QGIS 3.26")
+        assert project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
+    else:
+        _automatic_groups(project, mode == "auto")
+    try:
+        yield
+    finally:
+        for layer in project.mapLayers().values():
+            if layer.isEditable():
+                layer.rollBack()
+        _automatic_groups(project, False)
+
+
+def _shapefile(project, tmp_path):
+    """The cable layer as a shapefile holding the saved line Old at fid 0, with no FiberQ ID column: a DBF keeps ten
+    characters of a column's name."""
+    layer = _cables(project, tmp_path, "shapefile", [("LineString (0 50, 20 50)", "Old", "u-old")])
+    assert layer.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    assert _rows(layer) == [(0, "Old")], "premise: Old is saved at fid 0"
+    return layer
+
+
+def _placed(layer, undo, name, y):
+    """A placement tool, the route tool say, adds the line ``name`` at height ``y`` to ``layer`` and saves it with
+    the edit session the user has open there (``add_and_save``), and FiberQ Undo records it."""
+    line = QgsFeature(layer.fields())
+    line.setGeometry(QgsGeometry.fromWkt("LineString (0 %g, 10 %g, 20 %g)" % (y, y, y)))
+    line["naziv"] = name
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [line], errors), errors.message()
+    undo.record_add(layer, line)
+
+
+def _user_edit(layer, title, change):
+    """An edit of the user's in ``layer``'s edit session, opened if need be, as one edit command."""
+    assert layer.isEditable() or layer.startEditing()
+    layer.beginEditCommand(title)
+    assert change()
+    layer.endEditCommand()
+
+
+def _drawn(layer, name, y):
+    """The user draws the line ``name`` at height ``y`` with QGIS's Add Line Feature."""
+    line = QgsFeature(layer.fields())
+    line.setGeometry(QgsGeometry.fromWkt("LineString (0 %g, 20 %g)" % (y, y)))
+    line["naziv"] = name
+    _user_edit(layer, "Feature added", lambda: layer.addFeature(line))
+
+
+def _deleted(layer, name):
+    """The user deletes the line ``name`` with QGIS's Delete Selected."""
+    fid = _fid_named(layer, name)
+    _user_edit(layer, "Features deleted", lambda: layer.deleteFeature(fid))
+
+
+def _undone(undo, layer):
+    """Undo (FiberQ) pressed until FiberQ's list is empty, five times at most, the layer saved after a press that
+    left it in an edit session: what each press answered and said."""
+    said = []
+    for _press in range(5):
+        if not undo._undo_stack:
+            break
+        before = len(undo.iface.bar.messages)
+        said.append((undo.undo(), undo.iface.bar.messages[before:]))
+        if layer.isEditable():
+            assert layer.commitChanges(), layer.commitErrors()
+    return said
+
+
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_removes_the_lines_a_placement_tool_saved_with_a_delete_of_the_users_on_a_shapefile(
+        project, tmp_path, lay, mode):
+    """The user deletes Old, saved at fid 0 of a shapefile, and leaves the delete unsaved; a placement tool adds the
+    line A, which saves the user's edit session with it, and then the line B. The save that deletes packs the
+    shapefile, after the commit listed A at fid 1: A is at fid 0 then, and B is saved at fid 1. FiberQ Undo removes
+    B, then A. It recorded A at fid 1, so once B was gone it found nothing there, said nothing and dropped the
+    operation, and A stayed."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _deleted(layer, "Old")
+        _placed(layer, undo, "A", 0.0)
+        _placed(layer, undo, "B", 10.0)
+        assert _rows(layer) == [(0, "A"), (1, "B")], "premise: the pack moved A to fid 0, and B is at fid 1"
+        said = _undone(undo, layer)
+        assert [answer for answer, _messages in said] == [True, True], said
+        assert _rows(layer) == []
+
+
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_keeps_a_line_the_user_drew_after_a_save_that_packed_a_shapefile(project, tmp_path, lay, mode):
+    """The user deletes Old (fid 0) and leaves the delete unsaved; a placement tool adds A, which saves that session
+    with it, and the pack moves A to fid 0, where the commit had listed it at fid 1. The user then draws U with QGIS
+    and saves: U is at fid 1. FiberQ Undo removes A, and U stays. It removed U, the user's own line, and A
+    stayed."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _deleted(layer, "Old")
+        _placed(layer, undo, "A", 0.0)
+        _drawn(layer, "U", -50.0)
+        assert layer.commitChanges(), layer.commitErrors()
+        assert _rows(layer) == [(0, "A"), (1, "U")], "premise: the pack moved A to fid 0, and U is at fid 1"
+        said = _undone(undo, layer)
+        assert [answer for answer, _messages in said] == [True], said
+        assert _rows(layer) == [(0, "U")]
+
+
+@pytest.mark.parametrize("after", ["nothing", "an attribute edit", "a vertex moved", "a later line deleted",
+                                   "a second line placed"])
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_removes_the_lines_a_placement_tool_saved_on_a_shapefile(project, tmp_path, lay, mode, after):
+    """A placement tool adds A to a shapefile holding Old, with no delete in the user's edit session. Then nothing
+    happens, the user changes an attribute of A or moves a vertex of it, or draws U, saves and deletes U, each
+    saved, or the tool adds a second line B. FiberQ Undo removes the lines the tool added and nothing else, as
+    FiberQ 1.7.0 did."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _placed(layer, undo, "A", 0.0)
+        a = _fid_named(layer, "A")
+        if after == "an attribute edit":
+            tip = layer.fields().indexOf("tip")
+            _user_edit(layer, "Attribute changed", lambda: layer.changeAttributeValue(a, tip, "edited"))
+        elif after == "a vertex moved":
+            shape = QgsGeometry(layer.getFeature(a).geometry())
+            assert shape.moveVertex(10.0, 7.0, 1)
+            _user_edit(layer, "Vertex moved", lambda: layer.changeGeometry(a, shape))
+        elif after == "a later line deleted":
+            _drawn(layer, "U", -50.0)
+            assert layer.commitChanges(), layer.commitErrors()
+            _deleted(layer, "U")
+        elif after == "a second line placed":
+            _placed(layer, undo, "B", 10.0)
+        if layer.isEditable():
+            assert layer.commitChanges(), layer.commitErrors()
+        said = _undone(undo, layer)
+        assert said and all(answer for answer, _messages in said), said
+        assert _rows(layer) == [(0, "Old")]
+
+
+@pytest.mark.parametrize("storage", ["shapefile", "gpkg", "memory"])
+def test_packs_on_save_names_a_shapefile_and_no_other_layer(project, tmp_path, storage):
+    """A save that deletes features packs a shapefile, which gives its later features other fids; a GeoPackage and
+    a memory layer keep every fid."""
+    from fiberq.utils.errors import packs_on_save
+    assert packs_on_save(_cables(project, tmp_path, storage)) is (storage == "shapefile")
 
 
 # ---------------------------------------------------------------------------

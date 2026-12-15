@@ -341,11 +341,16 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     feature this cannot match keeps its temporary id, and the commit's answer
     is :func:`check_commit`'s either way. In an automatic transaction group
     ``addFeature`` writes at once and gives the saved fid itself, and nothing
-    here changes it.
+    here changes it. A shapefile is packed at a save that deletes features
+    (:func:`packs_on_save`), after the commit listed its adds, so the fids
+    listed then are the ones before the pack: the features keep their
+    temporary ids, and the undo record looks each one up by its shape, as it
+    did before.
     """
     try:
         buffer = layer.editBuffer()
         pending = sorted(buffer.addedFeatures(), reverse=True) if buffer is not None else []
+        packed = bool(buffer is not None and buffer.deletedFeatureIds()) and packs_on_save(layer)
         signal = layer.committedFeaturesAdded
     except (AttributeError, RuntimeError) as exc:
         # Not a vector layer, or its C++ object is gone: check_commit says so.
@@ -361,9 +366,19 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
         committed = check_commit(layer, errors, what)
     finally:
         signal.disconnect(took)
-    if committed:
+    if committed and not packed:
         _take_saved_ids(features, pending, saved)
     return committed
+
+
+def packs_on_save(layer) -> bool:
+    """True when a save that deletes features gives ``layer``'s later features other fids: an OGR shapefile, which
+    the save packs then."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "ESRI Shapefile"
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def _take_saved_ids(features, pending, saved) -> None:
@@ -573,4 +588,4 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
 
 
 __all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',
-           'report_error']
+           'packs_on_save', 'report_error']
