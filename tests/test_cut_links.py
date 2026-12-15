@@ -632,8 +632,10 @@ def test_terminal_slacks_generated_on_both_parts_before_the_save_count_on_the_pa
     (65.0, ("new", 50.0), False, (40.0, 50.0)),
     (65.0, ("root", 0.0), False, (0.0, 25.0)),
     (65.0, None, True, (60.0, 25.0)),
+    (65.0, ("new", 0.0), False, (40.0, 25.0)),
+    (65.0, ("root", 65.0), False, (40.0, 25.0)),
 ], ids=["35 m typed before the cut", "100 m typed on the root", "50 m typed on the new part", "0 m typed on the root",
-        "a loop lengthened, unsaved"])
+        "a loop lengthened, unsaved", "0 m typed on the new part, its loops", "65 m typed on the root, its loops"])
 def test_a_slack_total_typed_after_the_cut_is_kept_at_the_save(
         hooked, instance, tmp_path, stored, typed, lengthened, totals):
     """Cut, then a slack total typed on one part before the save: the save keeps it, and the other part's total is
@@ -641,8 +643,10 @@ def test_a_slack_total_typed_after_the_cut_is_kept_at_the_save(
     loops plus the metres typed beyond them before the cut (mutant: without those metres); with the loop s-250
     lengthened from 30 to 50 m in the slack layer's edit buffer, unsaved, the root counts it as the pass writes
     it, before the slack layer's save counts again (mutant: a total that reads otherwise than the loops naming the
-    part before the move is kept). Before, the save counted every total again: the typed 100, 50 and 0 m became
-    40, 25 and 40 m."""
+    part before the move is kept). A total typed that is the sum of the loops naming the part until the save, 0 m
+    on the new part or C-1's 65 m on the root, is counted again too, as the figure FiberQ's slack tools write
+    (mutant: a total that reads as those loops is kept). Before, the save counted every total again: the typed
+    100, 50 and 0 m became 40, 25 and 40 m."""
     network = Network(instance, str(tmp_path / "network.gpkg"), stored=stored)
     assert _cut(_tool(hooked), network.cables, CUT)
     if typed is not None:

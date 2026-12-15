@@ -818,8 +818,11 @@ two parts." At the save, each slack loop and fibre break moves to the part it li
 cut stays on the longer part), and a fibre break on a part that no longer starts where the cable
 started is measured again from that part's start. The new part joins each relation of the cable,
 next to the part it was cut from, and the pass-through marks along it move with it. Each part's
-slack is then its own loops, the slack typed by hand staying on the longer part. A part you cut
-again before saving counts as a part of the same cable. If you are still editing the cable, slack or
+slack is then its own loops, the slack typed by hand before the cut staying on the longer part. A
+slack total you type on a part after its last cut stays as you typed it, unless it is the total the
+cut gave that part or the sum of the loops tied to it until the save (for the new part, 0 m unless
+you placed loops on it after the cut): that part is then counted as above. A part you cut again
+before saving counts as a part of the same cable. If you are still editing the cable, slack or
 fibre break layer at that moment (Save Layer Edits keeps editing), the changes join your edits, and
 the message bar names the layers to save. When the save happens as the project closes, the slack
 loops and fibre breaks still move, also in a layer you are still editing, unless that layer has
