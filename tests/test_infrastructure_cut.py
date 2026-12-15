@@ -490,6 +490,108 @@ def test_a_new_part_that_would_break_a_unique_column_is_refused_before_anything_
 
 
 # ---------------------------------------------------------------------------
+# A line added in the edit session before a column was added to its layer's data source
+# ---------------------------------------------------------------------------
+
+def _added_before_a_column(project, name, fields, values, column=None):
+    """The memory line layer ``name`` with the columns ``fields`` (its URI's ``field=`` list), holding the saved
+    line R, in edit mode; ``column`` (a QgsField) added in the edit session, if given; the line N (0 0, 10 0, 20 0)
+    added there with ``values`` and left unsaved: (layer, N)."""
+    layer = QgsVectorLayer("LineString?crs=EPSG:3857&" + fields, name, "memory")
+    saved = _feature(layer, QgsGeometry.fromWkt("LineString (0 50, 20 50)"))
+    assert layer.dataProvider().addFeatures([saved])[0]
+    project.addMapLayer(layer)
+    assert layer.startEditing()
+    if column is not None:
+        assert layer.addAttribute(column)
+    line = _feature(layer, QgsGeometry.fromWkt("LineString (0 0, 10 0, 20 0)"), **values)
+    assert layer.addFeature(line)
+    return layer, line
+
+
+def _lengths(layer, name=None):
+    """The length in map units of each line of ``layer``, or of each one named ``name``, sorted."""
+    return sorted(round(f.geometry().length(), 3) for f in layer.getFeatures() if name is None or f["naziv"] == name)
+
+
+def _cut_at_12(tool, layer, fid):
+    """The cut of feature ``fid`` of ``layer`` at (12, 0), with a cross 1 map unit wide."""
+    tool._map_tol = lambda: 1.0
+    return tool._split_feature_at_point(layer, layer.getFeature(fid), QgsPointXY(12.0, 0.0))
+
+
+@pytest.mark.parametrize("name, fields", [
+    ("Lines", "field=naziv:string"),
+    ("Underground cables", CABLE_FIELDS.replace("&field=fiberq_uuid:string", "")),
+])
+def test_a_line_added_before_its_layer_got_a_fiberq_id_column_is_cut(instance, tool, name, fields):
+    """N is added in the edit session of a line layer with no FiberQ ID column, a cable layer or another, and left
+    unsaved; FiberQ then adds the column to the layer's data source (``ensure_uuid_field``), and N is cut 12 m along
+    its 20. N is cut: the 12 m part keeps the feature, the 8 m part is a new feature with a FiberQ ID of its own,
+    the message says so, and the save keeps both parts. QGIS 3.22 hands out N's values one short then, and the Cut
+    stopped with an error (KeyError); QGIS 3.40, 4.2 and 4.4 hand them out with a blank at the end."""
+    from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+    layer, line = _added_before_a_column(instance, name, fields, {"naziv": "N"})
+    assert ensure_uuid_field(layer) and layer.fields().indexOf("fiberq_uuid") >= 0, "premise: the column was added"
+    assert _cut_at_12(tool, layer, line.id()), tool.iface.bar.messages[-1:]
+    assert tool.iface.bar.messages[-1] == (
+        "%s 'N' (ID %d) was cut: the 12.0 m part keeps the feature and the 8.0 m part is a new feature. Save %s to"
+        " keep the cut, or take it back with QGIS's Undo." % (name, line.id(), name))
+    assert (_lengths(layer), _lengths(layer, "N")) == ([8.0, 12.0, 20.0], [8.0, 12.0])
+    new = [f for f in layer.getFeatures() if f.id() < 0 and f.id() != line.id()]
+    assert len(new) == 1 and not is_blank(new[0]["fiberq_uuid"]), "the new part has no FiberQ ID of its own"
+    assert layer.undoStack().count() == 2, "the add of N and the cut, one edit command each"
+    assert layer.commitChanges(), layer.commitErrors()
+    assert (_lengths(layer), _lengths(layer, "N")) == ([8.0, 12.0, 20.0], [8.0, 12.0])
+
+
+def test_a_line_added_before_its_layer_got_a_name_column_is_cut(instance, tool):
+    """N is added in the edit session of a line layer with a ``tip`` column only and left unsaved; a ``naziv``
+    column, which names a line in the Cut's messages, is then added to the layer's data source, and N is cut 12 m
+    along its 20. N is cut, and the message names it by its layer and fid, as a line with no name. QGIS 3.22 hands
+    out N's values one short then, and the Cut stopped with an error (KeyError) as it looked for N's name."""
+    from fiberq.utils.compat import FieldType, new_field
+    layer, line = _added_before_a_column(instance, "Lines", "field=tip:string", {"tip": "t"})
+    assert layer.dataProvider().addAttributes([new_field("naziv", FieldType.String)])
+    layer.updateFields()
+    assert layer.fields().names() == ["tip", "naziv"], "premise: the column was added"
+    assert _cut_at_12(tool, layer, line.id()), tool.iface.bar.messages[-1:]
+    assert tool.iface.bar.messages[-1] == (
+        "Lines (ID %d) was cut: the 12.0 m part keeps the feature and the 8.0 m part is a new feature. Save Lines to"
+        " keep the cut, or take it back with QGIS's Undo." % line.id())
+    assert _lengths(layer) == [8.0, 12.0, 20.0]
+
+
+def test_a_line_whose_values_do_not_line_up_with_the_columns_is_cut_only_once_saved(instance, tool):
+    """The user adds the column ``note`` in the edit session of Lines, then N with a note, and leaves both unsaved;
+    FiberQ then adds a FiberQ ID column to the layer's data source, which comes before ``note``. QGIS 3.22 hands out
+    N's values as they were, two values for three columns, the note where the FiberQ ID column is: the Cut writes
+    nothing and says why. Once Lines is saved, N's values line up with the columns, and N is cut with its note on
+    both parts. The Cut stopped with an error (KeyError) halfway through its edit command, with its shape change
+    made. QGIS 3.40, 4.2 and 4.4 hand out N's values with a blank at the end, and the test is skipped there."""
+    from fiberq.utils.compat import FieldType, new_field
+    from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+    layer, line = _added_before_a_column(instance, "Lines", "field=naziv:string", {"naziv": "N", "note": "kept"},
+                                         column=new_field("note", FieldType.String))
+    assert ensure_uuid_field(layer)
+    assert layer.fields().names() == ["naziv", "fiberq_uuid", "note"], "premise: the column comes before note"
+    if layer.getFeature(line.id()).attributeCount() == layer.fields().count():
+        pytest.skip("this QGIS hands out N's values with a blank at the end")
+    commands = layer.undoStack().count()
+    assert not _cut_at_12(tool, layer, line.id()), "the cut went through"
+    assert tool.iface.bar.messages[-1] == (
+        "A column was added to Lines after Lines 'N' (ID %d), so its values do not line up with the columns until"
+        " Lines is saved, and nothing was cut. Save Lines, then cut it." % line.id())
+    assert layer.undoStack().count() == commands and _lengths(layer) == [20.0, 20.0]
+    assert layer.commitChanges(), layer.commitErrors()
+    saved = next(f for f in layer.getFeatures() if f["naziv"] == "N")
+    assert (saved["note"], is_blank(saved["fiberq_uuid"])) == ("kept", True), "the save did not line N's values up"
+    assert _cut_at_12(tool, layer, saved.id()), tool.iface.bar.messages[-1:]
+    assert sorted((str(f["note"]), round(f.geometry().length(), 3)) for f in layer.getFeatures()
+                  if f["naziv"] == "N") == [("kept", 8.0), ("kept", 12.0)]
+
+
+# ---------------------------------------------------------------------------
 # An automatic transaction group: QGIS's Undo, Redo and Undo of a cut
 # ---------------------------------------------------------------------------
 

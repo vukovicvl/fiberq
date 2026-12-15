@@ -1707,6 +1707,34 @@ def test_fiberq_undo_of_a_cable_cut_twice_in_an_automatic_transaction_group_on_a
         _automatic_groups(project, False)
 
 
+def test_fiberq_undo_of_a_cable_cut_after_its_layer_got_a_fiberq_id_column_removes_nothing_and_says_so(
+        project, lay, cut, undo_warnings):
+    """A placement tool adds C to a memory cable layer with no FiberQ ID column and leaves it in the user's edit
+    session (``add_and_save`` with ``save_open_session=False``); FiberQ then adds the column to the layer's data
+    source (``ensure_uuid_field``), and Cut infrastructure cuts C 12 m along its 20. FiberQ Undo of the add removes
+    nothing and says that Cut infrastructure has cut the feature in two since, and FiberQ Undo logs nothing. QGIS
+    3.22 hands out C's values one short then, and the Cut stopped with an error (KeyError)."""
+    from fiberq.utils.uuid_utils import ensure_uuid_field
+    _manager, undo, iface = lay
+    cables = QgsVectorLayer(NO_ID_URI, "Kablovi_podzemni", "memory")
+    project.addMapLayer(cables)
+    assert cables.startEditing()
+    added = QgsFeature(cables.fields())
+    added.setGeometry(QgsGeometry.fromWkt(STREET))
+    added["naziv"] = "C"
+    errors = OperationErrors("test", None)
+    assert add_and_save(cables, [added], errors, save_open_session=False), errors.message()
+    undo.record_add(cables, added)
+    assert ensure_uuid_field(cables), "premise: the FiberQ ID column was added"
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    parts = _rows(cables)
+    assert len(parts) == 2, "premise: C is in two parts"
+    assert undo_warnings == []
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable it added"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+
+
 # ---------------------------------------------------------------------------
 # a shapefile, which a save that deletes packs
 # ---------------------------------------------------------------------------

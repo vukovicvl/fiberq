@@ -901,7 +901,7 @@ class FiberQUndoManager:
             here = (layer.id(), int(fid))
             index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
             feature = layer.getFeature(int(fid))
-            uuid = feature.attribute(index) if index >= 0 and feature.isValid() else None
+            uuid = feature.attribute(index) if feature.isValid() and 0 <= index < feature.attributeCount() else None
             uuid = None if is_blank(uuid) else str(uuid)
             new_uuid = None if is_blank(new_uuid) else str(new_uuid)
             shape = None

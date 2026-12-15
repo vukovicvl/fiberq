@@ -808,7 +808,10 @@ kept. The message bar gives the length of each part, for example "Underground ca
 was cut: the 120.0 m part keeps its FiberQ ID and the 80.0 m part is a new feature. Save Underground
 cables to keep the cut, or take it back with QGIS's Undo." Nothing is cut when you click at an end
 of the line, when the layer cannot be edited, or when the new part would break a NOT NULL or UNIQUE
-rule of the layer's data source; the message bar says why.
+rule of the layer's data source. In QGIS 3.22 nothing is cut either when a column was added to the
+layer's data source after the line, while the line was not saved yet, and the layer already had a
+column added in that edit session: until you save the layer, the line's values do not line up with
+the layer's columns. The message bar says why.
 
 From FiberQ 1.8.0 the slack loops, fibre breaks, relations and pass-through marks tied to a cut
 cable follow its parts when you save the cable layer; until then they stay tied to the longer part,

@@ -21,7 +21,11 @@ Each part's lengths are measured as before (``_update_length_fields``).
 keep the rules of the layer's data source (a NOT NULL or UNIQUE column, read
 by ``QgsVectorLayerUtils.validateAttribute``; the key aside): otherwise
 nothing is cut and the message says why. A column QGIS works out itself, a
-virtual field or a joined column, is neither written nor checked. On a cable
+virtual field or a joined column, is neither written nor checked. A line
+added in the edit session before a column was added to the layer's data
+source reads blank in that column (:func:`_every_value`); when a column added
+in the edit session comes after its values, they do not line up with the
+columns until the save, and nothing is cut. On a cable
 layer, a FiberQ ID that another cable holds too, and will still hold once the
 layers are saved (:func:`fiberq.core.cable_links.other_holders`, standing: a
 copy of the cables in another data source, such as the Preview Map's, does
@@ -123,6 +127,10 @@ _SHARED = QT_TRANSLATE_NOOP(
     " B4.")
 _AT_END = QT_TRANSLATE_NOOP('FiberQCut', "Click away from the ends of the line to cut it.")
 _GONE = QT_TRANSLATE_NOOP('FiberQCut', "{what} is no longer in {layer}, so nothing was cut.")
+_UNALIGNED = QT_TRANSLATE_NOOP(
+    'FiberQCut',
+    "A column was added to {layer} after {what}, so its values do not line up with the columns until {layer} is"
+    " saved, and nothing was cut. Save {layer}, then cut it.")
 _EMPTY = QT_TRANSLATE_NOOP('FiberQCut', "{what} has no shape to cut, so nothing was cut.")
 _UNSUPPORTED = QT_TRANSLATE_NOOP('FiberQCut', "{layer} cannot hold the two parts of {what}, so nothing was cut.")
 _NOT_EDITABLE = QT_TRANSLATE_NOOP('FiberQCut', "{layer} cannot be edited, so nothing was cut.")
@@ -161,6 +169,35 @@ def _stored(fields, index) -> bool:
     else:   # QGIS 3.22 has them on QgsFields only
         computed = (QgsFields.FieldOrigin.OriginExpression, QgsFields.FieldOrigin.OriginJoin)
     return fields.fieldOrigin(index) not in computed
+
+
+def _of_data_source(fields, index) -> bool:
+    """True for a column of the layer's data source: not one added in the edit session, a joined one or a virtual
+    field."""
+    kinds = getattr(Qgis, "FieldOrigin", None)
+    if kinds is not None and hasattr(kinds, "Provider"):
+        return fields.fieldOrigin(index) == kinds.Provider
+    return fields.fieldOrigin(index) == QgsFields.FieldOrigin.OriginProvider   # QGIS 3.22 has it on QgsFields only
+
+
+def _every_value(layer, feature):
+    """``feature``'s values, one for each column of ``layer``; None when they do not line up with the columns.
+
+    QGIS 3.22 hands out a feature added in the edit session before a column
+    was added to the layer's data source with the values it had then, one
+    short for each such column; QGIS 3.40, 4.2 and 4.4 add a blank for each
+    at the end. A column added to the data source comes after the data
+    source's other columns and before the columns added in the edit session:
+    a blank at the end is such a column's value when every column after the
+    feature's values is one of the data source's. Otherwise the values line
+    up with the columns only once the layer is saved.
+    """
+    values = feature.attributes()
+    fields = layer.fields()
+    missing = range(len(values), fields.count())
+    if not all(_of_data_source(fields, index) for index in missing):
+        return None
+    return values + [None] * len(missing)
 
 
 def _same(a, b) -> bool:
@@ -310,6 +347,11 @@ class InfrastructureCutTool(QgsMapTool):
             self._flash(safe_format(_tr(_GONE), _GONE, what=feature_label(layer, feat), layer=layer.name()))
             return False
         what = feature_label(layer, current)
+        values = _every_value(layer, current)
+        if values is None:
+            self._flash(safe_format(_tr(_UNALIGNED), _UNALIGNED, what=what, layer=layer.name()))
+            return False
+        current.setAttributes(values)
         plan = line_cut.plan_cut(current.geometry(), cut_pt, self._map_tol(), layer.wkbType(),
                                  measure=lambda half: self._metres(half, layer))
         if isinstance(plan, str):
@@ -596,14 +638,16 @@ class InfrastructureCutTool(QgsMapTool):
         open edit command: None, or what the layer refused.
 
         A length the length update wrote at the shape change is read back and
-        compared, and overwritten inside the command.
+        compared, and overwritten inside the command. A column the feature has
+        no value in yet (:func:`_every_value`) reads blank.
         """
         if not layer.changeGeometry(fid, keep.geometry()):
             return _tr(_REFUSED_SHAPE)
         now = layer.getFeature(fid)
+        held = now.attributeCount()
         fields = layer.fields()
         for index in range(fields.count()):
-            value, old = keep.attribute(index), now.attribute(index)
+            value, old = keep.attribute(index), now.attribute(index) if index < held else None
             if _same(value, old) or not _stored(fields, index):
                 continue
             if not layer.changeAttributeValue(fid, index, value, old):
