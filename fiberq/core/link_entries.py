@@ -58,8 +58,8 @@ and an element first on the layer its pair names:
   names a feature holding another FiberQ ID, or, after a save that numbered
   the layer again, named no feature or such a feature before the save: it is
   set aside as above, first, so that the cable now at its key can have it. A
-  key whose layer is not in the project, or whose feature holds no FiberQ ID,
-  keeps its record.
+  key whose layer is not in the project, or is not a cable layer FiberQ reads
+  (one renamed, say), or whose feature holds no FiberQ ID, keeps its record.
 
 An entry's own data source, for the near layers, is that of the layer its
 pair names, when that layer is in the project; otherwise every holder counts.
@@ -70,7 +70,8 @@ are one), so a heal of healed entries writes nothing.
 **A cut cable** (:mod:`fiberq.core.cut_links`, once the cut is saved): each
 new part joins the relations of the cable next to the part it was cut from
 (:func:`add_member_next_to`), and the elements along it leave the cable's
-record for one of its own (:func:`split_latent_record`).
+record, or the record set aside for the cable, for one of its own
+(:func:`split_latent_record`).
 
 The rules are plain Python, with no QGIS import at module level, so the pure
 test stage runs them; the functions after them read the project through QGIS
@@ -886,9 +887,12 @@ class _Lookup:
     def dead(self, layer_id, fid, value) -> bool:
         """The ``dead`` of :func:`park_latent`: no cable holds ``value``, saved or not, and the key's feature holds
         another FiberQ ID; in a layer a save numbered again, the key named no feature before the save, or one
-        holding another FiberQ ID. False when the key's layer is not in the project, or its feature holds no
-        FiberQ ID."""
+        holding another FiberQ ID. False when the key's layer is not in the project, or is not a cable layer FiberQ
+        reads (one renamed, say: the holders are looked up in those layers alone), or its feature holds no FiberQ
+        ID."""
         if not value or self.holders["cable"].get(value) or self.project.mapLayer(layer_id) is None:
+            return False
+        if layer_id not in self.rules["cable"].by_id:
             return False
         if layer_id in self.before:
             uuids = self.before[layer_id]

@@ -9,8 +9,9 @@ its cable, and the pass-through elements along the new part stayed in the other 
 layer's save went through, each loop and break goes to the part it lies nearest to, a break on a part that no
 longer starts where the cable did is measured again from that part's start, in the CRS the cut was made in, each
 new part joins the relations next to the part it was cut from, the pass-through elements along it move to a record
-of its own, and each part's slack total is its own loops, a hand-typed remainder staying on the part that kept the
-feature at each cut, of the cable or of a new part cut again.
+of its own, from the record set aside for the cable too when it came back since it was gone, and each part's slack
+total is its own loops, a hand-typed remainder staying on the part that kept the feature at each cut, of the cable
+or of a new part cut again.
 
 The first part drives the tool on GeoPackage layers of QgsProject.instance(), which the tool reads, with the
 commit-time hooks attached as initGui attaches them and the plugin's queue of cut cables made as the plugin makes
@@ -31,7 +32,7 @@ import time
 
 import pytest
 from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
-                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer, QgsWkbTypes)
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtWidgets import QMessageBox
 
@@ -734,6 +735,248 @@ def test_pass_through_elements_that_stay_on_the_part_that_kept_the_cable_are_nam
         reason = "p-50 (the part it lies along, feature 3, has a record of its own)"
     said = "Underground cables: 1 pass-through element(s) of the cut cable u-c1 stay on the part that kept it: %s"
     assert [line for line in lines if "pass-through element" in line] == [said % reason]
+
+
+@pytest.mark.parametrize("case", ["split", "feature gone", "key held", "root's key held"])
+def test_a_record_set_aside_for_a_cable_that_came_back_is_split_where_it_is(hooked, instance, tmp_path, case):
+    """C-1's pass-through record is set aside under its FiberQ ID, as a heal leaves the record of a cable that was
+    gone, and C-1 holds that ID again, as when it is pasted back. The cut splits the record where it is: p-50, along
+    the new part, goes to a record of the new part's own, and p-300 stays set aside, where C-1 finds it, until the
+    next Project > Save puts it under C-1's key. An element whose feature is gone, or one along the new part when
+    the part's key holds a record already, stays set aside, and one WARNING line names it. A record under C-1's key
+    keeping the FiberQ ID of a cable that is gone is left where it is, and the save sets it aside in its turn.
+    Before, the cut left the set-aside record whole and logged nothing (mutants: the set-aside record not read,
+    and its split not written back)."""
+    network = Network(instance, str(tmp_path / "network.gpkg"))
+    latent = network.entry(LATENT)
+    key, new_key = "%s:1" % network.cables.id(), "%s:3" % network.cables.id()
+    aside = latent["cables"].pop(key)
+    stale = {"elements": [{"layer_id": network.poles.id(), "fid": 98, "element_uuid": "p-stale", "latent": True}]}
+    if case == "feature gone":
+        aside["elements"].insert(0, {"layer_id": network.poles.id(), "fid": 99, "element_uuid": "p-gone",
+                                     "latent": True})
+    elif case == "key held":
+        latent["cables"][new_key] = stale
+    elif case == "root's key held":
+        latent["cables"][key] = dict(stale, cable_uuid="u-gone")
+    latent["detached"] = {"u-c1": aside}
+    instance.writeEntry(SCOPE, LATENT, json.dumps(latent))
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), network.cables, CUT)
+        _save(network.cables)
+        _settle()
+
+    new_uuid, new_fid = network.new_part()
+    assert new_fid == 3, "premise: the new part is saved as feature 3"
+
+    def listed(record):
+        return [element["element_uuid"] for element in record["elements"]]
+
+    entry = network.entry(LATENT)
+    stays = {"split": ["p-300"], "feature gone": ["p-gone", "p-300"], "key held": ["p-50", "p-300"],
+             "root's key held": ["p-300"]}[case]
+    assert listed(entry["detached"]["u-c1"]) == stays
+    if case == "root's key held":
+        assert entry["cables"][key] == dict(stale, cable_uuid="u-gone")
+    if case == "key held":
+        assert entry["cables"][new_key] == stale
+    else:
+        assert listed(entry["cables"][new_key]) == ["p-50"] and entry["cables"][new_key]["cable_uuid"] == new_uuid
+    reason = {"feature gone": "p-gone (its feature was not found)",
+              "key held": "p-50 (the part it lies along, feature 3, has a record of its own)"}.get(case)
+    said = "Underground cables: 1 pass-through element(s) of the cut cable u-c1 stay on the part that kept it: %s"
+    assert [line for line in lines if "pass-through element" in line] == ([said % reason] if reason else [])
+    if case in ("split", "root's key held"):
+        assert instance.write(str(tmp_path / "network.qgs"))
+        entry = network.entry(LATENT)
+        assert listed(entry["cables"][key]) == ["p-300"] and entry["cables"][key]["cable_uuid"] == "u-c1"
+        assert entry.get("detached", {}) == ({"u-gone": dict(stale, cable_uuid="u-gone")}
+                                             if case == "root's key held" else {})
+
+
+TB_ROWS = (("TB 2", "u-tb2", 50.0, 201.0), ("TB 3a", "u-tb3a", 20.0, 301.0), ("TB 3b", "u-tb3b", 80.0, 301.0))
+
+
+def _cables_and_boxes(project):
+    """Memory cables C-1 to C-4 (u-c1 to u-c4), 100 map units each along y = 100 n, numbered 1 to 4, and terminal
+    boxes beside them: TB 2 by C-2, TB 3a and TB 3b by C-3, 20 and 80 map units from its start."""
+    cables = QgsVectorLayer("LineString?crs=EPSG:3857&" + CABLE_FIELDS, "Underground cables", "memory")
+    assert cables.dataProvider().addFeatures([
+        _feature(cables, _line(0.0, 100.0, y=100.0 * n), naziv="C-%d" % n, od="", do="", duzina_m=72.8, slack_m=0.0,
+                 total_len_m=72.8, fiberq_uuid="u-c%d" % n) for n in (1, 2, 3, 4)])[0]
+    boxes = QgsVectorLayer("Point?crs=EPSG:3857&" + POLE_FIELDS, "TB", "memory")
+    assert boxes.dataProvider().addFeatures([_feature(boxes, _point(x, y), naziv=naziv, fiberq_uuid=value)
+                                             for naziv, value, x, y in TB_ROWS])[0]
+    project.addMapLayers([cables, boxes])
+    return cables
+
+
+def _with_windows(plugin):
+    """The plugin with what the pass-through windows read through it: its data, relations and cable managers."""
+    from fiberq.core.cable_manager import CableManager
+    from fiberq.core.data_manager import DataManager
+    from fiberq.core.relations_manager import RelationsManager
+
+    plugin.data_manager = DataManager(plugin.iface, plugin)
+    plugin.relations_manager = RelationsManager(plugin.data_manager)
+    plugin.cable_manager = CableManager(plugin.iface, None, plugin.data_manager, None)
+    return plugin
+
+
+def _window(plugin, cables, feature, marks=(), save=False):
+    """Latent elements - editing of ``feature``, opened as the list's Edit button opens it: ``{box: 'YES' or 'NO'}``
+    as it shows them, then the boxes ``marks`` toggled and Save, when ``save``."""
+    from fiberq.dialogs.latent_dialog import CablePitstopsDialog
+
+    dialog = CablePitstopsDialog(plugin, cables, feature, {"layer_id": cables.id(), "fid": feature.id(),
+                                                           "fiberq_uuid": feature["fiberq_uuid"]},
+                                 plugin._load_latent())
+    shown = {dialog.tbl.item(row, 1).text(): dialog.tbl.item(row, 2).text() for row in range(dialog.tbl.rowCount())}
+    for row in range(dialog.tbl.rowCount()):
+        if dialog.tbl.item(row, 1).text() in marks:
+            dialog._toggle_row(dialog.tbl.item(row, 2))
+    if save:
+        dialog._on_save()
+        assert dialog.result() == dialog.DialogCode.Accepted, "the window saved"
+    return shown
+
+
+def _by(cables, value):
+    (found,) = [feature for feature in cables.getFeatures() if feature["fiberq_uuid"] == value]
+    return found
+
+
+def _the_cables(project, name="Underground cables"):
+    (layer,) = [layer for layer in project.mapLayers().values() if layer.name() == name]
+    return layer
+
+
+def _delete(cables, value):
+    """Cable ``value`` deleted with QGIS's own tools, and saved."""
+    assert cables.startEditing() and cables.deleteFeature(_by(cables, value).id())
+    _save(cables)
+
+
+def _save_all(plugin, path, monkeypatch):
+    """FiberQ's Save all into the GeoPackage ``path``: every layer written there and read from it, numbered again."""
+    from fiberq.core import export_manager
+
+    monkeypatch.setattr(export_manager.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *args, **kwargs: (str(path), "")))
+    export_manager.ExportManager(plugin.iface).save_all_layers_to_gpkg()
+
+
+def _cut_c3_at_40(plugin, cables):
+    """Cut infrastructure, as a click 40 map units along C-3 cuts it: the 60 map unit part keeps C-3, TB 3a lies
+    along the new part. The cut saved; the new part, as saved."""
+    assert cables.startEditing()
+    tool = _tool(plugin)
+    assert tool._split_feature_at_point(cables, _by(cables, "u-c3"), QgsPointXY(X + 40.0, Y + 300.0))
+    _save(cables)
+    _settle()
+    parts = [feature for feature in cables.getFeatures() if feature["naziv"] == "C-3"]
+    (new,) = [feature for feature in parts if feature["fiberq_uuid"] != "u-c3"]
+    return new
+
+
+def _marks_after_the_cut(plugin, instance, cables, new, tmp_path):
+    """What the user sees once the cut is saved and the project saved: each part's window, the bundle's stops."""
+    from fiberq.core.interchange_bundle import InterchangeBundleWriter
+
+    assert instance.write(str(tmp_path / "project.qgs"))
+    shown = {"new": _window(plugin, cables, new), "kept": _window(plugin, cables, _by(cables, "u-c3"))}
+    path = tmp_path / "bundle.gpkg"
+    layers = [layer for layer in instance.mapLayers().values() if isinstance(layer, QgsVectorLayer)]
+    result = InterchangeBundleWriter(instance).write(str(path), layers=layers)
+    assert result.ok, result.errors
+    with contextlib.closing(sqlite3.connect(str(path))) as db:
+        stops = sorted(db.execute("SELECT cable_uuid, element_uuid, is_latent FROM fq_path_stop").fetchall())
+    return shown, stops
+
+
+def test_a_cable_pasted_back_with_its_id_and_cut_before_a_project_save_keeps_its_marks_on_each_part(
+        hooked, instance, tmp_path):
+    """TB 3a and TB 3b are marked on C-3 in its window, and the project is saved. C-3 is copied, deleted and saved,
+    the cables are moved into a GeoPackage, as Make Permanent moves them, numbering them again (C-4 takes C-3's
+    number), and a Project > Save sets C-3's record aside. C-3 is pasted back with its FiberQ ID, as QGIS's Paste
+    Features pastes it, saved, and cut 40 map units along before any Project > Save. The new part's record holds
+    TB 3a, its window shows it marked, and the bundle names the new part at TB 3a and C-3 at TB 3b. Before, the cut
+    left the set-aside record whole: the Project > Save put both marks on the part that kept C-3, the new part's
+    window showed TB 3a unmarked, and the bundle named C-3 at both."""
+    plugin = _with_windows(hooked)
+    cables = _cables_and_boxes(instance)
+    _window(plugin, cables, _by(cables, "u-c3"), marks=("TB 3a", "TB 3b"), save=True)
+    assert instance.write(str(tmp_path / "project.qgs"))
+    c3 = _by(cables, "u-c3")
+    clip = (QgsGeometry(c3.geometry()), {name: c3[name] for name in cables.fields().names()})
+    _delete(cables, "u-c3")
+    path = str(tmp_path / "moved.gpkg")
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "Underground_cables"
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(cables, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+    cables.setDataSource("%s|layername=Underground_cables" % path, cables.name(), "ogr")
+    assert _by(cables, "u-c4").id() == 3, "premise: C-4 takes C-3's number"
+    assert instance.write(str(tmp_path / "project.qgs"))
+    assert set(json.loads(instance.readEntry(SCOPE, LATENT, "")[0])["detached"]) == {"u-c3"}, \
+        "premise: C-3's record is set aside"
+    assert cables.startEditing()
+    fields = cables.fields()
+    made = QgsVectorLayerUtils.createFeatures(cables, [QgsVectorLayerUtils.QgsFeatureData(
+        clip[0], {fields.indexOf(name): value for name, value in clip[1].items() if fields.indexOf(name) >= 0})],
+        cables.createExpressionContext())
+    cables.beginEditCommand("Features pasted")
+    assert cables.addFeatures(made)
+    cables.endEditCommand()
+    _save(cables)
+    assert _by(cables, "u-c3"), "premise: C-3 is back with its FiberQ ID"
+
+    new = _cut_c3_at_40(hooked, cables)
+    latent = json.loads(instance.readEntry(SCOPE, LATENT, "")[0])
+    record = latent["cables"].get("%s:%d" % (cables.id(), new.id()))
+    assert record is not None, "the new part has no pass-through record of its own: %s" % latent
+    assert [(element["element_uuid"], element["latent"]) for element in record["elements"]] == [("u-tb3a", True)]
+    assert record["cable_uuid"] == new["fiberq_uuid"]
+    shown, stops = _marks_after_the_cut(plugin, instance, cables, new, tmp_path)
+    assert shown == {"new": {"TB 3a": "YES"}, "kept": {"TB 3b": "YES"}}
+    assert stops == [(new["fiberq_uuid"], "u-tb3a", 1), ("u-c3", "u-tb3b", 1)]
+
+
+def test_a_cable_layer_renamed_while_save_all_numbers_it_again_keeps_its_records_and_the_cut_splits_them(
+        hooked, instance, tmp_path, monkeypatch):
+    """TB 2 is marked on C-2 and TB 3a and TB 3b on C-3, in their windows, and the project is saved. The cable
+    layer is renamed, so FiberQ does not read it as a cable layer; C-2 is deleted, Save all numbers the cables
+    again (C-3 takes C-2's number, C-4 C-3's), and the project is saved. C-3's record is not set aside: FiberQ
+    does not know which cables a layer it does not read holds. The name is put back, and C-3 is cut 40 map units
+    along. The new part's record holds TB 3a, its window shows it marked, and the bundle names the new part at TB 3a
+    and C-3 at TB 3b. Before, Save all under the other name set C-3's record aside, and the cut left it whole: the
+    new part's window showed TB 3a unmarked, and the bundle named C-3 at both (mutant: a key of a layer FiberQ does
+    not read as a cable layer judged as any)."""
+    plugin = _with_windows(hooked)
+    cables = _cables_and_boxes(instance)
+    _window(plugin, cables, _by(cables, "u-c2"), marks=("TB 2",), save=True)
+    _window(plugin, cables, _by(cables, "u-c3"), marks=("TB 3a", "TB 3b"), save=True)
+    assert instance.write(str(tmp_path / "project.qgs"))
+    cables.setName("Cables renamed")
+    _delete(cables, "u-c2")
+    _save_all(hooked, tmp_path / "saved.gpkg", monkeypatch)
+    cables = _the_cables(instance, "Cables renamed")
+    assert [_by(cables, value).id() for value in ("u-c1", "u-c3", "u-c4")] == [1, 2, 3], "premise: numbered again"
+    assert instance.write(str(tmp_path / "project.qgs"))
+    latent = json.loads(instance.readEntry(SCOPE, LATENT, "")[0])
+    assert "u-c3" not in latent.get("detached", {}), "C-3's record was set aside while its layer was renamed"
+    cables.setName("Underground cables")
+
+    new = _cut_c3_at_40(hooked, cables)
+    latent = json.loads(instance.readEntry(SCOPE, LATENT, "")[0])
+    record = latent["cables"].get("%s:%d" % (cables.id(), new.id()))
+    assert record is not None, "the new part has no pass-through record of its own: %s" % latent
+    assert [(element["element_uuid"], element["latent"]) for element in record["elements"]] == [("u-tb3a", True)]
+    assert record["cable_uuid"] == new["fiberq_uuid"]
+    shown, stops = _marks_after_the_cut(plugin, instance, cables, new, tmp_path)
+    assert shown == {"new": {"TB 3a": "YES"}, "kept": {"TB 3b": "YES"}}
+    assert stops == [(new["fiberq_uuid"], "u-tb3a", 1), ("u-c3", "u-tb3b", 1)]
 
 
 def test_fiberq_redo_of_a_loop_placed_beyond_the_cut_names_the_part_it_lies_on(hooked, network, instance):

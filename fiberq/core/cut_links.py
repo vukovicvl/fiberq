@@ -88,7 +88,9 @@ layers, saved once:
   (:func:`~fiberq.core.link_entries.add_member_next_to`);
 * the pass-through elements along a new part move to a record of its own,
   their order kept (:func:`~fiberq.core.link_entries.split_latent_record`); an
-  element at the cut, or one whose feature cannot be found, stays on the root;
+  element at the cut, or one whose feature cannot be found, stays on the root.
+  A record set aside while the cable was gone
+  (:func:`~fiberq.core.link_entries.park_latent`) is split where it is;
 * the slack totals: each part gets its own loops, counted in the cable
   layer's slack layers (:func:`~fiberq.core.cable_links.slack_layers_of`),
   and the root, and each new part cut again before the save, also the slack
@@ -1296,15 +1298,18 @@ def _element_points(project, cable_layer, elements) -> dict:
 def _follow_latent(project, latent, cable_layer, parts, storable, done) -> bool:
     """The pass-through elements along a new part go to a record of its own, under its key, with its FiberQ ID;
     True when the entry changed. A part whose key another record holds keeps none: they stay on the root, as an
-    element whose feature cannot be found does, and one log line per cut names them."""
+    element whose feature cannot be found does, and one log line per cut names them. A record set aside while
+    the cable was gone (:func:`~fiberq.core.link_entries.park_latent`), which the root holding the cable's FiberQ
+    ID again finds, is split where it is: the root's elements stay set aside, under that ID, until a heal puts
+    them under the root's key (:func:`~fiberq.core.link_entries.heal_latent`)."""
     records = latent.get("cables")
     if not isinstance(records, dict):
         return False
     root = parts[0]
     key = link_entries.latent_record_key(latent, cable_layer.id(), root.id(), root.attribute(FIBERQ_UUID_FIELD))
-    if key is None or key not in records:
+    record = link_entries.latent_record(latent, key)
+    if record is None:
         return False
-    record = records[key]
     listed = record.get("elements") if isinstance(record, dict) else record
     if not isinstance(listed, list):
         return False
@@ -1332,7 +1337,10 @@ def _follow_latent(project, latent, cable_layer, parts, storable, done) -> bool:
                        f"{_text(root.attribute(FIBERQ_UUID_FIELD))} stay on the part that kept it: {names}")
     if not moving:
         return False
-    records[key] = kept
+    if link_entries.is_detached_key(key):
+        latent[link_entries.DETACHED][key[1]] = kept
+    else:
+        records[key] = kept
     for index, elements in sorted(moving.items()):
         entry = {"elements": elements}
         if storable.get(index):
