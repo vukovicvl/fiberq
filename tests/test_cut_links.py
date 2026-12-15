@@ -592,6 +592,89 @@ def test_terminal_slacks_generated_on_a_new_part_cut_again_before_the_save_count
     assert _findings(instance, "D4") == []
 
 
+#: A new part cut again beside a part of its cable that is copied, deleted or taken back. C-1 is cut at 160, 50 m
+#: are typed as the slack total of its new part, the first 160 map units (25 m beyond its two loops), and the new
+#: part is cut again at 60: the part 60 to 160 keeps the new part's FiberQ ID, its 5 m loop and the 25 m typed,
+#: 30 m, and the part 0 to 60 has the 20 m loop. Then each case's steps, on "new", the part that keeps the new
+#: part's FiberQ ID, "first", the part 0 to 60, or "root", the part that keeps C-1: a total typed, a copy pasted,
+#: unsaved, a delete, unsaved, QGIS's Undo, a cut at a map unit. The figure is the new part's slack total as saved.
+_BESIDE = {
+    "retyped, pasted, cut again": ((("type", "new", 10.0), ("paste", "new"), ("cut", "new", 120.0)), 5.0),
+    "retyped, the root pasted, cut again": ((("type", "new", 10.0), ("paste", "root"), ("cut", "new", 120.0)), 5.0),
+    "pasted, cut again": ((("paste", "new"), ("cut", "new", 120.0)), 30.0),
+    "retyped as the cut left it, pasted, cut again": (
+        (("type", "new", 30.0), ("paste", "new"), ("cut", "new", 120.0)), 30.0),
+    "the part 0 to 60 pasted, cut again": ((("paste", "first"), ("cut", "new", 120.0)), 30.0),
+    "retyped, the part 0 to 60 pasted, cut again": (
+        (("type", "new", 10.0), ("paste", "first"), ("cut", "new", 120.0)), 5.0),
+    "retyped, cut again": ((("type", "new", 10.0), ("cut", "new", 120.0)), 10.0),
+    "the part 0 to 60 deleted, cut again": ((("delete", "first"), ("cut", "new", 120.0)), 50.0),
+    "the cut taken back, cut at 110": ((("undo",), ("cut", "new", 110.0)), 50.0),
+    "the cut taken back, cut at 120": ((("undo",), ("cut", "new", 120.0)), 50.0),
+    "the cut taken back, pasted, cut at 110": ((("undo",), ("paste", "new"), ("cut", "new", 110.0)), 50.0),
+    "the cut taken back, cut at 60 again": ((("undo",), ("cut", "new", 60.0)), 30.0),
+    "the cut taken back, pasted, cut at 60 again": ((("undo",), ("paste", "new"), ("cut", "new", 60.0)), 30.0),
+    "the cut taken back, retyped, cut at 120": ((("undo",), ("type", "new", 40.0), ("cut", "new", 120.0)), 40.0),
+}
+
+
+def _beside(plugin, network, steps):
+    """The flow of a case of ``_BESIDE`` on ``network``, saved: the new part's FiberQ ID."""
+    tool = _tool(plugin)
+    cables = network.cables
+    index = cables.fields().indexOf("slack_m")
+    assert _cut(tool, cables, CUT)
+    new = next(f for f in cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))["fiberq_uuid"]
+    assert cables.changeAttributeValue(next(f.id() for f in cables.getFeatures() if f["fiberq_uuid"] == new),
+                                       index, 50.0)
+    assert _cut(tool, cables, 60.0, fid=next(f.id() for f in cables.getFeatures() if f["fiberq_uuid"] == new))
+
+    def part(name):
+        uuid = {"new": new, "root": "u-c1"}.get(name)
+        return next(f for f in cables.getFeatures() if f["naziv"] == "C-1" and (
+            f["fiberq_uuid"] == uuid if uuid else f["fiberq_uuid"] not in ("u-c1", new)))
+
+    for step in steps:
+        if step[0] == "type":
+            assert cables.changeAttributeValue(part(step[1]).id(), index, step[2]), step
+        elif step[0] == "paste":
+            _paste(cables, part(step[1]).id())
+        elif step[0] == "delete":
+            cables.beginEditCommand("Features deleted")
+            assert cables.deleteFeature(part(step[1]).id()), step
+            cables.endEditCommand()
+        elif step[0] == "undo":
+            cables.undoStack().undo()
+        else:
+            assert _cut(tool, cables, step[2], fid=part(step[1]).id()), step
+    _save(cables)
+    _settle()
+    return new
+
+
+@pytest.mark.parametrize("case", list(_BESIDE))
+def test_a_new_part_cut_again_beside_a_copied_deleted_or_undone_part_keeps_the_slack_typed_on_it_and_no_more(
+        hooked, network, instance, case):
+    """``_BESIDE``. A copy of a part of the cable, or a part deleted, hides that part's loops from the count of the
+    part cut again, which then cannot tell its own loops: the 25 m typed beyond them stay as the earlier cut left
+    them while the part reads the total that cut left on it, 30 m, or the 50 m it read before that cut, which QGIS's
+    Undo of the cut brings back, and the save gives the part its loops and the 25 m: 30 m, 50 m with the 20 m loop
+    of the part 0 to 60 deleted, or 50 m on the part 0 to 110 after QGIS's Undo; a total typed since, 10 m, is not
+    guessed at, and the save counts the part's 5 m loop alone. With nothing hidden, a total typed since counts as
+    typed, 10 m, or 40 m after QGIS's Undo, and after QGIS's Undo each loop counts where it lies, 50 m on the part 0
+    to 110 or 0 to 120 and 30 m on the part 60 to 160. Before, the 25 m came back on a total retyped to 10 m, 30 m;
+    a copy of the part 0 to 60 lent its 20 m loop to the part cut, whose 25 m typed counted 5 m, 10 m; and after the
+    delete of the part 0 to 60 its loop counted as the part's own, and 20 of the 25 m typed were dropped with no
+    message, 30 m. (New API: Family.before, which PendingCuts.add fills. Mutants: a part held by none taken for a
+    deleted one whatever the part cut reads fails the total retyped after QGIS's Undo; no total from before a cut
+    recorded fails the copies pasted after QGIS's Undo, and both together the other cuts after it; the earlier
+    remainder always kept fails the totals retyped beside a copy; never kept, the copies and the delete; every part
+    cut again taken for one whose loops cannot be told, all but the totals retyped beside a copy.)"""
+    steps, expected = _BESIDE[case]
+    new = _beside(hooked, network, steps)
+    assert network.parts()[new][1] == pytest.approx(expected), _totals_along(network)
+
+
 @pytest.mark.parametrize("stored, remainder", [(65.0, 0.0), (80.0, 15.0)])
 def test_terminal_slacks_generated_on_both_parts_before_the_save_count_on_the_part_they_lie_on(
         hooked, instance, tmp_path, stored, remainder):
@@ -1881,6 +1964,34 @@ if CFG.get("recut"):
     else:
         paste(middle)
     RECUT = tool._split_feature_at_point(cables, cables.getFeature(middle.id()), QgsPointXY(X + 60.0, Y))
+
+
+def part(name):
+    """The part of C-1 named by a step: "new", the new part of the first cut, "root", or "first", the other part."""
+    uuid = {"new": NEW[0], "root": "u-c1"}.get(name)
+    return next(f for f in cables.getFeatures() if f["naziv"] == "C-1" and (
+        f["fiberq_uuid"] == uuid if uuid else f["fiberq_uuid"] not in ("u-c1", NEW[0])))
+
+
+STEPS = []
+for step in CFG.get("steps", []):
+    # A case's steps after the second cut, as tests/test_cut_links.py's _beside takes them.
+    if step[0] == "type":
+        cables.beginEditCommand("typed")
+        STEPS.append(cables.changeAttributeValue(part(step[1]).id(), cables.fields().indexOf("slack_m"), step[2]))
+        cables.endEditCommand()
+    elif step[0] == "paste":
+        paste(part(step[1]))
+        STEPS.append(True)
+    elif step[0] == "delete":
+        cables.beginEditCommand("Features deleted")
+        STEPS.append(cables.deleteFeature(part(step[1]).id()))
+        cables.endEditCommand()
+    elif step[0] == "undo":
+        cables.undoStack().undo()
+        STEPS.append(True)
+    else:
+        STEPS.append(tool._split_feature_at_point(cables, part(step[1]), QgsPointXY(X + step[2], Y)))
 if CFG.get("edit_others"):
     poles.changeAttributeValue(1, poles.fields().indexOf("naziv"), "P-50 moved")
 if CFG.get("edit_slack"):
@@ -1993,6 +2104,7 @@ if CFG.get("recut"):
     from fiberq.core.validation_manager import run_validation
     from fiberq.core.validation_rules import RULES
     RESULT["recut"] = RECUT
+    RESULT["steps"] = STEPS
     RESULT["d4"] = [[issue.feature_id, issue.message] for issue in run_validation(
         project, rules=[rule for rule in RULES if rule.id == "D4"]).issues]
 if THEN != "clear":
@@ -2220,6 +2332,19 @@ def test_in_an_automatic_group_a_new_part_cut_again_keeps_the_slack_typed_on_it_
         assert (totals[first[2]], totals[middle], totals["u-c1"]) == pytest.approx((20.0, 5.0, 40.0)), output
         assert len(pasted) == 1 and pasted[0][2] not in totals and pasted[0][3] == pytest.approx(25.0), output
         assert [fid for fid, _message in result["d4"]] == [pasted[0][0]], output
+
+
+@pytest.mark.parametrize("case", list(_BESIDE))
+def test_in_an_automatic_group_a_new_part_cut_again_beside_a_copied_deleted_or_undone_part_keeps_its_slack(
+        tmp_path, case):
+    """``_BESIDE`` in an automatic transaction group (``autoTransaction`` on QGIS 3.22), each step in an edit
+    command of its own: the new part's slack total as saved is the case's figure, as with ordinary edit buffers
+    (the mutants of the test of those)."""
+    steps, expected = _BESIDE[case]
+    result, output = _drive(tmp_path, mode="auto", recut="typed", steps=steps)
+    assert result["recut"] is True and all(result["steps"]), output
+    totals = {row[2]: row[3] for row in result["disk"]["cable_rows"] if row[1] == "C-1"}
+    assert totals[result["new"][0]] == pytest.approx(expected), output
 
 
 @pytest.mark.parametrize("mode", ["disabled", "buffered"])

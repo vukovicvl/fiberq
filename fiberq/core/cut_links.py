@@ -95,7 +95,9 @@ layers, saved once:
   layer's slack layers (:func:`~fiberq.core.cable_links.slack_layers_of`),
   and the root, and each new part cut again before the save, also the slack
   typed by hand beyond them, as the latest cut of it that could tell its
-  loops left it (:mod:`fiberq.addons.infrastructure_cut`). With no slack layer
+  loops left it, or none when a later cut could not tell them and the part's
+  total read neither what its latest cut left on it nor what it read before
+  that cut (:mod:`fiberq.addons.infrastructure_cut`). With no slack layer
   there, the totals the cut set stay, and no layer or column is added; they
   stay too when one of those layers refused the moves. A part whose total was
   typed after the cut keeps it: one that reads neither what the cut left nor
@@ -226,7 +228,11 @@ class Family:
     (empty: none is told); ``starts`` each new part's first point at its
     cut, by FiberQ ID, which tells whether a fibre break naming it is
     measured again. :func:`move_links` reads nothing else, so a caller that
-    cuts a cable another way can build one.
+    cuts a cable another way can build one. ``before``, the slack total of
+    each part cut as it read before its latest cut, by FiberQ ID, the total
+    QGIS's Undo of that cut brings back, is Cut infrastructure's own: it
+    tells whether a later cut that cannot tell the part's loops keeps the
+    part's remainder (:mod:`fiberq.addons.infrastructure_cut`).
     """
 
     def __init__(self, layer_id, root, original_start, crs, remainder=0.0):
@@ -237,6 +243,7 @@ class Family:
         self.remainder = float(remainder or 0.0)
         self.remainders = {}
         self.left = {}
+        self.before = {}
         self.starts = {}
         self.cuts = []
         self.temporary = []
@@ -296,7 +303,7 @@ class PendingCuts:
         return None
 
     def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None, left=None,
-            child_start=None, named=None):
+            child_start=None, named=None, before=None):
         """Cut infrastructure cut the feature of ``layer`` holding the FiberQ ID ``parent`` in two.
 
         ``child`` is the FiberQ ID of the new part and ``child_fid`` its feature
@@ -309,8 +316,9 @@ class PendingCuts:
         keeping ``parent`` keeps: the family's ``remainder`` when ``parent``
         is the root, else its ``remainders`` under ``parent``; None leaves
         what the family holds. ``left`` is ``{FiberQ ID: slack total}`` of
-        the two parts as the cut left them, and ``child_start`` the new
-        part's first point.
+        the two parts as the cut left them, ``before`` that of the part cut
+        as it read before the cut, and ``child_start`` the new part's first
+        point.
         ``named`` is what of 'relations' and 'pass-through elements' names
         the cable, as the caller read it from the feature it cut
         (:func:`~fiberq.core.link_entries.entries_naming`): None, and a new
@@ -330,6 +338,7 @@ class PendingCuts:
         elif remainder is not None:
             family.remainders[parent] = float(remainder)
         family.left.update({_text(value): total for value, total in (left or {}).items() if _text(value)})
+        family.before.update({_text(value): total for value, total in (before or {}).items() if _text(value)})
         if child_start is not None:
             family.starts[child] = QgsPointXY(child_start)
         family.cuts.append((parent, child, bool(after)))
@@ -1364,7 +1373,7 @@ def _entries_naming(project, cable_layer, family) -> list:
 def _plan_totals(project, plan, errors):
     """Each part's slack total once the moves are written, counted from the loops read before them
     (:func:`_counted`): its loops, plus the family's remainder on the root and, on a new part cut again, the
-    remainder its latest cut left (``family.remainders``); only a figure that differs is kept (``plan.totals``),
+    remainder its cuts left (``family.remainders``); only a figure that differs is kept (``plan.totals``),
     and a part whose total was typed after the cut keeps its own (:func:`_typed`). With no slack layer there, or
     one without the cable reference and slack length columns, nothing is kept, and no layer or column is added."""
     cable_layer, parts, family = plan.cable_layer, plan.parts, plan.family
