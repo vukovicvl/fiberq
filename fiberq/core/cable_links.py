@@ -437,14 +437,16 @@ def link_fields(layer) -> LinkFields:
 
 def _source_file(layer) -> str:
     """The file on this computer that the OGR layer ``layer`` reads, or '': a database OGR reads ('PG:...'), a web
-    service or a file inside an archive is none."""
+    service or a file inside an archive is none. A folder OGR reads as one data source, a File Geodatabase or a
+    folder of shapefiles, is such a file too."""
     path = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("path") or ""
-    return path if os.path.isfile(path) else ""
+    return path if os.path.isfile(path) or os.path.isdir(path) else ""
 
 
 def _alterable_at_open(layer) -> bool:
     """True for the layers the open may add the ``cable_uuid`` column to: a memory layer, and an OGR layer that
-    reads a file on this computer (a GeoPackage, a shapefile, a GeoJSON file, ...)."""
+    reads a file on this computer (a GeoPackage, a shapefile, a GeoJSON file, ...) or a folder OGR reads as one
+    data source (a File Geodatabase, a folder of shapefiles)."""
     if layer.providerType() == "memory":
         return True
     return layer.providerType() == "ogr" and bool(_source_file(layer))
@@ -473,10 +475,10 @@ def _file_locked(path, asked) -> bool:
 def ensure_link_field(layer, asked=None) -> bool:
     """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
-    Only on a memory layer or a file layer, one OGR reads from a file on this
-    computer (:func:`_alterable_at_open`): a database table, read through OGR
-    or another provider, is never altered when a project is opened, and
-    nothing is logged for it. Straight to the provider, as
+    Only on a memory layer or a file layer, one OGR reads from a file or a
+    folder on this computer (:func:`_alterable_at_open`): a database table,
+    read through OGR or another provider, is never altered when a project is
+    opened, and nothing is logged for it. Straight to the provider, as
     :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
     session is started or committed, and marked as FiberQ's. A layer being
     edited is left for the next open: a column added there would join the

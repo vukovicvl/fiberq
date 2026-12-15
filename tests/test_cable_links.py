@@ -1062,6 +1062,47 @@ def test_a_project_open_gives_a_slack_layer_in_a_shapefile_the_column(instance, 
     assert again.isValid() and again.fields().indexOf("cable_uuid") >= 0, "the file has no cable_uuid column"
 
 
+def _file_geodatabase_writable():
+    """True where GDAL's OpenFileGDB driver writes a File Geodatabase (GDAL 3.6 and later)."""
+    from osgeo import gdal, ogr
+
+    driver = ogr.GetDriverByName("OpenFileGDB")
+    return driver is not None and driver.GetMetadataItem(gdal.DCAP_CREATE) == "YES"
+
+
+@pytest.mark.parametrize("container", ["a folder of shapefiles", "a File Geodatabase"])
+def test_a_project_open_gives_a_slack_layer_read_through_its_folder_the_column(instance, tmp_path, monkeypatch,
+                                                                               container):
+    """OGR reads some data sources as a folder: a folder of shapefiles ("<folder>|layername=..."), and a File
+    Geodatabase, a folder named .gdb. A slack layer read from one is a file layer on this computer, so it gets the
+    column at the open, and the data source keeps it (mutant: a path that is a file alone). In the parent the open
+    gave neither of them the column, and the log said nothing about it. The File Geodatabase is written where GDAL
+    can write one, from GDAL 3.6 (QGIS 3.22's image has GDAL 3.4)."""
+    mem = QgsVectorLayer("Point?crs=EPSG:3857&field=tip:string&field=duzina_m:double", "slack", "memory")
+    assert mem.dataProvider().addFeatures([_feature(mem, _point(0.0), tip="Terminal", duzina_m=20.0)])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    if container == "a File Geodatabase":
+        if not _file_geodatabase_writable():
+            pytest.skip("this GDAL cannot write a File Geodatabase (GDAL 3.6 and later can)")
+        folder = str(tmp_path / "network.gdb")
+        options.driverName, options.layerName, path = "OpenFileGDB", "Optical_slack", folder
+    else:
+        folder = str(tmp_path / "shapefiles")
+        os.makedirs(folder)
+        options.driverName, path = "ESRI Shapefile", os.path.join(folder, "Optical_slack.shp")
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+    source = "%s|layername=Optical_slack" % folder
+    slack = QgsVectorLayer(source, "Optical slack", "ogr")
+    assert slack.isValid() and slack.fields().indexOf("cable_uuid") < 0
+    instance.addMapLayer(slack)
+
+    _open_project(monkeypatch)
+    assert slack.fields().indexOf("cable_uuid") >= 0
+    again = QgsVectorLayer(source, "again", "ogr")
+    assert again.isValid() and again.fields().indexOf("cable_uuid") >= 0, "the data source has no cable_uuid column"
+
+
 #: What another program does with the GeoPackage while the project opens: SQLite statements on a connection of its
 #: own, the transaction they start kept open. A reader holds up a column added only while the file is in
 #: rollback-journal mode, as QGIS 3.40, 4.2 and 4.4 leave a GeoPackage they have only read; QGIS 3.22 puts it in WAL
