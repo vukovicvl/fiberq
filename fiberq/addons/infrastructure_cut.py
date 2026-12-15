@@ -45,14 +45,18 @@ the cable's other parts, and, for a new part, the loops that name it, placed
 on it since its cut. The hand-typed remainder a cut leaves on the part that
 keeps the feature stays there at the save, whichever part of the cable was
 cut (:mod:`fiberq.core.cut_links`). A cut of a new part cannot tell its loops
-from those of the cable's other parts when a part of the cable is held by more
-than one feature, a pasted copy say, or by none: the part that keeps the
-cable's FiberQ ID, or a new part while the part cut still reads the slack
-total its latest cut left on it, as after a delete (QGIS's Undo of a cut
-brings back the total from before it). That cut keeps the part's earlier
-remainder while the part reads that total, or the total it read before that
-cut, and records none otherwise: the save then counts the part's loops alone.
-A slack total typed on a part after the cut is kept at the save.
+from those of the cable's other parts when the part, or the part that keeps
+the cable's FiberQ ID, is held by more than one feature, a pasted copy say,
+or the part that keeps the cable's FiberQ ID by none; when a loop it counts
+for the part lies at least as near a feature holding the FiberQ ID of
+another new part that more than one feature holds as the part itself (a copy
+far from the part hides none of its loops); or when another new part is held
+by none while the part cut still reads the slack total its latest cut left
+on it, as after a delete (QGIS's Undo of a cut brings back the total from
+before it). That cut keeps the part's earlier remainder while the part reads
+that total, or the total it read before that cut, and records none
+otherwise: the save then counts the part's loops alone. A slack total typed
+on a part after the cut is kept at the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -83,8 +87,8 @@ version.
 import re
 import unicodedata
 
-from qgis.core import (Qgis, QgsExpression, QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsFields, QgsPointXY,
-                       QgsProject, QgsRectangle, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
+from qgis.core import (Qgis, QgsExpression, QgsFeature, QgsFeatureRequest, QgsFieldConstraints, QgsFields, QgsGeometry,
+                       QgsPointXY, QgsProject, QgsRectangle, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
 from qgis.gui import QgsMapTool, QgsVertexMarker
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, Qt
 from qgis.PyQt.QtGui import QColor, QCursor
@@ -537,28 +541,33 @@ class InfrastructureCutTool(QgsMapTool):
         a new part of such a cable when a part of the cable that may hold
         loops is left out of that count: when ``current`` or the part that
         keeps the cable's FiberQ ID is not held once, and only the loops that
-        name ``current`` count then; or when another new part is held by more
-        than one feature, or by none while ``stored``, ``current``'s slack
-        total, still reads what its latest cut left on it (:meth:`_hidden`).
+        name ``current`` count then; or when a loop counted for ``current``
+        lies at least as near a feature holding the FiberQ ID of another new
+        part held by more than one feature, a pasted copy say, as ``current``
+        itself; or when another new part is held by none while ``stored``,
+        ``current``'s slack total, still reads what its latest cut left on it
+        (:meth:`_hidden`).
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
-        source, parts, told = current, None, True
+        source, parts, told, copies, near, new_part = current, None, True, [], [], False
         family = self._family(layer, current)
         if family is not None:
-            found, held = self._family_parts(layer, family)
+            found, held, copies = self._family_parts(layer, family)
             new_part = str(current.attribute(FIBERQ_UUID_FIELD)) != family.root
             if found and any(part.id() == current.id() for part in found):
                 source, parts = found[0], found
                 told = not new_part or not self._hidden(family, held, current, stored)
             elif new_part:
                 told = False
+            if not new_part:
+                copies = []
         keep_metres = new_metres = 0.0
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
             if not length or not link_fields(slack_layer).layer_id:
                 return None
-            for loop in self._counted_loops(slack_layer, layer, current, source, parts):
+            for loop in self._counted_loops(slack_layer, layer, current, source, parts, copies, near):
                 value = loop.attribute(length)
                 metres = _number(value)
                 if metres is None and not is_blank(value):
@@ -567,18 +576,28 @@ class InfrastructureCutTool(QgsMapTool):
                     new_metres += metres or 0.0
                 else:
                     keep_metres += metres or 0.0
+        if near:
+            told = False
         return keep_metres, new_metres, told
 
     @staticmethod
-    def _counted_loops(slack_layer, layer, current, source, parts):
+    def _counted_loops(slack_layer, layer, current, source, parts, copies=(), near=None):
         """The loops of ``slack_layer`` that count for ``current`` (:meth:`_loops_by_side`): those that name
         ``source``, the root of its family or ``current`` itself, and lie nearer to ``current`` than to the other
         ``parts``, its family's parts (None: every one); then, for a part other than the root, those that name it
-        itself, each loop once (compared by feature number)."""
+        itself, each loop once (compared by feature number). ``copies``: the shapes of the features holding the
+        FiberQ ID of a new part held by more than one; a counted loop that lies at least as near one of them as
+        ``current`` may be that part's, and its feature number goes to ``near``."""
         loops = list(rows_of_cable(slack_layer, layer, source))
         if parts is None:
             return loops
         counted = [loop for loop in loops if parts[nearest_part(loop.geometry(), parts)].id() == current.id()]
+        if near is not None and copies:
+            shape = current.geometry()
+            for loop in counted:
+                where = loop.geometry()
+                if any(copy.distance(where) <= shape.distance(where) for copy in copies):
+                    near.append(loop.id())
         if source.id() == current.id():
             return counted
         seen = {loop.id() for loop in loops}
@@ -605,21 +624,21 @@ class InfrastructureCutTool(QgsMapTool):
 
     @staticmethod
     def _hidden(family, held, current, stored) -> bool:
-        """True when a new part of ``family`` may hide loops from the count of ``current``'s, a new part held once:
-        when it is held by more than one feature (``held``: how many hold each of the family's FiberQ IDs), a
-        pasted copy say, or by none while ``stored``, ``current``'s slack total, still reads what its latest cut
-        left on it, as after a delete. QGIS's Undo of a cut of ``current`` brings back the total from before it."""
+        """True when a deleted new part of ``family`` may hide loops from the count of ``current``'s, a new part held
+        once: when a new part is held by none (``held``: how many hold each of the family's FiberQ IDs) while
+        ``stored``, ``current``'s slack total, still reads what its latest cut left on it, as after a delete. QGIS's
+        Undo of a cut of ``current`` brings back the total from before it. A copy is judged by where its loops lie
+        (:meth:`_counted_loops`)."""
         counts = [held.get(member, 0) for member in family.members]
-        if any(count > 1 for count in counts):
-            return True
         value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
         return 0 in counts and value in family.left and _same_total(stored, family.left[value])
 
     @staticmethod
     def _family_parts(layer, family):
-        """``(parts, held)``: ``parts``, [root, part, ...], the parts of ``family`` as ``layer`` holds them now, its
-        edit buffer included, the root first, each held once; [] when the root is not held once. ``held``: how
-        many features of ``layer`` hold each of the family's FiberQ IDs, by FiberQ ID, from the same read."""
+        """``(parts, held, copies)``: ``parts``, [root, part, ...], the parts of ``family`` as ``layer`` holds them
+        now, its edit buffer included, the root first, each held once; [] when the root is not held once. ``held``:
+        how many features of ``layer`` hold each of the family's FiberQ IDs, by FiberQ ID, from the same read;
+        ``copies``: the shapes of every feature holding the FiberQ ID of a new part held by more than one."""
         values = [family.root] + family.members
         expression = "%s IN (%s)" % (QgsExpression.quotedColumnRef(FIBERQ_UUID_FIELD),
                                      ", ".join(QgsExpression.quotedString(value) for value in values))
@@ -627,10 +646,12 @@ class InfrastructureCutTool(QgsMapTool):
         for feature in layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression)):
             features.setdefault(str(feature[FIBERQ_UUID_FIELD]), []).append(feature)
         held = {value: len(found) for value, found in features.items()}
+        copies = [QgsGeometry(feature.geometry()) for value in family.members if held.get(value, 0) > 1
+                  for feature in features[value]]
         if held.get(family.root) != 1:
-            return [], held
+            return [], held, copies
         return [features[family.root][0]] + [features[value][0] for value in family.members
-                                             if held.get(value) == 1], held
+                                             if held.get(value) == 1], held, copies
 
     def _queue(self, project, layer, current, keep, new, plan, remainder) -> bool:
         """Queue the cut with the plugin's :class:`~fiberq.core.cut_links.PendingCuts` when something names the

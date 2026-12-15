@@ -675,6 +675,72 @@ def test_a_new_part_cut_again_beside_a_copied_deleted_or_undone_part_keeps_the_s
     assert network.parts()[new][1] == pytest.approx(expected), _totals_along(network)
 
 
+def _part_at(network, x):
+    """The part of C-1 whose span holds map unit ``x``."""
+    def spans(feature):
+        box = feature.geometry().boundingBox()
+        return box.xMinimum() - 1e-6 <= X + x <= box.xMaximum() + 1e-6
+
+    found = [f for f in network.cables.getFeatures() if f["naziv"] == "C-1" and spans(f)]
+    assert len(found) == 1, (x, [(f.id(), f["fiberq_uuid"]) for f in found])
+    return found[0]
+
+
+def _walk(plugin, network, steps):
+    """``steps`` on the parts of C-1, each on the part whose span holds a map unit, then the cable layer's save:
+    ("cut", x, at) cuts it at map unit ``at``, ("type", x, metres) types its slack total, ("paste", x) pastes a copy
+    of it, unsaved. The event loop turns after each step."""
+    tool = _tool(plugin)
+    cables = network.cables
+    index = cables.fields().indexOf("slack_m")
+    for step in steps:
+        if not cables.isEditable():
+            assert cables.startEditing()
+        if step[0] == "cut":
+            assert _cut(tool, cables, step[2], fid=_part_at(network, step[1]).id()), step
+        elif step[0] == "type":
+            assert cables.changeAttributeValue(_part_at(network, step[1]).id(), index, step[2]), step
+        else:
+            _paste(cables, _part_at(network, step[1]).id())
+        _settle(0.2)
+    _save(cables)
+    _settle()
+
+
+#: A new part cut again beside a copy of a part of C-1 far from it. C-1 is cut at 160 and at 300, so its new parts
+#: are the first 160 map units, with the loops of 20 and 5 m, and 300 to 400, with the 10 m loop; the steps, then
+#: the save. The figure is the slack total of the part of C-1 holding a map unit, as saved.
+_FAR = {
+    "the part 300 to 400 pasted, then 50 m typed on the first part and that part cut at 60": (
+        (("cut", 100, CUT), ("cut", 300, 300.0), ("paste", 350), ("type", 100, 50.0), ("cut", 100, 60.0)), 100, 30.0),
+    "50 m typed on the first part and that part cut at 60, no copy": (
+        (("cut", 100, CUT), ("cut", 300, 300.0), ("type", 100, 50.0), ("cut", 100, 60.0)), 100, 30.0),
+    "the first part cut at 60, the part 300 to 400 pasted, 40 m typed, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("cut", 300, 300.0), ("paste", 350),
+         ("type", 100, 40.0), ("cut", 100, 120.0)), 90, 40.0),
+    "the first part cut at 60, 40 m typed, the part 300 to 400 pasted, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("type", 100, 40.0), ("cut", 300, 300.0),
+         ("paste", 350), ("cut", 100, 120.0)), 90, 40.0),
+}
+
+
+@pytest.mark.parametrize("case", list(_FAR))
+def test_a_new_part_cut_again_beside_a_copy_of_a_part_far_from_it_keeps_the_slack_typed_on_it(
+        hooked, network, instance, case):
+    """``_FAR``. A copy of the part 300 to 400 hides none of the loops of the parts 0 to 160: the cut tells them
+    apart, and the slack typed on the part cut stays on the part that keeps its FiberQ ID. With 50 m typed on the
+    first part (25 m beyond its loops) and that part cut at 60, the part 60 to 160 is saved with its 5 m loop and
+    the 25 m, 30 m, with the copy or without it; with 40 m typed on the part 60 to 160 (35 m beyond its loop) and
+    that part cut at 120, the part 60 to 120 keeps the 40 m. Before, any copy of a new part of the cable, wherever
+    it lay, made the cut take the part's loops as untold, so a total typed since its latest cut was not counted and
+    the save gave the part its 5 m loop alone, with no finding on it. (Mutant: a loop counted for the part taken as
+    lying near a copy whether a copy is held or not fails the case without a copy too.)"""
+    steps, check, expected = _FAR[case]
+    _walk(hooked, network, steps)
+    uuid = _part_at(network, check)["fiberq_uuid"]
+    assert network.parts()[uuid][1] == pytest.approx(expected), _totals_along(network)
+
+
 @pytest.mark.parametrize("stored, remainder", [(65.0, 0.0), (80.0, 15.0)])
 def test_terminal_slacks_generated_on_both_parts_before_the_save_count_on_the_part_they_lie_on(
         hooked, instance, tmp_path, stored, remainder):
