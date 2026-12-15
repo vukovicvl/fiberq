@@ -24,7 +24,9 @@ layer.
 Cut infrastructure keeps a cable's fid and FiberQ ID on its longer part and adds the other part as a new feature
 with an ID of its own: FiberQ Undo of Lay cable then removes nothing and says that the cable was cut in two while
 the new part is there, also after the save and after the project was closed and opened again, and removes the
-whole cable once the cut is taken back (driven through the tool's own cut).
+whole cable once the cut is taken back (driven through the tool's own cut). On a layer with no FiberQ ID column, a
+shapefile or a memory layer, the same holds for one cut or several: a cut stands once saved, and until then while
+its own edit command is applied in QGIS's undo list or the part it added is still there.
 """
 import pytest
 from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
@@ -1211,12 +1213,33 @@ def test_fiberq_undo_and_redo_after_a_saved_cut_leave_both_parts(project, tmp_pa
     assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids
 
 
-def _added_with_no_id(project, tmp_path, undo):
-    """A shapefile cable layer with no ``fiberq_uuid`` column, holding the saved cable C-saved and the cable C, which
-    a placement tool adds and saves there and FiberQ Undo records (``add_and_save``, ``record_add``): (layer, C as
-    saved). Lay cable stops on a shapefile: a DBF keeps ten characters of a column's name, and it writes
-    ``broj_cevcica``."""
-    cables = _cables(project, tmp_path, "shapefile", [(STREET, "C-saved", "u-saved")])
+#: The cable layer with no FiberQ ID column, in memory.
+NO_ID_URI = CABLE_URI.replace("&field=fiberq_uuid:string", "")
+
+
+def _added_with_no_id(project, tmp_path, undo, storage="shapefile"):
+    """A cable layer with no ``fiberq_uuid`` column, a shapefile, a memory layer or a GeoPackage table
+    (``storage``), holding the saved cable C-saved and the cable C, which a placement tool adds and saves there and
+    FiberQ Undo records (``add_and_save``, ``record_add``): (layer, C as saved). Lay cable stops on a shapefile: a
+    DBF keeps ten characters of a column's name, and it writes ``broj_cevcica``."""
+    if storage == "shapefile":
+        cables = _cables(project, tmp_path, "shapefile", [(STREET, "C-saved", "u-saved")])
+    else:
+        cables = QgsVectorLayer(NO_ID_URI, "Kablovi_podzemni", "memory")
+        saved = QgsFeature(cables.fields())
+        saved.setGeometry(QgsGeometry.fromWkt(STREET))
+        saved["naziv"] = "C-saved"
+        assert cables.dataProvider().addFeatures([saved])[0]
+        if storage == "gpkg":
+            path = str(tmp_path / "cables.gpkg")
+            options = QgsVectorFileWriter.SaveVectorOptions()
+            options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+            written = QgsVectorFileWriter.writeAsVectorFormatV3(cables, path, QgsCoordinateTransformContext(),
+                                                                options)
+            assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+            cables = QgsVectorLayer(f"{path}|layername=Kablovi_podzemni", "Kablovi_podzemni", "ogr")
+            assert cables.isValid()
+        project.addMapLayer(cables)
     assert cables.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
     new = QgsFeature(cables.fields())
     new.setGeometry(QgsGeometry.fromWkt(STREET))
@@ -1269,6 +1292,243 @@ def test_fiberq_undo_after_a_saved_cut_on_a_layer_with_no_id_column_leaves_both_
     assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
     assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
     assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
+
+
+#: The two layers with no FiberQ ID column the next tests cut on.
+NO_ID_STORAGES = ["shapefile", "memory"]
+
+
+def _added_part(layer, fid):
+    """The part of C that one cut of the feature ``fid`` added."""
+    parts = [QgsFeature(feature) for feature in layer.getFeatures()
+             if feature["naziv"] == "C-new" and feature.id() != fid]
+    assert len(parts) == 1, "premise: one cut left one other part of C"
+    return parts[0]
+
+
+def _move_vertex(layer, fid, dy):
+    """The Vertex tool moves the second vertex of the feature ``fid`` of ``layer`` by ``dy``, in an edit command."""
+    shape = QgsGeometry(layer.getFeature(fid).geometry())
+    vertex = shape.vertexAt(1)
+    assert shape.moveVertex(vertex.x(), vertex.y() + dy, 1)
+    layer.beginEditCommand("Vertex moved")
+    assert layer.changeGeometry(fid, shape)
+    layer.endEditCommand()
+
+
+def _cut_and_paste(layer, part, into):
+    """QGIS's Cut Features of ``part`` from ``layer``, then Paste Features into the layer ``into``: the copy."""
+    layer.beginEditCommand("Features cut")
+    assert layer.deleteFeature(part.id())
+    layer.endEditCommand()
+    copy = QgsFeature(into.fields())
+    copy.setGeometry(QgsGeometry(part.geometry()))
+    copy["naziv"] = part["naziv"]
+    assert into.isEditable() or into.startEditing()
+    into.beginEditCommand("Features pasted")
+    assert into.addFeature(copy)
+    into.endEditCommand()
+    return copy
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+@pytest.mark.parametrize("cuts", [2, 3])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_once_every_cut_of_it_is_taken_back_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, cuts, taken_back):
+    """C is added and recorded on a layer with no FiberQ ID column, a shapefile or a memory layer, and Cut
+    infrastructure cuts it two or three times, each time the part that kept C's fid. QGIS's Undo, once per cut, or
+    a discard takes every cut back: C is whole again under its fid, and FiberQ Undo removes it and nothing else.
+    FiberQ Undo refused and dropped the operation: each cut was looked at alone, against the shape from before it,
+    and C had the shape from before the first."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    for x in (12.0, 7.0, 3.0)[:cuts]:
+        assert cut(cables, added.id(), x), iface.bar.messages[-1:]
+    assert len(_rows(cables)) == cuts + 2, "premise: the cuts left the saved cable and the parts of C"
+    if taken_back == "a discard":
+        assert cables.rollBack()
+    else:
+        for _ in range(cuts):
+            cables.undoStack().undo()
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: the cuts were taken back"
+    assert cables.getFeature(added.id()).geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cuts were taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_while_the_first_of_two_cuts_stands_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage):
+    """C is cut twice on a layer with no FiberQ ID column, and QGIS's Undo takes the second cut back only: the first
+    still stands, so FiberQ Undo removes nothing, says that Cut infrastructure has cut the feature in two since, and
+    keeps the operation for a later try."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0) and cut(cables, added.id(), 7.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the saved cable and the two parts of the first cut"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and len(undo._undo_stack) == 1
+
+
+@pytest.mark.parametrize("saved_edit", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_whose_cut_was_taken_back_before_a_shape_edit_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, saved_edit):
+    """C is cut on a layer with no FiberQ ID column, QGIS's Undo takes the cut back, and the user then moves a vertex
+    of C, and saves or not: the cut is gone with its edit command, so FiberQ Undo removes C, the moved vertex
+    included, and nothing else. FiberQ Undo refused, as C no longer had the shape from before the cut."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    _move_vertex(cables, added.id(), 3.0)
+    if saved_edit:
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: one C, a vertex moved"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("edited", ["as pasted", "the pasted part edited", "both parts edited"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_whose_new_part_was_cut_and_pasted_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, edited, saved):
+    """C is cut on a layer with no FiberQ ID column; the user moves the part the Cut added with QGIS's Cut Features
+    and Paste Features, moves a vertex of the pasted part and of the part that kept C's fid or not, and saves or
+    not. The Cut's edit command still stands, so FiberQ Undo removes nothing (the part at C's fid is only the longer
+    part of C) and says that Cut infrastructure has cut the feature in two since."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    pasted = _cut_and_paste(cables, _added_part(cables, added.id()), cables)
+    if edited != "as pasted":
+        _move_vertex(cables, pasted.id(), 2.0)
+    if edited == "both parts edited":
+        _move_vertex(cables, added.id(), 3.0)
+    if saved:
+        assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the saved cable and two parts of C"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["FiberQ Undo after the save", "FiberQ Undo before it too"])
+@pytest.mark.parametrize("gone", ["deleted", "moved to another layer"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_saved_without_the_part_it_added_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, gone, asked):
+    """C is cut on a layer with no FiberQ ID column; the user deletes the part the Cut added, or moves it with Cut
+    Features and Paste Features into another line layer, presses FiberQ Undo or not, and saves the cable layer.
+    That save stores the cut with no part added, and FiberQ Undo still removes nothing and says that Cut
+    infrastructure has cut the feature in two since: the feature at C's fid is only the longer part of C."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    part = _added_part(cables, added.id())
+    if gone == "deleted":
+        cables.beginEditCommand("Features deleted")
+        assert cables.deleteFeature(part.id())
+        cables.endEditCommand()
+    else:
+        other = QgsVectorLayer("LineString?crs=EPSG:3857&field=naziv:string", "Other lines", "memory")
+        project.addMapLayer(other)
+        _cut_and_paste(cables, part, other)
+    if asked:
+        assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    assert cables.commitChanges(), cables.commitErrors()
+    kept = _rows(cables)
+    assert len(kept) == 2 and cables.getFeature(added.id()).geometry().length() == pytest.approx(12.0), \
+        "premise: the saved cable and C's 12 m part"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == kept
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_qgis_redid_and_removes_the_cable_once_it_is_undone_again(
+        project, tmp_path, lay, cut, storage):
+    """C is cut on a layer with no FiberQ ID column; QGIS's Undo takes the cut back and QGIS's Redo makes it again:
+    FiberQ Undo removes nothing, says that Cut infrastructure has cut the feature in two since, and keeps the
+    operation. QGIS's Undo takes the cut back once more, and FiberQ Undo then removes the whole of C."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    cables.undoStack().redo()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the redo made the cut again"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and len(undo._undo_stack) == 1
+    cables.undoStack().undo()
+    assert undo.undo() is True, iface.bar.messages[-1:]
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+def _automatic_groups(project, on):
+    """Project Properties > Data Sources > Automatic transaction groups, on or off (QGIS 3.22's own switch there)."""
+    from qgis.core import Qgis
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups if on
+                                          else Qgis.TransactionMode.Disabled)
+    else:
+        project.setAutoTransaction(on)
+
+
+@pytest.mark.parametrize("undone", [2, 1], ids=["both cuts taken back", "the first cut standing"])
+def test_fiberq_undo_of_a_cable_cut_twice_in_an_automatic_transaction_group_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, undone):
+    """A GeoPackage table with no FiberQ ID column in an automatic transaction group, where the part each cut adds
+    has its saved fid at once: C is added and recorded, and Cut infrastructure cuts it twice. QGIS's Undo takes both
+    cuts back, and FiberQ Undo removes C and nothing else; or it takes the second back only, and FiberQ Undo removes
+    nothing and says that Cut infrastructure has cut the feature in two since. FiberQ Undo refused also once both
+    were taken back: each cut was looked at alone, against the shape from before it, and C had the shape from before
+    the first."""
+    _manager, undo, iface = lay
+    _automatic_groups(project, True)
+    try:
+        cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+        saved = _fid_named(cables, "C-saved")
+        assert cut(cables, added.id(), 12.0) and cut(cables, added.id(), 7.0), iface.bar.messages[-1:]
+        assert all(fid >= 0 for fid, _name in _rows(cables)), "premise: each part has its saved fid at once"
+        for _ in range(undone):
+            cables.undoStack().undo()
+        parts = _rows(cables)
+        assert len(parts) == 4 - undone, "premise: QGIS's Undo took %d cut(s) back" % undone
+        if undone == 1:
+            assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+            assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+            assert _rows(cables) == parts
+            return
+        assert cables.getFeature(added.id()).geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole"
+        assert undo.undo() is True, "FiberQ Undo refused the cable its cuts were taken back from: %s" % (
+            iface.bar.messages[-1:],)
+        if cables.isEditable():
+            assert cables.commitChanges(), cables.commitErrors()
+        assert _rows(cables) == [(saved, "C-saved")]
+    finally:
+        for layer in project.mapLayers().values():
+            if layer.isEditable():
+                layer.rollBack()
+        _automatic_groups(project, False)
 
 
 # ---------------------------------------------------------------------------

@@ -23,8 +23,13 @@ with an ID of its own (``cut``): while a feature of that layer holds the new
 part's ID, an operation that names the feature refuses too, with a message of
 its own, also after the project was read again, since the operation keeps the
 note of the cut; nothing is removed by that ID. On a layer with no
-``fiberq_uuid`` column, the cut stands until the feature has again the shape
-it had before the cut. Once QGIS's Undo has taken the cut back, the operation
+``fiberq_uuid`` column, a cut that a save of the layer stored stands; until
+then it stands while the Cut's own edit command is applied on the layer's undo
+stack, or the part it added still waits in the edit session, and QGIS's Undo of
+the cut, a discard of the session or an edit made after that Undo takes it
+back. In an automatic transaction group, where the part the Cut added has its
+saved fid at once, such a cut stands until the feature has again the shape it
+had before that cut or an earlier one. Once the cut is taken back, the operation
 is about the whole feature again (FiberQ Undo of its add removes it). An add left
 waiting in an edit session has a temporary fid until its layer is saved, and the
 commit gives the operation the saved one (``committedFeaturesAdded``) when the
@@ -142,7 +147,7 @@ Usage:
 
 import functools
 import time
-from collections import deque
+from collections import deque, namedtuple
 from enum import Enum
 from uuid import uuid4
 
@@ -198,6 +203,15 @@ _ATTRIBUTES_REFUSED = QT_TRANSLATE_NOOP(
 #: How long, in milliseconds, FiberQUndoManager._ended waits before it looks
 #: again at a buffered save that still saves the layers' changes.
 _STILL_SAVING_MS = 50
+
+#: A cut of a feature on a layer with no ``fiberq_uuid`` column, as an
+#: operation notes it (``UndoOp.cuts``, FiberQUndoManager.cut): the feature's
+#: fid and its shape before the cut as WKB; the temporary fid the Cut's edit
+#: command gave the part it added, and that command on the layer's undo stack
+#: (:func:`_top_command`), both None in an automatic transaction group, where
+#: the part has its saved fid at once; and whether a save of the layer stored
+#: the cut (FiberQUndoManager._cut_saved).
+_NoIdCut = namedtuple("_NoIdCut", "fid wkb added command saved")
 
 
 # =============================================================================
@@ -279,11 +293,10 @@ class UndoOp:
         # The cuts Cut infrastructure has made of the feature since, one per
         # cut, as (layer id, the FiberQ ID of the part it added, the shape):
         # FiberQUndoManager.cut. The ID is None when the layer has no such
-        # column, and the shape is then (fid, the feature's shape before the
-        # cut as WKB), None otherwise. While a feature of that layer holds that
-        # ID, or, for a new part with none, while the feature at that fid has
-        # any other shape or is gone, FiberQ Undo and Redo refuse the
-        # operation with the Cut's own message (_cut_off). Kept on the
+        # column, and the shape is then a _NoIdCut, None otherwise. While a
+        # feature of that layer holds that ID, or, for a new part with none,
+        # while the cut stands as _cut_off reads the _NoIdCut, FiberQ Undo and
+        # Redo refuse the operation with the Cut's own message. Kept on the
         # operation itself, so the note lasts as long as the operation does,
         # also when the project is read again.
         self.cuts = []
@@ -850,23 +863,27 @@ class FiberQUndoManager:
         except Exception as e:
             logger.warning(f"FiberQ Undo could not follow a moved element to {source_layer_id}: {e}")
 
-    def cut(self, layer_id, fid, new_uuid, before=None):
+    def cut(self, layer_id, fid, new_uuid, before=None, added=None):
         """Cut infrastructure cut the feature ``fid`` of the layer ``layer_id`` in two; its new part holds ``new_uuid``.
 
         The Cut calls it once its edit command is done. The feature keeps its
         fid and its FiberQ ID on the longer part, and the other part is a new
         feature holding ``new_uuid`` (None on a layer with no ``fiberq_uuid``
         column). ``before`` is the feature's shape as the Cut read it before
-        its edit command. Every operation on either stack with a place that
-        names the feature, and that recorded the feature's FiberQ ID or none,
-        notes the cut on itself (``UndoOp.cuts``), never in a record of its own
-        here, so the note lasts as long as the operation, also when the project
-        is read again. FiberQ Undo and Redo then refuse the operation with the
-        Cut's own message while a feature of that layer holds ``new_uuid``, or,
-        for a new part with no ID, until the feature at ``fid`` has the shape
-        ``before`` again, and remove nothing by that ID (:func:`_cut_off`). A
-        place recorded in another layer under the same layer id is not the
-        feature (:func:`_same_layer`).
+        its edit command, and ``added`` the fid that command gave the new part.
+        Every operation on either stack with a place that names the feature,
+        and that recorded the feature's FiberQ ID or none, notes the cut on
+        itself (``UndoOp.cuts``), never in a record of its own here, so the
+        note lasts as long as the operation, also when the project is read
+        again. FiberQ Undo and Redo then refuse the operation with the Cut's
+        own message while a feature of that layer holds ``new_uuid``, or, for a
+        new part with no ID, while the cut stands, and remove nothing by that
+        ID (:func:`_cut_off`). Such a note keeps ``before``, and, where
+        ``added`` is a temporary fid, that fid and the Cut's edit command, the
+        one on top of the layer's undo stack now; the layer is watched, so
+        that its saves mark the note saved (:meth:`_cut_saved`). A place
+        recorded in another layer under the same layer id is not the feature
+        (:func:`_same_layer`).
         """
         try:
             layer = QgsProject.instance().mapLayer(str(layer_id))
@@ -880,8 +897,11 @@ class FiberQUndoManager:
             new_uuid = None if is_blank(new_uuid) else str(new_uuid)
             shape = None
             if new_uuid is None and before is not None and not before.isNull():
-                shape = (int(fid), bytes(before.asWkb()))
+                temporary = int(added) if added is not None and int(added) < 0 else None
+                command = _top_command(layer) if temporary is not None else None
+                shape = _NoIdCut(int(fid), bytes(before.asWkb()), temporary if command else None, command, False)
             note = (layer.id(), new_uuid, shape)
+            noted = False
             for op in self._ops():
                 if uuid is not None and _uuid_of(op) not in (None, uuid):
                     continue
@@ -889,7 +909,10 @@ class FiberQUndoManager:
                     named = place_fid is not None and (str(place_layer_id), int(place_fid)) == here
                     if named and _same_layer(layer, token):
                         op.cuts.append(note)
+                        noted = True
                         break
+            if noted and shape is not None and shape.command is not None:
+                self._watch(layer)
         except Exception as e:
             logger.warning(f"FiberQ Undo could not note a cut in {layer_id}: {e}")
 
@@ -1033,7 +1056,8 @@ class FiberQUndoManager:
         return list(self._undo_stack) + list(self._redo_stack)
 
     def _watch(self, layer):
-        """Connect ``layer``'s committedFeaturesAdded to :meth:`_committed`, once.
+        """Connect ``layer``'s committedFeaturesAdded to :meth:`_committed`, and its committedGeometriesChanges to
+        :meth:`_cut_saved`, once.
 
         A project read again (opened anew, or Project > Revert) gives its layers
         the ids the closed project's layers had, and the undo stacks outlive it:
@@ -1047,7 +1071,9 @@ class FiberQUndoManager:
             self._unwatch(layer.id())
         slot = functools.partial(self._committed)
         layer.committedFeaturesAdded.connect(slot)
-        self._watched[layer.id()] = (layer, slot)
+        shapes = functools.partial(self._cut_saved)
+        layer.committedGeometriesChanges.connect(shapes)
+        self._watched[layer.id()] = (layer, slot, shapes)
 
     def _unwatch(self, layer_id):
         """Disconnect what :meth:`_watch` connected to the layer ``layer_id``.
@@ -1056,19 +1082,23 @@ class FiberQUndoManager:
         (_settle).
         """
         self._settle(layer_id)
-        layer, slot = self._watched.pop(layer_id)
+        layer, slot, shapes = self._watched.pop(layer_id)
         if sip.isdeleted(layer):
             return      # a layer deleted since took its connections with it
         try:
             layer.committedFeaturesAdded.disconnect(slot)
+            layer.committedGeometriesChanges.disconnect(shapes)
         except (RuntimeError, TypeError) as e:
             logger.warning(f"FiberQ Undo was not connected to the saves of layer {layer_id}: {e}")
 
     def _prune(self):
-        """Disconnect each layer no operation names by a temporary fid any more."""
+        """Disconnect each layer no operation names by a temporary fid any more, and in which no cut that a note
+        with no FiberQ ID keeps an edit command of (:class:`_NoIdCut`) waits for its save."""
         try:
             wanted = {str(layer_id) for op in self._ops() for layer_id, _name, fid, _token in _places(op)
                       if fid is not None and fid < 0}
+            wanted |= {str(layer_id) for op in self._ops() for layer_id, _new_uuid, shape in op.cuts
+                       if isinstance(shape, _NoIdCut) and shape.command is not None and not shape.saved}
             for layer_id in [key for key in self._watched if key not in wanted]:
                 self._unwatch(layer_id)
         except Exception as e:
@@ -1105,11 +1135,14 @@ class FiberQUndoManager:
         belonged to a save QGIS reported failed (:meth:`_settle`).
         The connection goes when no operation names a temporary fid of the
         layer any more (_prune). In an automatic transaction group an add has
-        its saved fid at once, and nothing is connected.
+        its saved fid at once, and nothing is connected. A cut noted with no
+        FiberQ ID that this commit stores is marked saved first
+        (:meth:`_cut_saved`).
         """
         try:
             self._settle(layer_id)
-            layer, _slot = self._watched.get(layer_id, (None, None))
+            self._cut_saved(layer_id)
+            layer = self._watched.get(layer_id, (None,))[0]
             buffer = layer.editBuffer() if layer is not None else None
             index = layer.fields().indexOf(FIBERQ_UUID_FIELD) if buffer is not None else -1
             if index >= 0:
@@ -1142,6 +1175,31 @@ class FiberQUndoManager:
         except Exception as e:
             logger.warning(f"FiberQ Undo could not read the fids a save of {layer_id} gave: {e}")
         self._prune()
+
+    def _cut_saved(self, layer_id, _geometries=None):
+        """committedGeometriesChanges of a watched layer, and its committedFeaturesAdded (:meth:`_committed`): each
+        cut noted there with no FiberQ ID that still stands (:func:`_standing`) is saved from now on.
+
+        A cut changes the kept part's shape and adds the other part, so a save
+        that stores a standing cut emits one or both of the two signals: the
+        first alone once the user deleted the added part, or moved it to
+        another layer. QGIS emits them while it stores the layer's changes,
+        before it empties the layer's undo stack, in an ordinary edit buffer
+        and in a buffered transaction group, whose save emits no
+        beforeCommitChanges (measured on 3.22, 3.40 and 4.4, the groups on
+        3.40 and 4.4: 3.22 has none). A cut taken back before the save is not
+        marked, and once the save emptied the undo stack it counts as taken
+        back (:func:`_cut_off`).
+        """
+        try:
+            layer = self._watched.get(layer_id, (None,))[0]
+            if layer is None or sip.isdeleted(layer):
+                return
+            for op in self._ops():
+                if op.cuts:
+                    op.cuts = [_saved_if_standing(note, layer) for note in op.cuts]
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not note a save of a cut in {layer_id}: {e}")
 
     def _confirmed(self, layer_id):
         """afterCommitChanges of a layer whose places wait for their save's end (_committed): a save went through.
@@ -1814,18 +1872,27 @@ def _cut_off(op):
     the session that holds it, or a delete of the new part takes it back, and
     the operation is about the whole feature again. Nothing is ever removed by
     that ID. For a new part with no ID to look for (a layer with no
-    ``fiberq_uuid`` column), the cut stands until the feature at the cut's
-    fid has again exactly the shape it had before the cut, as after QGIS's
-    Undo of the cut; while that feature is gone or has any other shape, as
-    once the cut is saved, the cut stands. A discard of the session that
-    holds the cut brings that shape back only when the session had not
-    changed the feature's shape before the cut; otherwise the cut still
-    stands, and FiberQ Undo refuses. A note with no shape stands as long as
-    its layer is in the project.
+    ``fiberq_uuid`` column, :class:`_NoIdCut`), a cut a save of its layer
+    stored stands (FiberQUndoManager._cut_saved). Until then it stands while
+    the Cut's own edit command is applied on the layer's undo stack, or the
+    part it added still waits in the layer's edit session (:func:`_standing`):
+    QGIS's Undo of the cut, a discard of the session, and an edit made after
+    that Undo, which drops the command from the stack, take it back, whatever
+    shape the feature has then. In an automatic transaction group the note
+    keeps no command, and the cut stands until the feature at the cut's fid
+    has again exactly the shape it had before that cut, or before an earlier
+    cut of it noted on ``op``, as QGIS's Undo takes the later cut back first;
+    while that feature is gone or has any other shape, as once the cut is
+    saved, the cut stands. There a discard of the session that holds the cut
+    brings that shape back only when the session had not changed the
+    feature's shape before the cut; otherwise the cut still stands, and
+    FiberQ Undo refuses. A note with no shape stands as long as its layer is
+    in the project.
     """
     if not op.cuts:
         return False
     project = QgsProject.instance()
+    before = {}
     for layer_id, new_uuid, shape in op.cuts:
         layer = project.mapLayer(layer_id)
         if not isinstance(layer, QgsVectorLayer):
@@ -1833,9 +1900,56 @@ def _cut_off(op):
         if new_uuid is not None:
             if holders_of(project, [new_uuid], layers=[layer]).get(new_uuid):
                 return True
-        elif shape is None or not _has_shape(layer, *shape):
+            continue
+        if shape is None or shape.saved:
+            return True
+        shapes = before.setdefault((layer_id, shape.fid), [])
+        shapes.append(shape.wkb)
+        if shape.command is not None:
+            if _standing(layer, shape):
+                return True
+        elif not any(_has_shape(layer, shape.fid, wkb) for wkb in shapes):
             return True
     return False
+
+
+def _top_command(layer):
+    """The edit command on top of ``layer``'s undo stack, the one applied last, as (address, text); None for none."""
+    stack = layer.undoStack()
+    if stack is None or stack.index() < 1:
+        return None
+    command = stack.command(stack.index() - 1)
+    return None if command is None else (sip.unwrapinstance(command), command.text())
+
+
+def _command_state(layer, mark) -> str:
+    """'applied' or 'undone' while the edit command ``mark`` (:func:`_top_command`) is on ``layer``'s undo stack;
+    'gone' once the stack dropped it: a save or a discard empties the stack, and a new edit drops the commands
+    QGIS's Undo took back. A command QGIS made later at the same address with the same text reads as that one,
+    which can only make a cut stand."""
+    stack = layer.undoStack()
+    if stack is not None:
+        for index in range(stack.count()):
+            command = stack.command(index)
+            if command is not None and sip.unwrapinstance(command) == mark[0] and command.text() == mark[1]:
+                return "applied" if index < stack.index() else "undone"
+    return "gone"
+
+
+def _standing(layer, shape) -> bool:
+    """True while the cut ``shape`` (a :class:`_NoIdCut` with a command) of ``layer`` is not taken back: its edit
+    command is applied on the layer's undo stack, or the part it added still waits in the edit session."""
+    return _command_state(layer, shape.command) == "applied" or _still_buffered(layer, shape.added)
+
+
+def _saved_if_standing(note, layer):
+    """``note`` (one of ``UndoOp.cuts``), marked saved when it is a cut of ``layer`` with no FiberQ ID whose edit
+    command it keeps and that stands now (:func:`_standing`): a save of the layer stores it."""
+    layer_id, new_uuid, shape = note
+    waiting = isinstance(shape, _NoIdCut) and shape.command is not None and not shape.saved
+    if not waiting or str(layer_id) != layer.id() or not _standing(layer, shape):
+        return note
+    return (layer_id, new_uuid, shape._replace(saved=True))
 
 
 def _has_shape(layer, fid, wkb) -> bool:
