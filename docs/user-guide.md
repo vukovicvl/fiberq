@@ -834,8 +834,10 @@ next to the part it was cut from, and the pass-through marks along it move with 
 slack is then its own loops, the slack typed by hand before the cut staying on the longer part. A
 slack total you type on a part after its last cut stays as you typed it, unless it is the total the
 cut gave that part or the sum of the loops tied to it until the save (for the new part, 0 m unless
-you placed loops on it after the cut): that part is then counted as above. A part you cut again
-before saving counts as a part of the same cable. If you are still editing the cable, slack or
+you placed loops on it after the cut): that part is then counted as above. The slack total FiberQ
+itself writes on a part, as Place slack and Generate terminal slacks do, is not one you type, also
+when you cut that part again before saving. A part you cut again before saving counts as a part of
+the same cable. If you are still editing the cable, slack or
 fibre break layer at that moment (Save Layer Edits keeps editing), the changes join your edits, and
 the message bar names the layers to save. When the save happens as the project closes, the slack
 loops and fibre breaks still move, also in a layer you are still editing, unless that layer has

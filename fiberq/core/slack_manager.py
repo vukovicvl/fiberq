@@ -37,6 +37,7 @@ from ..i18n import safe_format
 from . import interchange_fields as fm
 from .cable_links import (CableIndex, link_fields, mark_link_column, rows_of_cable, slack_layers_of, slack_target,
                           slack_total_field, write_link)
+from .cut_links import note_fiberq_total
 from .layer_manager import find_slack_layer
 from .link_sync import fiberq_retotals, note_retotalled
 # Phase 5.2: Logging
@@ -368,6 +369,9 @@ class SlackManager:
             return False
         # Left uncommitted on purpose when the user was already editing: the new
         # total joins their session and they save it with the rest of their work.
+        # A cut of the cable before that save does not take it for a total typed.
+        if was_editing and fld_slack:
+            note_fiberq_total(cable_layer, cable_f.id(), self._cable_uuid(cable_f), fld_slack)
         if not was_editing and not check_commit(cable_layer, errors):
             return False
 
@@ -435,7 +439,7 @@ class SlackManager:
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         if fld_slack is None and not has_total:
             return 0
-        changed = []
+        changed, retotalled = [], []
         for fid in fids:
             cable_f = next(iter(cable_layer.getFeatures(QgsFeatureRequest(int(fid)))), None)
             if cable_f is None:
@@ -448,6 +452,8 @@ class SlackManager:
                 continue
             if fld_slack:
                 cable_f[fld_slack] = float(slack)
+            if not slack_right:
+                retotalled.append(cable_f)
             if has_total:
                 cable_f["total_len_m"] = total
             changed.append(cable_f)
@@ -462,6 +468,8 @@ class SlackManager:
                 cable_layer.destroyEditCommand()
                 return None
             cable_layer.endEditCommand()
+            for cable_f in retotalled:
+                note_fiberq_total(cable_layer, cable_f.id(), self._cable_uuid(cable_f), fld_slack)
         else:
             if not cable_layer.startEditing():
                 return None

@@ -55,11 +55,15 @@ part hides none of its loops); or when another new part is held by none
 while the part cut still reads the slack total its latest cut left on it, as
 after a delete (QGIS's Undo of a cut brings back the total from before it).
 That cut keeps the part's earlier remainder while the part reads that total,
-or the total it read before that cut. Otherwise a cut of a new part records
-none, and the save counts the part's loops alone, while a cut of the part
-that keeps the cable's FiberQ ID shares out the total typed on it since from
-the loops it counts. A slack total typed on a part after the cut is kept at
-the save.
+or the total it read before that cut. So does any cut of such a part while
+the part reads the slack total FiberQ's slack tools wrote on it since its
+latest cut, Place slack's say
+(:func:`fiberq.core.cut_links.note_fiberq_total`): that total is not one
+typed, nor is the total such a cut leaves on the part, those metres less
+the new part's loops. Otherwise a cut of a new part records none, and the
+save counts the part's loops alone, while a cut of the part that keeps the
+cable's FiberQ ID shares out the total typed on it since from the loops it
+counts. A slack total typed on a part after the cut is kept at the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -431,6 +435,7 @@ class InfrastructureCutTool(QgsMapTool):
             return False
         layer.endEditCommand()
         bind_carriers(layer, [new])
+        self._pass_on(layer, current, keep)
         undo = getattr(self.plugin, "undo_manager", None)
         if undo is not None:
             undo.cut(layer.id(), current.id(), new_uuid, before=current.geometry(), added=new.id())
@@ -519,17 +524,35 @@ class InfrastructureCutTool(QgsMapTool):
         new.setAttribute(index, self._fitted(column, new_loops))
         return max(kept - keep_loops, 0.0) if told else untold
 
+    def _pass_on(self, layer, current, keep):
+        """After a cut of ``current``, a part of a cable cut earlier and not saved since: the cut set the part's slack
+        total, so the one FiberQ's slack tools wrote on it (``Family.retotals``) is forgotten; unless ``current``
+        read it, when the total the cut left on ``keep``, those metres less the new part's loops, is FiberQ's in its
+        turn."""
+        family = self._family(layer, current)
+        if family is None:
+            return
+        value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
+        figure = family.retotals.pop(value, None)
+        field = slack_total_field(layer) if figure is not None else ""
+        index = layer.fields().indexOf(field) if field else -1
+        if index >= 0 and _same_total(current.attribute(index), figure):
+            kept = _number(keep.attribute(index))
+            if kept is not None:
+                family.retotals[value] = kept
+
     def _untold(self, layer, current, stored):
         """The metres no loop accounts for that a cut of ``current``, a part of a cable cut earlier whose loops it
         cannot tell (:meth:`_loops_by_side`), records: None, which keeps the part's earlier remainder, while its
-        slack total ``stored`` reads what its latest cut left on it, or what it read before that cut, which QGIS's
-        Undo of the cut brings back; else 0.0, none, and the save counts the part's loops alone. Two blank totals
-        read the same."""
+        slack total ``stored`` reads what its latest cut left on it, what it read before that cut, which QGIS's
+        Undo of the cut brings back, or what FiberQ's slack tools wrote on it since (``Family.retotals``,
+        :meth:`_pass_on`); else 0.0, none, and the save counts the part's loops alone. Two blank totals read the
+        same."""
         family = self._family(layer, current)
         if family is None:
             return None
         value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
-        figures = [totals[value] for totals in (family.left, family.before) if value in totals]
+        figures = [totals[value] for totals in (family.left, family.before, family.retotals) if value in totals]
         return None if any(_same_total(stored, figure) for figure in figures) else 0.0
 
     def _loops_by_side(self, project, layer, current, plan, stored=None):
@@ -550,10 +573,13 @@ class InfrastructureCutTool(QgsMapTool):
         than one feature, a pasted copy say, as ``current`` itself; or when
         another new part is held by none while ``stored``, ``current``'s
         slack total, still reads what its latest cut left on it
-        (:meth:`_hidden`). For the part that keeps the cable's FiberQ ID,
-        ``told`` stays True when ``stored`` reads neither that total nor what
-        the part read before that cut (:meth:`_untold`): a total typed on it
-        since is shared out from the loops counted.
+        (:meth:`_hidden`). It is False too while ``stored`` reads the total
+        FiberQ's slack tools wrote on ``current`` since its latest cut, or the
+        one a cut that read it left (``Family.retotals``, :meth:`_pass_on`):
+        it is not a total typed. For the part that keeps the cable's FiberQ
+        ID, ``told`` stays True when ``stored`` reads none of those totals nor
+        what the part read before its latest cut (:meth:`_untold`): a total
+        typed on it since is shared out from the loops counted.
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
@@ -583,6 +609,10 @@ class InfrastructureCutTool(QgsMapTool):
                     keep_metres += metres or 0.0
         if near:
             told = False
+        if family is not None:
+            value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
+            if value in family.retotals and _same_total(stored, family.retotals[value]):
+                told = False
         if not told and not new_part and self._untold(layer, current, stored) is not None:
             told = True
         return keep_metres, new_metres, told

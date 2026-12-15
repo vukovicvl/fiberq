@@ -102,13 +102,14 @@ layers, saved once:
   and the root, and each new part cut again before the save, also the slack
   typed by hand beyond them, as the latest cut of it that could tell its
   loops left it, or none when a later cut could not tell them and the part's
-  total read neither what its latest cut left on it nor what it read before
-  that cut (:mod:`fiberq.addons.infrastructure_cut`). With no slack layer
-  there, the totals the cut set stay, and no layer or column is added; they
-  stay too when one of those layers refused the moves. A part whose total was
-  typed after the cut keeps it: one that reads neither what the cut left nor
-  the loops that name the part at the save, which is what FiberQ's slack tools
-  write.
+  total read neither what its latest cut left on it, what it read before
+  that cut, nor what FiberQ's slack tools wrote on it since
+  (:func:`note_fiberq_total`, :mod:`fiberq.addons.infrastructure_cut`). With
+  no slack layer there, the totals the cut set stay, and no layer or column
+  is added; they stay too when one of those layers refused the moves. A part
+  whose total was typed after the cut keeps it: one that reads neither what
+  the cut left nor the loops that name the part at the save, which is what
+  FiberQ's slack tools write.
 
 A layer that refuses the moves keeps its rows as they are, and the message
 bar says so. A layer that refuses the moves of several cut cables together
@@ -154,6 +155,7 @@ version.
 
 import functools
 import math
+import weakref
 from collections import Counter
 
 from qgis.core import (QgsCoordinateTransform, QgsExpression, QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsProject,
@@ -238,7 +240,13 @@ class Family:
     each part cut as it read before its latest cut, by FiberQ ID, the total
     QGIS's Undo of that cut brings back, is Cut infrastructure's own: it
     tells whether a later cut that cannot tell the part's loops keeps the
-    part's remainder (:mod:`fiberq.addons.infrastructure_cut`).
+    part's remainder (:mod:`fiberq.addons.infrastructure_cut`). So is
+    ``retotals``, the slack total FiberQ's slack tools last wrote on each
+    part since its latest cut, as the column holds it, by FiberQ ID
+    (:func:`note_fiberq_total`): a later cut of the part does not take it
+    for a total typed. A cut of the part forgets its figure, unless the
+    part read it then: the total the cut left on it takes its place. The
+    save of the cable layer forgets every figure.
     """
 
     def __init__(self, layer_id, root, original_start, crs, remainder=0.0):
@@ -250,6 +258,7 @@ class Family:
         self.remainders = {}
         self.left = {}
         self.before = {}
+        self.retotals = {}
         self.starts = {}
         self.cuts = []
         self.temporary = []
@@ -268,6 +277,10 @@ class Family:
         """True when ``value`` is the root's FiberQ ID or a new part's."""
         value = _text(value)
         return bool(value) and (value == self.root or value in self.members)
+
+
+#: The queues of cut cables of the plugin loads alive, which :func:`note_fiberq_total` tells.
+_QUEUES = weakref.WeakSet()
 
 
 class PendingCuts:
@@ -292,6 +305,7 @@ class PendingCuts:
         self._timer = None
         #: True while the job runs, so that an event loop inside one of its saves cannot run it again.
         self._running = False
+        _QUEUES.add(self)
 
     @property
     def project(self):
@@ -407,14 +421,15 @@ class PendingCuts:
     # --- the slots --------------------------------------------------------
 
     def _committed(self, layer_id, *_signal_extras):
-        """``afterCommitChanges`` of a cable layer with families: they are due; the job runs once the event loop
-        turns."""
+        """``afterCommitChanges`` of a cable layer with families: they are due, and forget the slack totals FiberQ's
+        slack tools wrote, which the save kept; the job runs once the event loop turns."""
         try:
             families = self._families.get(layer_id)
             if not families:
                 return
             for family in families.values():
                 family.due = True
+                family.retotals.clear()
             self._start(0)
         except Exception as e:
             logger.warning(f"Cut infrastructure could not queue the cable references of a saved cut: {e}")
@@ -592,6 +607,7 @@ class PendingCuts:
             logger.warning(f"Cut infrastructure could not move the cable references of a saved cut at unload: {e}")
         finally:
             self._families.clear()
+            _QUEUES.discard(self)
             timer, self._timer = self._timer, None
             if timer is not None:
                 timer.stop()
@@ -600,6 +616,39 @@ class PendingCuts:
                 except (RuntimeError, TypeError) as e:
                     logger.warning(f"Cut infrastructure's timer was not connected: {e}")
             self._tidy()
+
+
+def note_fiberq_total(cable_layer, fid, value, field) -> None:
+    """FiberQ's slack tools wrote a slack total into the column ``field`` of the feature ``fid`` of
+    ``cable_layer``, which holds the FiberQ ID ``value``, in the edit session open on the layer.
+
+    For a part of a cut cable waiting for its save, the family keeps the
+    figure as the column holds it now (``Family.retotals``), read back from
+    the layer: an integer column rounds it at once in an automatic
+    transaction group, and at the save otherwise. It keeps it until the
+    part's next cut, the save or a discard, so that the cut does not take
+    it for a total typed (:mod:`fiberq.addons.infrastructure_cut`). Nothing
+    is read for another cable.
+    """
+    value = _text(value)
+    if cable_layer is None or not value or not field:
+        return
+    families = [family for family in (queue.family_of(cable_layer, value) for queue in list(_QUEUES))
+                if family is not None]
+    if not families:
+        return
+    feature = cable_layer.getFeature(int(fid))
+    index = feature.fields().indexOf(field) if feature.isValid() else -1
+    held = feature.attribute(index) if index >= 0 else None
+    try:
+        figure = None if is_blank(held) else float(held)
+    except (TypeError, ValueError):
+        figure = None
+    for family in families:
+        if figure is None:
+            family.retotals.pop(value, None)
+        else:
+            family.retotals[value] = figure
 
 
 # --- the pass ---------------------------------------------------------------
@@ -1482,4 +1531,4 @@ def _fitted(field, value):
     return value
 
 
-__all__ = ["Family", "PendingCuts", "move_cuts", "move_links", "nearest_part"]
+__all__ = ["Family", "PendingCuts", "move_cuts", "move_links", "nearest_part", "note_fiberq_total"]

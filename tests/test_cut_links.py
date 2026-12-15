@@ -572,24 +572,36 @@ def test_a_slack_total_typed_on_a_new_part_cut_again_before_the_save_stays_on_th
     assert [(rule, fid) for rule, _layer, fid, _message in _findings(instance, "D4")] == [("D4", middle_fid)]
 
 
-def test_terminal_slacks_generated_on_a_new_part_cut_again_before_the_save_count_once(hooked, network, instance):
+@pytest.mark.parametrize("typed", [None, 70.0], ids=["as Generate left it", "70 m typed after it"])
+def test_terminal_slacks_generated_on_a_new_part_cut_again_before_the_save_count_once(
+        hooked, network, instance, typed):
     """Cut at 160, Generate terminal slacks on the new part, a 20 m loop naming it at each of its ends, and the new
-    part cut again at 60 before the save: that cut counts those two loops beside the loops still naming C-1, so
-    none of the new part's total is left over as typed, and the save gives each part its loops, 40, 25 and 40 m
-    along the cable; D4 finds nothing (guard; mutant: the second cut counts only the loops naming C-1, and the
-    15 m it leaves beyond them stay on the part 60 to 160 as typed, 40 m)."""
+    part cut again at 60 before the save. That cut does not take the 40 m Generate wrote as the part's slack total
+    for a total typed, so none of it is left over, and the save gives each part its loops, 40, 25 and 40 m along
+    the cable; D4 finds nothing. With 70 m typed on the part after Generate, 5 m beyond the loops along it, the cut
+    counts the two loops naming the part beside those still naming C-1, and the save gives the part 60 to 160 its
+    loops and the 5 m, 30 m, which D4 reports (guard; mutant: the second cut counts only the loops naming C-1, and
+    the 45 m it leaves beyond them stay on the part 60 to 160 as typed, 70 m; with Generate's 40 m also taken for a
+    total typed, 15 m stay there, 40 m)."""
     tool = _tool(hooked)
     assert _cut(tool, network.cables, CUT)
     middle = next(f for f in network.cables.getFeatures() if f["fiberq_uuid"] not in ("u-c1", "u-c2"))
     network.cables.selectByIds([middle.id()])
     hooked.slack_manager.generate_terminal_slack_for_selected()
     assert network.cables.isEditable(), "premise: Generate leaves the cable layer's edit session open"
+    if typed is not None:
+        assert network.cables.changeAttributeValue(middle.id(), network.cables.fields().indexOf("slack_m"), typed)
     assert _cut(tool, network.cables, 60.0, fid=middle.id())
     _save(network.cables)
     _settle()
 
-    assert _totals_along(network) == pytest.approx((40.0, 25.0, 40.0))
-    assert _findings(instance, "D4") == []
+    if typed is None:
+        assert _totals_along(network) == pytest.approx((40.0, 25.0, 40.0))
+        assert _findings(instance, "D4") == []
+    else:
+        assert _totals_along(network) == pytest.approx((40.0, 30.0, 40.0))
+        middle_fid = network.parts()[middle["fiberq_uuid"]][0]
+        assert [(rule, fid) for rule, _layer, fid, _message in _findings(instance, "D4")] == [("D4", middle_fid)]
 
 
 #: A new part cut again beside a part of its cable that is copied, deleted or taken back. C-1 is cut at 160, 50 m
@@ -689,8 +701,9 @@ def _part_at(network, x):
 def _walk(plugin, network, steps):
     """``steps`` on the parts of C-1, each on the part whose span holds a map unit, then the cable layer's save:
     ("cut", x, at) cuts it at map unit ``at``, ("type", x, metres) types its slack total, ("paste", x) pastes a copy
-    of it, unsaved, ("delete", x) deletes it, unsaved, and ("undo",) is QGIS's Undo. The event loop turns after each
-    step."""
+    of it, unsaved, ("delete", x) deletes it, unsaved, ("undo",) is QGIS's Undo, ("place", x, metres) is FiberQ's
+    Place slack at map unit ``x``, ("generate", x) its Generate terminal slacks on the part, and ("fiberq undo",) its
+    Undo. The event loop turns after each step."""
     tool = _tool(plugin)
     cables = network.cables
     index = cables.fields().indexOf("slack_m")
@@ -707,6 +720,14 @@ def _walk(plugin, network, steps):
             cables.beginEditCommand("Features deleted")
             assert cables.deleteFeature(_part_at(network, step[1]).id()), step
             cables.endEditCommand()
+        elif step[0] == "place":
+            _place_slack(plugin, network, step[1], step[2], cable=_part_at(network, step[1]))
+        elif step[0] == "generate":
+            cables.selectByIds([_part_at(network, step[1]).id()])
+            plugin.slack_manager.generate_terminal_slack_for_selected()
+            cables.removeSelection()
+        elif step[0] == "fiberq undo":
+            assert plugin.undo_manager.undo() is True, step
         else:
             cables.undoStack().undo()
         _settle(0.2)
@@ -791,6 +812,115 @@ def test_the_part_that_keeps_the_cable_cut_again_beside_a_copied_or_deleted_part
     _walk(hooked, network, steps)
     uuid = _part_at(network, check)["fiberq_uuid"]
     assert network.parts()[uuid][1] == pytest.approx(expected), _totals_along(network)
+
+
+#: A part of C-1 cut again before the save after FiberQ's slack tools wrote its slack total. 50 m are typed on the new
+#: part of the cut at 160, 25 m beyond its two loops, and it is cut at 60: the part 60 to 160 keeps its FiberQ ID,
+#: its 5 m loop and the 25 m, 30 m. Or 100 m are typed on C-1, 35 m beyond its loops, before the cut at 160, which
+#: leaves the part that keeps C-1 75 m, or on that part after the cut. Then the steps, and the save. The figures are
+#: the slack totals of the parts of C-1 holding map units, as saved.
+_RETOTAL = {
+    "Place slack on the part 60 to 160, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0)),
+        {90: 30.0}),
+    "Place slack on the part 60 to 160, no cut after it": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0)), {100: 37.0}),
+    "Generate terminal slacks on the part 60 to 160, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("generate", 100), ("cut", 100, 120.0)),
+        {90: 50.0}),
+    "Place slack on the part 60 to 160, FiberQ's Undo of it, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("fiberq undo",),
+         ("cut", 100, 120.0)), {90: 30.0}),
+    "Place slack on the part that keeps C-1, cut at 200": (
+        (("type", 100, 100.0), ("cut", 100, CUT), ("place", 300, 7.0), ("cut", 300, 200.0)), {300: 82.0}),
+    "100 m typed on the part that keeps C-1 after the cut, Place slack on it, cut at 200": (
+        (("cut", 100, CUT), ("type", 300, 100.0), ("place", 300, 7.0), ("cut", 300, 200.0)), {300: 47.0}),
+    "Place slack on the part 60 to 160 at 70, cut at 120, then at 80": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 70, 7.0), ("cut", 100, 120.0),
+         ("cut", 100, 80.0)), {100: 30.0}),
+    "Place slack on the part 60 to 160, FiberQ's Undo, 50 m typed, cut at 120, 0 m typed, cut at 80": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("fiberq undo",),
+         ("type", 100, 50.0), ("cut", 100, 120.0), ("type", 100, 0.0), ("cut", 100, 80.0)), {100: 5.0}),
+    "65 m typed on the part that keeps C-1 after the cut, cut at 300": (
+        (("cut", 100, CUT), ("type", 300, 65.0), ("cut", 300, 300.0)), {250: 55.0, 350: 10.0}),
+    "0 m typed on the part 60 to 160, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("type", 100, 0.0), ("cut", 100, 120.0)),
+        {90: 5.0}),
+}
+
+
+@pytest.mark.parametrize("case", list(_RETOTAL))
+def test_a_slack_total_fiberq_wrote_on_a_part_is_not_taken_for_one_typed_when_the_part_is_cut_again(
+        hooked, network, instance, case):
+    """``_RETOTAL``. FiberQ's Place slack, Generate terminal slacks and Undo of a loop write the slack total of the
+    part they change, the loops naming it, into the cable layer's edit session: 7 m on the part 60 to 160, 40 m
+    after Generate, 0 m after the Undo, and 72 m on the part that keeps C-1, whose loops all still name it. A cut of
+    the part before the save does not take that total for one typed: it keeps the 25 m (35 m) typed before as the
+    earlier cut left them, and the save gives the part its loops and those metres: 30 m on the part 60 to 120, 50 m
+    with the 20 m terminal loop at 60, and 82 m on the part 200 to 400, or 47 m when Place slack replaced the total
+    typed after the cut, as the save gives the part without the last cut (37 m on the part 60 to 160). Nor does a
+    second cut take the total the first one left for one typed, 7 m on the part 60 to 120 with the 7 m loop at 70:
+    30 m on the part 80 to 120. A total typed is still one typed, also when it reads the loops naming the part,
+    65 m, or 0 m, as FiberQ wrote before a cut since: 55 and 10 m, and 5 m. Before, the cut took FiberQ's total for
+    one typed and shared it out again: the save gave 5, 25, 5, 72, 72 and 5 m. (New API: Family.retotals, which
+    cut_links.note_fiberq_total fills. Mutants: the total FiberQ wrote not read at the cut fails those six; not
+    noted where Place slack and Generate write it, the five cases with them, and where the Undo writes it, the
+    case with the Undo; the total the cut left not FiberQ's in its turn, the second cut; any total that reads the
+    loops naming the part taken for FiberQ's, the 65 m and both 0 m typed; the total FiberQ wrote kept through a
+    cut, the 0 m typed on the part 60 to 120; and taken for one typed at the save, the case with no cut.)"""
+    steps, checks = _RETOTAL[case]
+    _walk(hooked, network, steps)
+    totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
+    assert totals == pytest.approx(checks), _totals_along(network)
+
+
+@pytest.mark.parametrize("then", ["save", "discard"])
+@pytest.mark.parametrize("mode", ["disabled", "auto"])
+def test_the_slack_total_fiberq_wrote_on_a_cut_part_is_kept_as_its_column_holds_it_until_the_save(
+        qgis_app, tmp_path, mode, then):
+    """cut_links.note_fiberq_total, as FiberQ's slack tools call it once they wrote 7.5 m as a cable's slack total
+    into an integer column, in the session open on its layer: for a part of a cut cable waiting for its save, the
+    family keeps the figure as the column holds it, 7.5 in an edit buffer, which rounds it at the save, and 8 in an
+    automatic transaction group (``autoTransaction`` on QGIS 3.22), which writes it at once; for another cable,
+    nothing. The save forgets the figure, and a discard takes the family with it. (New API: note_fiberq_total and
+    Family.retotals. Mutants: no figure kept fails all four; the figure read from the data source, as saved, fails
+    the edit buffer; one kept through the save fails the saves.)"""
+    from fiberq.core.cut_links import PendingCuts, note_fiberq_total
+
+    project = QgsProject()
+    if mode == "auto":
+        if hasattr(project, "setTransactionMode"):
+            from qgis.core import Qgis
+            project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+        else:
+            project.setAutoTransaction(True)
+    path = str(tmp_path / "integer.gpkg")
+    _table(path, "Cables", "LineString", "field=slack_m:integer&field=fiberq_uuid:string",
+           [(_line(0.0, 100.0), {"slack_m": 65, "fiberq_uuid": "u-a"}),
+            (_line(0.0, 100.0, y=50.0), {"slack_m": 0, "fiberq_uuid": "u-b"})])
+    cables = _open(project, path, "Cables", "Cables")
+    queue = PendingCuts(project=project)
+    try:
+        assert cables.startEditing()
+        queue.add(cables, "u-a", "u-c", None, True, QgsPointXY(X, Y), QgsCoordinateReferenceSystem("EPSG:3857"),
+                  named=[])
+        family = queue.family_of(cables, "u-a")
+        for feature in list(cables.getFeatures()):
+            feature["slack_m"] = 7.5
+            assert cables.updateFeature(feature)
+            note_fiberq_total(cables, feature.id(), feature["fiberq_uuid"], "slack_m")
+        assert family.retotals == {"u-a": 7.5 if mode == "disabled" else 8.0}
+        if then == "save":
+            assert cables.commitChanges(), cables.commitErrors()
+            assert family.retotals == {}
+        else:
+            assert cables.rollBack()
+            assert queue.family_of(cables, "u-a") is None
+    finally:
+        queue.detach()
+        if cables.isEditable():
+            cables.rollBack()
+        project.removeAllMapLayers()
 
 
 @pytest.mark.parametrize("stored, remainder", [(65.0, 0.0), (80.0, 15.0)])
@@ -889,8 +1019,9 @@ def test_a_break_is_measured_again_in_the_crs_the_cut_was_made_in(hooked, networ
     assert breaks["b-300"][2] == pytest.approx(expected, abs=1e-3)
 
 
-def _place_slack(plugin, network, x, metres=20.0):
-    """FiberQ's Place slack on C-1 at ``x`` map units from its start, as a click there places it."""
+def _place_slack(plugin, network, x, metres=20.0, cable=None):
+    """FiberQ's Place slack on C-1, or on its part ``cable``, at ``x`` map units from its start, as a click there
+    places it."""
     from fiberq.tools.slack_tool import SlackPlaceTool
     from fiberq.utils.errors import OperationErrors
 
@@ -899,7 +1030,7 @@ def _place_slack(plugin, network, x, metres=20.0):
     tool.plugin = plugin
     tool.canvas = None
     tool.params = {"tip": "Terminal", "duzina_m": metres, "lokacija": "Objekat"}
-    cable = network.cables.getFeature(1)
+    cable = cable if cable is not None else network.cables.getFeature(1)
     place = QgsPointXY(X + x, Y)
     tool._resolve = lambda point: (network.cables, cable, "od", place)
     tool._nearest_node = lambda point: (None, None, None)
