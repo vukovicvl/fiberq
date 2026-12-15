@@ -26,7 +26,8 @@ with an ID of its own: FiberQ Undo of Lay cable then removes nothing and says th
 the new part is there, also after the save and after the project was closed and opened again, and removes the
 whole cable once the cut is taken back (driven through the tool's own cut). On a layer with no FiberQ ID column, a
 shapefile or a memory layer, the same holds for one cut or several: a cut stands once saved, and until then while
-its own edit command is applied in QGIS's undo list or the part it added is still there.
+its own edit command is applied in QGIS's undo list or the part it added is still there; a cut taken back stays
+taken back once QGIS dropped that command, also when QGIS makes a later command where it was.
 """
 import pytest
 from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
@@ -1481,6 +1482,175 @@ def test_fiberq_undo_refuses_a_cut_qgis_redid_and_removes_the_cable_once_it_is_u
     if cables.isEditable():
         assert cables.commitChanges(), cables.commitErrors()
     assert _rows(cables) == [(saved, "C-saved")]
+
+
+def _cut_commands(undo):
+    """The edit command each cut noted on FiberQ Undo's operations keeps, as (address, text)."""
+    return [shape.command for op in undo._ops() for _layer_id, _new_uuid, shape in op.cuts]
+
+
+def _top(layer):
+    """The edit command on top of ``layer``'s undo stack, the one applied last, as (address, text)."""
+    from qgis.PyQt import sip
+    stack = layer.undoStack()
+    command = stack.command(stack.index() - 1)
+    return sip.unwrapinstance(command), command.text()
+
+
+def _commands(layer):
+    """Every edit command on ``layer``'s undo stack, as (address, text)."""
+    from qgis.PyQt import sip
+    stack = layer.undoStack()
+    return [(sip.unwrapinstance(stack.command(i)), stack.command(i).text()) for i in range(stack.count())]
+
+
+class _SameAddress:
+    """``sip`` as FiberQ Undo reads edit commands through it, except that the command at the address ``later``
+    reads as being at ``old``: QGIS made it where a command it dropped was, as its allocator may."""
+
+    def __init__(self, later, old):
+        from qgis.PyQt import sip
+        self._sip, self._later, self._old = sip, later, old
+
+    def unwrapinstance(self, obj):
+        address = self._sip.unwrapinstance(obj)
+        return self._old if address == self._later else address
+
+    def __getattr__(self, name):
+        return getattr(self._sip, name)
+
+
+def _edit_attribute(layer, fid):
+    """The attribute table changes the ``tip`` of the feature ``fid`` of ``layer``, in an edit command."""
+    layer.beginEditCommand("Attribute changed")
+    assert layer.changeAttributeValue(fid, layer.fields().indexOf("tip"), "edited")
+    layer.endEditCommand()
+
+
+@pytest.mark.parametrize("dropped_by", ["an attribute edit", "a vertex moved", "Save Layer Edits", "a discard"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_a_cut_taken_back_on_a_layer_with_no_id_column_keeps_no_command_once_qgis_dropped_its_own(
+        project, tmp_path, lay, cut, storage, dropped_by):
+    """C is cut on a layer with no FiberQ ID column and QGIS's Undo takes the cut back; an edit of C-saved, a save or
+    a discard then drops the Cut's edit command from QGIS's undo list. The note of the cut keeps the command (0, ''),
+    which no command has, from then on. It kept the address the dropped command had, where QGIS can make a later
+    command."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    command = _top(cables)
+    assert _cut_commands(undo) == [command], "premise: the note keeps the Cut's own edit command"
+    cables.undoStack().undo()
+    assert _cut_commands(undo) == [command], "QGIS's Undo alone dropped the command"
+    if dropped_by == "an attribute edit":
+        _edit_attribute(cables, saved)
+    elif dropped_by == "a vertex moved":
+        _move_vertex(cables, saved, 1.0)
+    elif dropped_by == "Save Layer Edits":
+        assert cables.commitChanges(), cables.commitErrors()
+    else:
+        assert cables.rollBack()
+    assert command not in _commands(cables), "premise: QGIS dropped the Cut's edit command"
+    assert _cut_commands(undo) == [(0, "")]
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_when_qgis_makes_a_later_cut_where_the_dropped_one_was(
+        project, tmp_path, lay, cut, monkeypatch, storage, saved):
+    """C is cut on a layer with no FiberQ ID column, QGIS's Undo takes the cut back, and an attribute edit of C-saved
+    drops the Cut's edit command from QGIS's undo list. Cut infrastructure then cuts C-saved, and QGIS makes the edit
+    command of that cut, with the same text, at the address the dropped command had (forced here, as QGIS's
+    allocator may do it); the user saves, or not. FiberQ Undo removes the whole of C and nothing else. FiberQ Undo
+    refused, saying that Cut infrastructure had cut C in two since, as the later command read as the dropped one,
+    and once the save had stored that cut it dropped the operation."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved_fid = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    _edit_attribute(cables, saved_fid)
+    assert dropped not in _commands(cables), "premise: QGIS dropped the Cut's edit command"
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    later = _top(cables)
+    assert later[1] == dropped[1], "premise: the later cut's command has the same text"
+    monkeypatch.setattr(undo_manager, "sip", _SameAddress(later[0], dropped[0]))
+    if saved:
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-new", "C-saved", "C-saved"], (
+        "premise: C is whole, and C-saved in two parts")
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved"]
+
+
+@pytest.fixture
+def undo_warnings():
+    """The warnings FiberQ Undo logs, read off its own logger: FiberQ's loggers do not propagate, so caplog never
+    sees them (as tests/test_commit_dispatch.py reads them)."""
+    import logging
+
+    from fiberq.core import undo_manager
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    handler = Lines(logging.WARNING)
+    undo_manager.logger.addHandler(handler)
+    yield lines
+    undo_manager.logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("closed_by", ["Project > Close", "the layer removed"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_closing_the_project_or_removing_a_layer_while_a_cut_with_no_id_waits_raises_and_logs_nothing(
+        project, tmp_path, lay, cut, undo_warnings, storage, closed_by):
+    """C is cut on a layer with no FiberQ ID column and the cut is not saved, so FiberQ Undo follows the layer's undo
+    list. Project > Close, or removing the layer, deletes the layer and its undo list, which takes its commands
+    with it as it goes: FiberQ Undo leaves the layer being deleted alone, and logs nothing."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert len(_cut_commands(undo)) == 1 and cables.undoStack().count() == 1, "premise: the cut waits for its save"
+    if closed_by == "Project > Close":
+        project.clear()
+    else:
+        project.removeMapLayer(cables.id())
+    assert not project.mapLayers(), "premise: the layer is gone"
+    assert undo_warnings == []
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_lets_go_of_the_undo_list_it_follows_when_it_is_cleared(
+        project, tmp_path, lay, cut, monkeypatch, storage):
+    """C is cut on a layer with no FiberQ ID column and the cut waits for its save, so FiberQ Undo follows the
+    layer's undo list: an edit of C-saved reaches it. Clearing FiberQ Undo, as the plugin's unload does, lets go of
+    the list: the next edit reaches it no more."""
+    _manager, undo, iface = lay
+    calls = []
+    follow = getattr(undo, "_stack_moved", None)
+
+    def counted(*args):
+        calls.append(args)
+        return follow(*args) if follow is not None else None
+
+    monkeypatch.setattr(undo, "_stack_moved", counted, raising=False)
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    _edit_attribute(cables, saved)
+    assert calls, "premise: FiberQ Undo follows the layer's undo list while the cut waits for its save"
+    undo.clear()
+    calls.clear()
+    _move_vertex(cables, saved, 1.0)
+    assert calls == []
 
 
 def _automatic_groups(project, on):

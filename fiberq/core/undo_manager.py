@@ -27,7 +27,9 @@ note of the cut; nothing is removed by that ID. On a layer with no
 then it stands while the Cut's own edit command is applied on the layer's undo
 stack, or the part it added still waits in the edit session, and QGIS's Undo of
 the cut, a discard of the session or an edit made after that Undo takes it
-back. In an automatic transaction group, where the part the Cut added has its
+back, for good once the stack dropped that command: FiberQ follows the stack,
+so a command QGIS makes later where the dropped one was is not taken for it. In
+an automatic transaction group, where the part the Cut added has its
 saved fid at once, such a cut stands until the feature has again the shape it
 had before that cut or an earlier one. Once the cut is taken back, the operation
 is about the whole feature again (FiberQ Undo of its add removes it). An add left
@@ -208,10 +210,17 @@ _STILL_SAVING_MS = 50
 #: operation notes it (``UndoOp.cuts``, FiberQUndoManager.cut): the feature's
 #: fid and its shape before the cut as WKB; the temporary fid the Cut's edit
 #: command gave the part it added, and that command on the layer's undo stack
-#: (:func:`_top_command`), both None in an automatic transaction group, where
-#: the part has its saved fid at once; and whether a save of the layer stored
-#: the cut (FiberQUndoManager._cut_saved).
+#: (:func:`_top_command`; :data:`_DROPPED` once the stack dropped it), both
+#: None in an automatic transaction group, where the part has its saved fid at
+#: once; and whether a save of the layer stored the cut
+#: (FiberQUndoManager._cut_saved).
 _NoIdCut = namedtuple("_NoIdCut", "fid wkb added command saved")
+
+#: The command a :class:`_NoIdCut` keeps once the layer's undo stack dropped
+#: the Cut's edit command (FiberQUndoManager._stack_moved): no command has
+#: address 0, so a command QGIS makes later at the address the dropped one had,
+#: with the same text, is not taken for it (:func:`_command_state`).
+_DROPPED = (0, "")
 
 
 # =============================================================================
@@ -1056,8 +1065,8 @@ class FiberQUndoManager:
         return list(self._undo_stack) + list(self._redo_stack)
 
     def _watch(self, layer):
-        """Connect ``layer``'s committedFeaturesAdded to :meth:`_committed`, and its committedGeometriesChanges to
-        :meth:`_cut_saved`, once.
+        """Connect ``layer``'s committedFeaturesAdded to :meth:`_committed`, its committedGeometriesChanges to
+        :meth:`_cut_saved` and its undo stack's indexChanged to :meth:`_stack_moved`, once.
 
         A project read again (opened anew, or Project > Revert) gives its layers
         the ids the closed project's layers had, and the undo stacks outlive it:
@@ -1073,7 +1082,9 @@ class FiberQUndoManager:
         layer.committedFeaturesAdded.connect(slot)
         shapes = functools.partial(self._cut_saved)
         layer.committedGeometriesChanges.connect(shapes)
-        self._watched[layer.id()] = (layer, slot, shapes)
+        moved = functools.partial(self._stack_moved, layer.id())
+        layer.undoStack().indexChanged.connect(moved)
+        self._watched[layer.id()] = (layer, slot, shapes, moved)
 
     def _unwatch(self, layer_id):
         """Disconnect what :meth:`_watch` connected to the layer ``layer_id``.
@@ -1082,14 +1093,15 @@ class FiberQUndoManager:
         (_settle).
         """
         self._settle(layer_id)
-        layer, slot, shapes = self._watched.pop(layer_id)
+        layer, slot, shapes, moved = self._watched.pop(layer_id)
         if sip.isdeleted(layer):
             return      # a layer deleted since took its connections with it
         try:
             layer.committedFeaturesAdded.disconnect(slot)
             layer.committedGeometriesChanges.disconnect(shapes)
+            layer.undoStack().indexChanged.disconnect(moved)
         except (RuntimeError, TypeError) as e:
-            logger.warning(f"FiberQ Undo was not connected to the saves of layer {layer_id}: {e}")
+            logger.warning(f"FiberQ Undo was not connected to the saves or the undo stack of layer {layer_id}: {e}")
 
     def _prune(self):
         """Disconnect each layer no operation names by a temporary fid any more, and in which no cut that a note
@@ -1175,6 +1187,38 @@ class FiberQUndoManager:
         except Exception as e:
             logger.warning(f"FiberQ Undo could not read the fids a save of {layer_id} gave: {e}")
         self._prune()
+
+    def _stack_moved(self, layer_id, _index=None):
+        """indexChanged of a watched layer's undo stack: each cut noted there with no FiberQ ID that waits for its
+        save, and whose edit command the stack no longer holds (:func:`_commands`), keeps :data:`_DROPPED` from
+        now on, so it stays taken back.
+
+        QGIS's undo stack drops commands when a save or a discard empties it,
+        and drops the commands QGIS's Undo took back when a new edit comes; it
+        emits indexChanged after that, before a later command can stand on it
+        at the address a dropped one had. A layer being deleted, whose stack
+        emits it as it goes, is left alone.
+        """
+        try:
+            layer = self._watched.get(layer_id, (None,))[0]
+            if layer is None or sip.isdeleted(layer):
+                return
+            held = None     # the stack's commands, read once for every note
+            for op in self._ops():
+                if not op.cuts:
+                    continue
+                notes = []
+                for note in op.cuts:
+                    note_layer_id, new_uuid, shape = note
+                    waiting = isinstance(shape, _NoIdCut) and shape.command not in (None, _DROPPED) and not shape.saved
+                    if waiting and str(note_layer_id) == layer_id:
+                        held = _commands(layer) if held is None else held
+                        if shape.command not in held:
+                            note = (note_layer_id, new_uuid, shape._replace(command=_DROPPED))
+                    notes.append(note)
+                op.cuts = notes
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow the undo stack of {layer_id}: {e}")
 
     def _cut_saved(self, layer_id, _geometries=None):
         """committedGeometriesChanges of a watched layer, and its committedFeaturesAdded (:meth:`_committed`): each
@@ -1922,11 +1966,22 @@ def _top_command(layer):
     return None if command is None else (sip.unwrapinstance(command), command.text())
 
 
+def _commands(layer) -> set:
+    """Every edit command on ``layer``'s undo stack, as (address, text) (:func:`_top_command`): a command is
+    :func:`_command_state`'s 'applied' or 'undone' while it is among them, and 'gone' otherwise."""
+    stack = layer.undoStack()
+    if stack is None:
+        return set()
+    commands = (stack.command(index) for index in range(stack.count()))
+    return {(sip.unwrapinstance(command), command.text()) for command in commands if command is not None}
+
+
 def _command_state(layer, mark) -> str:
     """'applied' or 'undone' while the edit command ``mark`` (:func:`_top_command`) is on ``layer``'s undo stack;
     'gone' once the stack dropped it: a save or a discard empties the stack, and a new edit drops the commands
-    QGIS's Undo took back. A command QGIS made later at the same address with the same text reads as that one,
-    which can only make a cut stand."""
+    QGIS's Undo took back. A command QGIS makes later at the address a dropped one had, with the same text, would
+    read as that one, and a cut taken back would stand again: a watched layer's notes keep :data:`_DROPPED` once
+    their command is gone (FiberQUndoManager._stack_moved)."""
     stack = layer.undoStack()
     if stack is not None:
         for index in range(stack.count()):
