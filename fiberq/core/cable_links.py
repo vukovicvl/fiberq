@@ -438,8 +438,17 @@ def link_fields(layer) -> LinkFields:
 def _source_file(layer) -> str:
     """The file on this computer that the OGR layer ``layer`` reads, or '': a database OGR reads ('PG:...'), a web
     service or a file inside an archive is none. A folder OGR reads as one data source, a File Geodatabase or a
-    folder of shapefiles, is such a file too."""
-    path = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("path") or ""
+    folder of shapefiles, is such a file too.
+
+    OGR reads a file inside an archive through one of GDAL's virtual file systems, whose sources begin with
+    /vsi: "/vsizip/<archive>/<file>" for a file inside a ZIP archive, /vsitar/ for one inside a tar archive,
+    and others. The path QGIS decodes from such a source can be the archive itself, a file on this computer,
+    though OGR cannot add a column to the file inside it: a source with a /vsi prefix is none."""
+    source = layer.source()
+    parts = QgsProviderRegistry.instance().decodeUri("ogr", source)
+    if parts.get("vsiPrefix") or source.startswith("/vsi"):
+        return ""
+    path = parts.get("path") or ""
     return path if os.path.isfile(path) or os.path.isdir(path) else ""
 
 
@@ -477,8 +486,9 @@ def ensure_link_field(layer, asked=None) -> bool:
 
     Only on a memory layer or a file layer, one OGR reads from a file or a
     folder on this computer (:func:`_alterable_at_open`): a database table,
-    read through OGR or another provider, is never altered when a project is
-    opened, and nothing is logged for it. Straight to the provider, as
+    read through OGR or another provider, and a file inside an archive are
+    never altered when a project is opened, and nothing is logged for them.
+    Straight to the provider, as
     :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
     session is started or committed, and marked as FiberQ's. A layer being
     edited is left for the next open: a column added there would join the

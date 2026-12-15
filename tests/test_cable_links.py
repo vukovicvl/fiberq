@@ -31,10 +31,11 @@ import logging
 import os
 import sqlite3
 import time
+import zipfile
 
 import pytest
-from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
-                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsMessageLog, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
 
 from support.child import run_driver
 
@@ -1101,6 +1102,104 @@ def test_a_project_open_gives_a_slack_layer_read_through_its_folder_the_column(i
     assert slack.fields().indexOf("cable_uuid") >= 0
     again = QgsVectorLayer(source, "again", "ogr")
     assert again.isValid() and again.fields().indexOf("cable_uuid") >= 0, "the data source has no cable_uuid column"
+
+
+#: A line logged to find which signal of QGIS's message log delivers lines here.
+_LOG_PROBE = "FiberQ cable link tests: can the message log be watched here?"
+
+
+def _line_signals(log):
+    """The signals a logged line can arrive on: QGIS 4.0 to 4.4 deliver it on ``messageReceivedWithFormat`` alone,
+    3.22 to 3.44 on the three-argument ``messageReceived`` (``messageReceived(bool)`` only says one arrived)."""
+    signals = []
+    if hasattr(log, "messageReceivedWithFormat"):
+        signals.append(log.messageReceivedWithFormat)
+    try:
+        signals.append(log.messageReceived[str, str, Qgis.MessageLevel])
+    except (AttributeError, KeyError):
+        pass  # no three-argument overload on this QGIS
+    return signals
+
+
+@contextlib.contextmanager
+def _logged():
+    """``(level, message)`` for each line QGIS's message log takes inside the block, from the first signal that
+    delivers a line logged here first, and from that one only. The test skips where none does: a check that nothing
+    is logged would pass there whatever happened."""
+    connected = []
+    for signal in _line_signals(QgsApplication.messageLog()):
+        lines = []
+
+        def take(message, _tag, level, *_format, lines=lines):
+            lines.append((level, message))
+        signal.connect(take)
+        connected.append((signal, take, lines))
+    try:
+        QgsMessageLog.logMessage(_LOG_PROBE, "FiberQ tests", Qgis.MessageLevel.Info)
+        heard = [entry for entry in connected if any(message == _LOG_PROBE for _level, message in entry[2])]
+        if not heard:
+            pytest.skip("QGIS %s delivered no line logged through QgsMessageLog.logMessage" % Qgis.QGIS_VERSION)
+        for entry in connected:
+            if entry is not heard[0]:
+                entry[0].disconnect(entry[1])
+        connected = heard[:1]
+        lines = connected[0][2]
+        lines.clear()
+        yield lines
+    finally:
+        for signal, take, _lines in connected:
+            signal.disconnect(take)
+
+
+def _slack_file(path, driver, layer_name="Optical_slack"):
+    """A slack layer with one loop, written to ``path`` by the OGR driver ``driver``."""
+    mem = QgsVectorLayer("Point?crs=EPSG:3857&field=tip:string&field=duzina_m:double", "slack", "memory")
+    assert mem.dataProvider().addFeatures([_feature(mem, _point(0.0), tip="Terminal", duzina_m=20.0)])[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName, options.layerName = driver, layer_name
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+
+
+@pytest.mark.parametrize("archive", ["a zipped shapefile", "a zipped GeoPackage"])
+def test_a_slack_layer_read_inside_an_archive_gets_no_column_at_the_open_and_the_log_says_nothing_of_it(
+        archive, instance, tmp_path, monkeypatch):
+    """OGR reads a file inside a ZIP archive through GDAL's /vsizip/ ("/vsizip/<archive>/<file>"), and cannot add a
+    column there. Such a slack layer is no file on this computer, so the open asks for no column: the archive is
+    left as it was, and nothing in QGIS's log speaks of the column. A FlatGeobuf file beside it still gets the
+    column (new API; mutant: no OGR layer is a file on this computer). In the parent the archive counted as the
+    layer's file, so the open asked for the column and logged that the data source does not allow new columns."""
+    packed = tmp_path / "packed"
+    packed.mkdir()
+    archive_path = str(tmp_path / "network.zip")
+    if archive == "a zipped shapefile":
+        _slack_file(str(packed / "Optical_slack.shp"), "ESRI Shapefile")
+        source = "/vsizip/%s/Optical_slack.shp" % archive_path
+    else:
+        _slack_file(str(packed / "network.gpkg"), "GPKG")
+        source = "/vsizip/%s/network.gpkg|layername=Optical_slack" % archive_path
+    with zipfile.ZipFile(archive_path, "w") as zipped:
+        for path in sorted(packed.iterdir()):
+            zipped.write(str(path), path.name)
+    with open(archive_path, "rb") as zipped:
+        before = zipped.read()
+    slack = QgsVectorLayer(source, "Optical slack", "ogr")
+    assert slack.isValid() and slack.fields().indexOf("cable_uuid") < 0
+    _slack_file(str(tmp_path / "slack.fgb"), "FlatGeobuf")
+    beside = QgsVectorLayer(str(tmp_path / "slack.fgb"), "Optical slack", "ogr")
+    assert beside.isValid()
+    instance.addMapLayers([slack, beside])
+
+    with _logged() as lines:
+        pushed = _open_project(monkeypatch)
+    # The uuid migration's information lines list each layer's columns, the FlatGeobuf file's cable_uuid among them.
+    about = [message for level, message in lines if "cable_uuid" in message and level != Qgis.MessageLevel.Info]
+    assert about == [], about
+    assert not [text for _method, text in pushed if "cable_uuid" in text or "Cable FiberQ UUID" in text], pushed
+    assert slack.fields().indexOf("cable_uuid") < 0
+    with open(archive_path, "rb") as zipped:
+        assert zipped.read() == before, "the archive changed"
+    assert beside.fields().indexOf("cable_uuid") >= 0, "the FlatGeobuf file beside it got no column"
 
 
 #: What another program does with the GeoPackage while the project opens: SQLite statements on a connection of its
