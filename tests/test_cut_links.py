@@ -689,7 +689,8 @@ def _part_at(network, x):
 def _walk(plugin, network, steps):
     """``steps`` on the parts of C-1, each on the part whose span holds a map unit, then the cable layer's save:
     ("cut", x, at) cuts it at map unit ``at``, ("type", x, metres) types its slack total, ("paste", x) pastes a copy
-    of it, unsaved. The event loop turns after each step."""
+    of it, unsaved, ("delete", x) deletes it, unsaved, and ("undo",) is QGIS's Undo. The event loop turns after each
+    step."""
     tool = _tool(plugin)
     cables = network.cables
     index = cables.fields().indexOf("slack_m")
@@ -700,8 +701,14 @@ def _walk(plugin, network, steps):
             assert _cut(tool, cables, step[2], fid=_part_at(network, step[1]).id()), step
         elif step[0] == "type":
             assert cables.changeAttributeValue(_part_at(network, step[1]).id(), index, step[2]), step
-        else:
+        elif step[0] == "paste":
             _paste(cables, _part_at(network, step[1]).id())
+        elif step[0] == "delete":
+            cables.beginEditCommand("Features deleted")
+            assert cables.deleteFeature(_part_at(network, step[1]).id()), step
+            cables.endEditCommand()
+        else:
+            cables.undoStack().undo()
         _settle(0.2)
     _save(cables)
     _settle()
@@ -736,6 +743,51 @@ def test_a_new_part_cut_again_beside_a_copy_of_a_part_far_from_it_keeps_the_slac
     the save gave the part its 5 m loop alone, with no finding on it. (Mutant: a loop counted for the part taken as
     lying near a copy whether a copy is held or not fails the case without a copy too.)"""
     steps, check, expected = _FAR[case]
+    _walk(hooked, network, steps)
+    uuid = _part_at(network, check)["fiberq_uuid"]
+    assert network.parts()[uuid][1] == pytest.approx(expected), _totals_along(network)
+
+
+#: The part that keeps C-1 cut again. 100 m are typed as C-1's slack total, 35 m beyond its loops, and C-1 is cut at
+#: 160: the part 160 to 400 keeps C-1 with 75 m, its loops of 30 and 10 m and the 35 m; then the steps, and the save.
+#: The figure is the slack total of the part of C-1 holding a map unit, as saved.
+_ROOT = {
+    "cut at 300, its new part deleted, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0), ("delete", 350), ("cut", 250, 200.0)), 250,
+        75.0),
+    "cut at 300, its new part deleted, 65 m typed, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0), ("delete", 350), ("type", 250, 65.0),
+         ("cut", 250, 200.0)), 250, 75.0),
+    "cut at 300, its new part pasted, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0), ("paste", 350), ("cut", 250, 200.0)), 250,
+        65.0),
+    "the first part pasted, cut at 300": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("paste", 100), ("cut", 300, 300.0)), 200, 65.0),
+    "itself pasted, cut at 300": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("paste", 300), ("cut", 300, 300.0)), 200, 65.0),
+    "cut at 300, taken back, the first part pasted, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0), ("undo",), ("paste", 100),
+         ("cut", 300, 200.0)), 300, 75.0),
+    "cut at 300": ((("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0)), 200, 65.0),
+    "cut at 300, taken back, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("cut", 300, 300.0), ("undo",), ("cut", 300, 200.0)), 300, 75.0),
+}
+
+
+@pytest.mark.parametrize("case", list(_ROOT))
+def test_the_part_that_keeps_the_cable_cut_again_beside_a_copied_or_deleted_part_keeps_the_slack_typed_on_it(
+        hooked, network, instance, case):
+    """``_ROOT``. A copy of the part that keeps C-1 or of one of its new parts, or a new part deleted, hides loops
+    from the count of the part that keeps C-1 when it is cut again, as it does for a new part: the cut keeps the 35
+    m typed while the part reads the total its latest cut left on it, and the save gives the part its loops and the
+    35 m: 65 m on the part 160 to 300, 75 m on the part 200 to 300 after the delete of the part 300 to 400, whose
+    10 m loop the save gives it, or after 65 m typed there, what the cut at 300 left on it, 65 m on the part 200 to
+    300 beside a copy of the part 300 to 400, and 75 m on the part 200 to 400 after QGIS's Undo of the cut at 300.
+    Before, the cut counted the hidden loops as the part's own, and their metres came off the 35 m typed: the save
+    gave 65, 65, 55, 40, 40 and 50 m, with nothing to say that typed metres were gone. Without a copy or a delete the
+    figures were right already, 65 and 75 m. (Mutant: a cut of the part that keeps C-1 taken for one that cannot tell
+    its loops, recording no metres, fails those two as well.)"""
+    steps, check, expected = _ROOT[case]
     _walk(hooked, network, steps)
     uuid = _part_at(network, check)["fiberq_uuid"]
     assert network.parts()[uuid][1] == pytest.approx(expected), _totals_along(network)

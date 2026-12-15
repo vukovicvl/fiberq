@@ -44,19 +44,22 @@ since counts the loops that still name the cable and lie nearer to it than to
 the cable's other parts, and, for a new part, the loops that name it, placed
 on it since its cut. The hand-typed remainder a cut leaves on the part that
 keeps the feature stays there at the save, whichever part of the cable was
-cut (:mod:`fiberq.core.cut_links`). A cut of a new part cannot tell its loops
-from those of the cable's other parts when the part, or the part that keeps
-the cable's FiberQ ID, is held by more than one feature, a pasted copy say,
-or the part that keeps the cable's FiberQ ID by none; when a loop it counts
-for the part lies at least as near a feature holding the FiberQ ID of
-another new part that more than one feature holds as the part itself (a copy
-far from the part hides none of its loops); or when another new part is held
-by none while the part cut still reads the slack total its latest cut left
-on it, as after a delete (QGIS's Undo of a cut brings back the total from
-before it). That cut keeps the part's earlier remainder while the part reads
-that total, or the total it read before that cut, and records none
-otherwise: the save then counts the part's loops alone. A slack total typed
-on a part after the cut is kept at the save.
+cut (:mod:`fiberq.core.cut_links`). A cut of such a part, a new part or the
+part that keeps the cable's FiberQ ID, cannot tell its loops from those of
+the cable's other parts when the part, or the part that keeps the cable's
+FiberQ ID, is held by more than one feature, a pasted copy say, or the part
+that keeps the cable's FiberQ ID by none; when a loop it counts for the part
+lies at least as near a feature holding the FiberQ ID of another new part
+that more than one feature holds as the part itself (a copy far from the
+part hides none of its loops); or when another new part is held by none
+while the part cut still reads the slack total its latest cut left on it, as
+after a delete (QGIS's Undo of a cut brings back the total from before it).
+That cut keeps the part's earlier remainder while the part reads that total,
+or the total it read before that cut. Otherwise a cut of a new part records
+none, and the save counts the part's loops alone, while a cut of the part
+that keeps the cable's FiberQ ID shares out the total typed on it since from
+the loops it counts. A slack total typed on a part after the cut is kept at
+the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -538,15 +541,19 @@ class InfrastructureCutTool(QgsMapTool):
         nearer to ``current`` than to the cable's other parts count, and, for
         a new part, so do the loops that name ``current`` itself, which
         FiberQ's slack tools wrote on it since its cut. ``told`` is False for
-        a new part of such a cable when a part of the cable that may hold
-        loops is left out of that count: when ``current`` or the part that
-        keeps the cable's FiberQ ID is not held once, and only the loops that
-        name ``current`` count then; or when a loop counted for ``current``
-        lies at least as near a feature holding the FiberQ ID of another new
-        part held by more than one feature, a pasted copy say, as ``current``
-        itself; or when another new part is held by none while ``stored``,
-        ``current``'s slack total, still reads what its latest cut left on it
-        (:meth:`_hidden`).
+        a part of such a cable, a new part or the part that keeps the cable's
+        FiberQ ID, when a part of the cable that may hold loops is left out of
+        that count: when ``current`` or the part that keeps the cable's
+        FiberQ ID is not held once, and only the loops that name ``current``
+        count then; or when a loop counted for ``current`` lies at least as
+        near a feature holding the FiberQ ID of another new part held by more
+        than one feature, a pasted copy say, as ``current`` itself; or when
+        another new part is held by none while ``stored``, ``current``'s
+        slack total, still reads what its latest cut left on it
+        (:meth:`_hidden`). For the part that keeps the cable's FiberQ ID,
+        ``told`` stays True when ``stored`` reads neither that total nor what
+        the part read before that cut (:meth:`_untold`): a total typed on it
+        since is shared out from the loops counted.
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
@@ -557,11 +564,9 @@ class InfrastructureCutTool(QgsMapTool):
             new_part = str(current.attribute(FIBERQ_UUID_FIELD)) != family.root
             if found and any(part.id() == current.id() for part in found):
                 source, parts = found[0], found
-                told = not new_part or not self._hidden(family, held, current, stored)
-            elif new_part:
+                told = not self._hidden(family, held, current, stored)
+            else:
                 told = False
-            if not new_part:
-                copies = []
         keep_metres = new_metres = 0.0
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
@@ -578,6 +583,8 @@ class InfrastructureCutTool(QgsMapTool):
                     keep_metres += metres or 0.0
         if near:
             told = False
+        if not told and not new_part and self._untold(layer, current, stored) is not None:
+            told = True
         return keep_metres, new_metres, told
 
     @staticmethod
@@ -624,11 +631,11 @@ class InfrastructureCutTool(QgsMapTool):
 
     @staticmethod
     def _hidden(family, held, current, stored) -> bool:
-        """True when a deleted new part of ``family`` may hide loops from the count of ``current``'s, a new part held
-        once: when a new part is held by none (``held``: how many hold each of the family's FiberQ IDs) while
-        ``stored``, ``current``'s slack total, still reads what its latest cut left on it, as after a delete. QGIS's
-        Undo of a cut of ``current`` brings back the total from before it. A copy is judged by where its loops lie
-        (:meth:`_counted_loops`)."""
+        """True when a deleted new part of ``family`` may hide loops from the count of ``current``'s, a part of the
+        family held once, a new part or the part that keeps the cable's FiberQ ID: when a new part is held by none
+        (``held``: how many hold each of the family's FiberQ IDs) while ``stored``, ``current``'s slack total, still
+        reads what its latest cut left on it, as after a delete. QGIS's Undo of a cut of ``current`` brings back the
+        total from before it. A copy is judged by where its loops lie (:meth:`_counted_loops`)."""
         counts = [held.get(member, 0) for member in family.members]
         value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
         return 0 in counts and value in family.left and _same_total(stored, family.left[value])
