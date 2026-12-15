@@ -60,10 +60,13 @@ the part reads the slack total FiberQ's slack tools wrote on it since its
 latest cut, Place slack's say
 (:func:`fiberq.core.cut_links.note_fiberq_total`): that total is not one
 typed, nor is the total such a cut leaves on the part, those metres less
-the new part's loops. Otherwise a cut of a new part records none, and the
-save counts the part's loops alone, while a cut of the part that keeps the
-cable's FiberQ ID shares out the total typed on it since from the loops it
-counts. A slack total typed on a part after the cut is kept at the save.
+the new part's loops. Otherwise the part's slack total was typed since its
+latest cut, and the cut cannot share it out from the loops: the part that
+keeps the feature keeps it as typed, and the new part gets the loops the cut
+counts on its side. The save keeps that total as typed while the part reads
+it, and so does a later cut of the part that cannot tell its loops either;
+Validate's D4 reports it when it is not the part's loops. A slack total typed
+on a part after the cut is kept at the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -409,7 +412,7 @@ class InfrastructureCutTool(QgsMapTool):
         numbered = self._numbered(layer)
         if numbered:
             new.setAttribute(numbered[0], None)
-        remainder = self._share_slack(project, layer, current, plan, keep, new, shared=bool(others))
+        remainder, as_typed = self._share_slack(project, layer, current, plan, keep, new, shared=bool(others))
         self._update_length_fields(layer, keep)
         self._update_length_fields(layer, new)
         new_uuid = generate_uuid() if uuid_index >= 0 else None
@@ -441,7 +444,7 @@ class InfrastructureCutTool(QgsMapTool):
             undo.cut(layer.id(), current.id(), new_uuid, before=current.geometry(), added=new.id())
         queued = False
         if not others and uuid_index >= 0:
-            queued = self._queue(project, layer, current, keep, new, plan, remainder)
+            queued = self._queue(project, layer, current, keep, new, plan, remainder, as_typed)
         layer.triggerRepaint()
         self._say_cut(layer, what, plan, others, kept_id=uuid_index >= 0 and not is_blank(parent_uuid),
                       queued=queued)
@@ -492,10 +495,12 @@ class InfrastructureCutTool(QgsMapTool):
         return ", ".join(problems)
 
     def _share_slack(self, project, layer, current, plan, keep, new, shared):
-        """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one;
-        the metres of the stored total no loop accounts for, which the part that keeps the feature keeps, or None
-        when there is no slack total to share. For a part of a cable cut earlier whose loops cannot be told
-        (:meth:`_loops_by_side`), what :meth:`_untold` gives.
+        """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one:
+        ``(remainder, as_typed)``. ``remainder`` is the metres of the stored total no loop accounts for, which the
+        part that keeps the feature keeps, or None when there is no slack total to share; for a part of a cable cut
+        earlier whose loops cannot be told (:meth:`_loops_by_side`), what :meth:`_untold` gives. ``as_typed`` is
+        True when ``keep`` keeps the stored total as it reads, a total typed on the part since its latest cut that
+        such a cut cannot share out: ``new`` gets the metres of the loops the cut counts on its side.
 
         ``shared``: another feature holds the cable's FiberQ ID, so the part
         that keeps it keeps the stored total and the new part gets 0. So it
@@ -505,7 +510,7 @@ class InfrastructureCutTool(QgsMapTool):
         """
         field = slack_total_field(layer) if is_cable_layer(layer) else ""
         if not field:
-            return None
+            return None, False
         index = layer.fields().indexOf(field)
         column = layer.fields()[index]
         stored = _number(current.attribute(index))
@@ -513,16 +518,20 @@ class InfrastructureCutTool(QgsMapTool):
         if loops is None:
             if stored is not None:
                 new.setAttribute(index, self._fitted(column, 0.0))
-            return None
+            return None, False
         keep_loops, new_loops, told = loops
         untold = None if told else self._untold(layer, current, stored)
+        if untold is not None:
+            if stored is not None or new_loops:
+                new.setAttribute(index, self._fitted(column, new_loops))
+            return untold, True
         if stored is None and not new_loops:
-            return 0.0 if told else untold
+            return (0.0 if told else None), False
         rest = (stored or 0.0) - new_loops
         kept = max(rest, 0.0) if rest > -_ROUNDING else keep_loops
         keep.setAttribute(index, self._fitted(column, kept))
         new.setAttribute(index, self._fitted(column, new_loops))
-        return max(kept - keep_loops, 0.0) if told else untold
+        return (max(kept - keep_loops, 0.0) if told else None), False
 
     def _pass_on(self, layer, current, keep):
         """After a cut of ``current``, a part of a cable cut earlier and not saved since: the cut set the part's slack
@@ -546,12 +555,15 @@ class InfrastructureCutTool(QgsMapTool):
         cannot tell (:meth:`_loops_by_side`), records: None, which keeps the part's earlier remainder, while its
         slack total ``stored`` reads what its latest cut left on it, what it read before that cut, which QGIS's
         Undo of the cut brings back, or what FiberQ's slack tools wrote on it since (``Family.retotals``,
-        :meth:`_pass_on`); else 0.0, none, and the save counts the part's loops alone. Two blank totals read the
-        same."""
+        :meth:`_pass_on`); else 0.0, none: the total was typed since, or it is the one an earlier such cut left
+        as typed (``Family.typed``), and it stays as typed on the part that keeps the feature, which the save
+        keeps. Two blank totals read the same."""
         family = self._family(layer, current)
         if family is None:
             return None
         value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
+        if value in family.typed and _same_total(stored, family.typed[value]):
+            return 0.0
         figures = [totals[value] for totals in (family.left, family.before, family.retotals) if value in totals]
         return None if any(_same_total(stored, figure) for figure in figures) else 0.0
 
@@ -576,18 +588,14 @@ class InfrastructureCutTool(QgsMapTool):
         (:meth:`_hidden`). It is False too while ``stored`` reads the total
         FiberQ's slack tools wrote on ``current`` since its latest cut, or the
         one a cut that read it left (``Family.retotals``, :meth:`_pass_on`):
-        it is not a total typed. For the part that keeps the cable's FiberQ
-        ID, ``told`` stays True when ``stored`` reads none of those totals nor
-        what the part read before its latest cut (:meth:`_untold`): a total
-        typed on it since is shared out from the loops counted.
+        it is not a total typed.
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
-        source, parts, told, copies, near, new_part = current, None, True, [], [], False
+        source, parts, told, copies, near = current, None, True, [], []
         family = self._family(layer, current)
         if family is not None:
             found, held, copies = self._family_parts(layer, family)
-            new_part = str(current.attribute(FIBERQ_UUID_FIELD)) != family.root
             if found and any(part.id() == current.id() for part in found):
                 source, parts = found[0], found
                 told = not self._hidden(family, held, current, stored)
@@ -613,8 +621,6 @@ class InfrastructureCutTool(QgsMapTool):
             value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
             if value in family.retotals and _same_total(stored, family.retotals[value]):
                 told = False
-        if not told and not new_part and self._untold(layer, current, stored) is not None:
-            told = True
         return keep_metres, new_metres, told
 
     @staticmethod
@@ -690,7 +696,7 @@ class InfrastructureCutTool(QgsMapTool):
         return [features[family.root][0]] + [features[value][0] for value in family.members
                                              if held.get(value) == 1], held, copies
 
-    def _queue(self, project, layer, current, keep, new, plan, remainder) -> bool:
+    def _queue(self, project, layer, current, keep, new, plan, remainder, as_typed=False) -> bool:
         """Queue the cut with the plugin's :class:`~fiberq.core.cut_links.PendingCuts` when something names the
         cable, or it is a part of a cable queued already: True when queued.
 
@@ -703,7 +709,9 @@ class InfrastructureCutTool(QgsMapTool):
         the cut brings back, the new part's first point, which tells whether a
         fibre break naming it is measured again once it is cut too, and the
         relations and pass-through record that name the cable, as
-        :meth:`_named` read them.
+        :meth:`_named` read them. ``as_typed``: ``keep`` kept the slack total
+        typed on the part cut, which the family keeps as typed
+        (:meth:`_share_slack`).
         """
         root, new_uuid = keep.attribute(FIBERQ_UUID_FIELD), new.attribute(FIBERQ_UUID_FIELD)
         if not is_cable_layer(layer) or is_blank(root) or is_blank(new_uuid):
@@ -722,11 +730,13 @@ class InfrastructureCutTool(QgsMapTool):
         field = slack_total_field(layer)
         left = {str(part.attribute(FIBERQ_UUID_FIELD)): part.attribute(field) for part in (keep, new)} if field else {}
         before = {str(root): current.attribute(field)} if field else {}
+        typed = {str(root): keep.attribute(field)} if field and as_typed else {}
         vertices = new.geometry().vertices()
         first = vertices.next() if vertices.hasNext() else None
         pending.add(layer, str(root), str(new_uuid), new.id(), plan.keep_is_first, plan.original_start,
                     self.canvas.mapSettings().destinationCrs(), remainder, left,
-                    QgsPointXY(first.x(), first.y()) if first is not None else None, named=named, before=before)
+                    QgsPointXY(first.x(), first.y()) if first is not None else None, named=named, before=before,
+                    typed=typed)
         return True
 
     @staticmethod

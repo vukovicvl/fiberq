@@ -104,11 +104,13 @@ layers, saved once:
   loops left it, or none when a later cut could not tell them and the part's
   total read neither what its latest cut left on it, what it read before
   that cut, nor what FiberQ's slack tools wrote on it since
-  (:func:`note_fiberq_total`, :mod:`fiberq.addons.infrastructure_cut`). With
-  no slack layer there, the totals the cut set stay, and no layer or column
-  is added; they stay too when one of those layers refused the moves. A part
-  whose total was typed after the cut keeps it: one that reads neither what
-  the cut left nor the loops that name the part at the save, which is what
+  (:func:`note_fiberq_total`, :mod:`fiberq.addons.infrastructure_cut`): that
+  total was typed since, and the cut left it on the part as typed
+  (``Family.typed``). With no slack layer there, the totals the cut set
+  stay, and no layer or column is added; they stay too when one of those
+  layers refused the moves. A part whose total was typed after the cut keeps
+  it: one that reads neither what the cut left, unless the cut left it as
+  typed, nor the loops that name the part at the save, which is what
   FiberQ's slack tools write.
 
 A layer that refuses the moves keeps its rows as they are, and the message
@@ -233,7 +235,12 @@ class Family:
     that no loop accounted for at its latest cut, by FiberQ ID, which that
     part keeps; ``left`` the slack total of each part as its
     latest cut left it, by FiberQ ID, which tells a total typed since
-    (empty: none is told); ``starts`` each new part's first point at its
+    (empty: none is told); ``typed`` the slack total typed on a part since
+    its latest cut that a later cut, which could not tell the part's loops,
+    left as typed on the part that keeps the part's FiberQ ID, by FiberQ ID,
+    which the save keeps while the part reads it (:func:`_typed`; empty:
+    none), and which a later cut of the part forgets unless it too leaves
+    the part's total as typed; ``starts`` each new part's first point at its
     cut, by FiberQ ID, which tells whether a fibre break naming it is
     measured again. :func:`move_links` reads nothing else, so a caller that
     cuts a cable another way can build one. ``before``, the slack total of
@@ -259,6 +266,7 @@ class Family:
         self.left = {}
         self.before = {}
         self.retotals = {}
+        self.typed = {}
         self.starts = {}
         self.cuts = []
         self.temporary = []
@@ -323,7 +331,7 @@ class PendingCuts:
         return None
 
     def add(self, layer, parent, child, child_fid, after, original_start, crs, remainder=None, left=None,
-            child_start=None, named=None, before=None):
+            child_start=None, named=None, before=None, typed=None):
         """Cut infrastructure cut the feature of ``layer`` holding the FiberQ ID ``parent`` in two.
 
         ``child`` is the FiberQ ID of the new part and ``child_fid`` its feature
@@ -337,8 +345,10 @@ class PendingCuts:
         is the root, else its ``remainders`` under ``parent``; None leaves
         what the family holds. ``left`` is ``{FiberQ ID: slack total}`` of
         the two parts as the cut left them, ``before`` that of the part cut
-        as it read before the cut, and ``child_start`` the new part's first
-        point.
+        as it read before the cut, ``typed`` that of the part that keeps
+        ``parent`` when the cut left the slack total typed on it as typed
+        (``Family.typed``; the cut forgets an earlier one), and
+        ``child_start`` the new part's first point.
         ``named`` is what of 'relations' and 'pass-through elements' names
         the cable, as the caller read it from the feature it cut
         (:func:`~fiberq.core.link_entries.entries_naming`): None, and a new
@@ -359,6 +369,8 @@ class PendingCuts:
             family.remainders[parent] = float(remainder)
         family.left.update({_text(value): total for value, total in (left or {}).items() if _text(value)})
         family.before.update({_text(value): total for value, total in (before or {}).items() if _text(value)})
+        family.typed.pop(parent, None)
+        family.typed.update({_text(value): total for value, total in (typed or {}).items() if _text(value)})
         if child_start is not None:
             family.starts[child] = QgsPointXY(child_start)
         family.cuts.append((parent, child, bool(after)))
@@ -1429,8 +1441,9 @@ def _plan_totals(project, plan, errors):
     """Each part's slack total once the moves are written, counted from the loops read before them
     (:func:`_counted`): its loops, plus the family's remainder on the root and, on a new part cut again, the
     remainder its cuts left (``family.remainders``); only a figure that differs is kept (``plan.totals``),
-    and a part whose total was typed after the cut keeps its own (:func:`_typed`). With no slack layer there, or
-    one without the cable reference and slack length columns, nothing is kept, and no layer or column is added."""
+    and a part whose total was typed after the cut, or that a cut left as typed, keeps its own (:func:`_typed`).
+    With no slack layer there, or one without the cable reference and slack length columns, nothing is kept, and
+    no layer or column is added."""
     cable_layer, parts, family = plan.cable_layer, plan.parts, plan.family
     field = slack_total_field(cable_layer)
     slack_layers = slack_layers_of(project, cable_layer)
@@ -1504,7 +1517,8 @@ def _counted(plan, slack_layers, errors):
 def _typed(plan, field, before) -> set:
     """The feature numbers of the parts whose slack total, as saved, was typed after the cut: it reads neither what
     the cut left (``family.left``) nor ``before``, the metres of the loops that named the part before the moves,
-    which is what FiberQ's slack tools write; and of the parts whose loops cannot be counted (None)."""
+    which is what FiberQ's slack tools write, or it reads what a cut that could not tell the part's loops left on
+    it as typed (``family.typed``) and not ``before``; and of the parts whose loops cannot be counted (None)."""
     family, cable_layer = plan.family, plan.cable_layer
     if not family.left:
         return set()
@@ -1512,7 +1526,8 @@ def _typed(plan, field, before) -> set:
     typed = set()
     for index, part in enumerate(plan.parts):
         value = _text(part.attribute(FIBERQ_UUID_FIELD))
-        if value not in family.left or _same_value(part[field], family.left[value]):
+        kept = value in family.typed and _same_value(part[field], family.typed[value])
+        if value not in family.left or (not kept and _same_value(part[field], family.left[value])):
             continue
         if before[index] is not None and _same_value(part[field], _fitted(column, before[index])):
             continue

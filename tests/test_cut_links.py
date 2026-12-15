@@ -611,14 +611,14 @@ def test_terminal_slacks_generated_on_a_new_part_cut_again_before_the_save_count
 #: part's FiberQ ID, "first", the part 0 to 60, or "root", the part that keeps C-1: a total typed, a copy pasted,
 #: unsaved, a delete, unsaved, QGIS's Undo, a cut at a map unit. The figure is the new part's slack total as saved.
 _BESIDE = {
-    "retyped, pasted, cut again": ((("type", "new", 10.0), ("paste", "new"), ("cut", "new", 120.0)), 5.0),
-    "retyped, the root pasted, cut again": ((("type", "new", 10.0), ("paste", "root"), ("cut", "new", 120.0)), 5.0),
+    "retyped, pasted, cut again": ((("type", "new", 10.0), ("paste", "new"), ("cut", "new", 120.0)), 10.0),
+    "retyped, the root pasted, cut again": ((("type", "new", 10.0), ("paste", "root"), ("cut", "new", 120.0)), 10.0),
     "pasted, cut again": ((("paste", "new"), ("cut", "new", 120.0)), 30.0),
     "retyped as the cut left it, pasted, cut again": (
         (("type", "new", 30.0), ("paste", "new"), ("cut", "new", 120.0)), 30.0),
     "the part 0 to 60 pasted, cut again": ((("paste", "first"), ("cut", "new", 120.0)), 30.0),
     "retyped, the part 0 to 60 pasted, cut again": (
-        (("type", "new", 10.0), ("paste", "first"), ("cut", "new", 120.0)), 5.0),
+        (("type", "new", 10.0), ("paste", "first"), ("cut", "new", 120.0)), 10.0),
     "retyped, cut again": ((("type", "new", 10.0), ("cut", "new", 120.0)), 10.0),
     "the part 0 to 60 deleted, cut again": ((("delete", "first"), ("cut", "new", 120.0)), 50.0),
     "the cut taken back, cut at 110": ((("undo",), ("cut", "new", 110.0)), 50.0),
@@ -627,6 +627,7 @@ _BESIDE = {
     "the cut taken back, cut at 60 again": ((("undo",), ("cut", "new", 60.0)), 30.0),
     "the cut taken back, pasted, cut at 60 again": ((("undo",), ("paste", "new"), ("cut", "new", 60.0)), 30.0),
     "the cut taken back, retyped, cut at 120": ((("undo",), ("type", "new", 40.0), ("cut", "new", 120.0)), 40.0),
+    "the cut taken back, retyped, cut at 60 again": ((("undo",), ("type", "new", 40.0), ("cut", "new", 60.0)), 20.0),
 }
 
 
@@ -671,17 +672,20 @@ def test_a_new_part_cut_again_beside_a_copied_deleted_or_undone_part_keeps_the_s
     part cut again, which then cannot tell its own loops: the 25 m typed beyond them stay as the earlier cut left
     them while the part reads the total that cut left on it, 30 m, or the 50 m it read before that cut, which QGIS's
     Undo of the cut brings back, and the save gives the part its loops and the 25 m: 30 m, 50 m with the 20 m loop
-    of the part 0 to 60 deleted, or 50 m on the part 0 to 110 after QGIS's Undo; a total typed since, 10 m, is not
-    guessed at, and the save counts the part's 5 m loop alone. With nothing hidden, a total typed since counts as
-    typed, 10 m, or 40 m after QGIS's Undo, and after QGIS's Undo each loop counts where it lies, 50 m on the part 0
-    to 110 or 0 to 120 and 30 m on the part 60 to 160. Before, the 25 m came back on a total retyped to 10 m, 30 m;
-    a copy of the part 0 to 60 lent its 20 m loop to the part cut, whose 25 m typed counted 5 m, 10 m; and after the
-    delete of the part 0 to 60 its loop counted as the part's own, and 20 of the 25 m typed were dropped with no
-    message, 30 m. (New API: Family.before, which PendingCuts.add fills. Mutants: a part held by none taken for a
-    deleted one whatever the part cut reads fails the total retyped after QGIS's Undo; no total from before a cut
-    recorded fails the copies pasted after QGIS's Undo, and both together the other cuts after it; the earlier
-    remainder always kept fails the totals retyped beside a copy; never kept, the copies and the delete; every part
-    cut again taken for one whose loops cannot be told, all but the totals retyped beside a copy.)"""
+    of the part 0 to 60 deleted, or 50 m on the part 0 to 110 after QGIS's Undo; a total typed since, 10 m, stays
+    as typed (``_AS_TYPED``). With nothing hidden, a total typed since counts as typed, 10 m, or 40 m after QGIS's
+    Undo, or is shared out from the loops when the cut at 60 is made again, 20 m on the part 60 to 160, and after
+    QGIS's Undo each loop counts where it lies, 50 m on the part 0 to 110 or 0 to 120 and 30 m on the part 60 to
+    160. Before, the 25 m came back on a total retyped to 10 m, 30 m; a copy of the part 0 to 60 lent its 20 m loop
+    to the part cut, whose 25 m typed counted 5 m, 10 m; after the delete of the part 0 to 60 its loop counted as
+    the part's own, and 20 of the 25 m typed were dropped with no message, 30 m; and a total retyped beside a copy
+    counted the part's 5 m loop alone, 5 m. (New API: Family.before, which PendingCuts.add fills. Mutants: a part
+    held by none taken for a deleted one whatever the part cut reads fails the total retyped after QGIS's Undo and
+    cut at 60 again; no total from before a cut recorded fails the copy pasted after QGIS's Undo and cut at 60
+    again, and both together the cut at 60 again with nothing else too; the earlier remainder always kept fails the
+    totals retyped beside a copy; never kept, the delete and the copy pasted after QGIS's Undo and cut at 60 again;
+    every part cut again taken for one whose loops cannot be told, the copies pasted with no total retyped and the
+    three cuts at 60 again.)"""
     steps, expected = _BESIDE[case]
     new = _beside(hooked, network, steps)
     assert network.parts()[new][1] == pytest.approx(expected), _totals_along(network)
@@ -812,6 +816,61 @@ def test_the_part_that_keeps_the_cable_cut_again_beside_a_copied_or_deleted_part
     _walk(hooked, network, steps)
     uuid = _part_at(network, check)["fiberq_uuid"]
     assert network.parts()[uuid][1] == pytest.approx(expected), _totals_along(network)
+
+
+#: A part of C-1 cut again before the save beside a copy of a part of the cable, pasted, unsaved, with a slack total
+#: typed on the part since its latest cut. C-1 is cut at 160, 50 m are typed on its new part, the first 160 map
+#: units, which is cut at 60, then 40 m on the part 60 to 160, 35 m beyond its 5 m loop, which is cut at 120; or
+#: 100 m are typed on the part that keeps C-1 after the cut at 160, 60 m beyond its loops of 30 and 10 m, or 80 m
+#: after 100 m typed on C-1 before that cut, and the part is cut at 300. The figures are the slack totals of the parts
+#: of C-1 holding map units, as saved, the first that of the part that keeps the FiberQ ID of the part cut.
+_AS_TYPED = {
+    "the part 0 to 60 pasted, 40 m typed, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("paste", 30), ("type", 100, 40.0),
+         ("cut", 100, 120.0)), {90: 40.0, 140: 0.0}),
+    "40 m typed, the part pasted, cut at 120": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("type", 100, 40.0), ("paste", 100),
+         ("cut", 100, 120.0)), {90: 40.0, 140: 0.0}),
+    "the part 0 to 60 pasted, 40 m typed, cut at 120, then at 80": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("paste", 30), ("type", 100, 40.0),
+         ("cut", 100, 120.0), ("cut", 100, 80.0)), {100: 40.0, 70: 0.0, 140: 0.0}),
+    "the part 0 to 60 pasted, 40 m typed, cut at 120, taken back": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("paste", 30), ("type", 100, 40.0),
+         ("cut", 100, 120.0), ("undo",)), {100: 40.0}),
+    "100 m typed on the part that keeps C-1, the part pasted, cut at 300": (
+        (("cut", 100, CUT), ("type", 300, 100.0), ("paste", 300), ("cut", 300, 300.0)), {200: 100.0, 350: 10.0}),
+    "100 m typed on the part that keeps C-1, the first part pasted, cut at 300": (
+        (("cut", 100, CUT), ("type", 300, 100.0), ("paste", 100), ("cut", 300, 300.0)), {200: 100.0, 350: 10.0}),
+    "100 m typed on C-1, 80 m on the part that keeps it, the first part pasted, cut at 300": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0)),
+        {200: 80.0, 350: 10.0}),
+    "100 m typed on C-1, the part that keeps it pasted, 80 m typed, cut at 300": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("paste", 300), ("type", 300, 80.0), ("cut", 300, 300.0)),
+        {200: 80.0, 350: 10.0}),
+}
+
+
+@pytest.mark.parametrize("case", list(_AS_TYPED))
+def test_a_part_cut_again_beside_a_copy_keeps_a_slack_total_typed_since_its_latest_cut_as_typed(
+        hooked, network, instance, case):
+    """``_AS_TYPED``. The copy hides loops from the cut, which cannot tell the part's loops, nor share out from them
+    the slack total typed on the part since its latest cut: the part that keeps the FiberQ ID of the part cut, the
+    longer, keeps that total as typed, and the other part gets the loops the cut counts on its side, none or the
+    10 m loop at 400. The save keeps it as typed, also after a later cut of the part, which cannot tell its loops
+    either, and after QGIS's Undo of the cut, and Validate's D4 reports that part, whose total is not its loops,
+    and the copy, which the save gives a FiberQ ID of its own with no loop naming it. Before, the save gave the part
+    its 5 m loop alone for the 40 m typed on the part 60 to 160, with D4 on the copy alone, and 65, 65, 45 and 45 m
+    on the part 160 to 300 for the 100 and 80 m typed on the part that keeps C-1. (New API: Family.typed, which
+    PendingCuts.add fills. Mutants: none recorded, or the save not reading it, fails every case; a cut that cannot
+    tell the part's loops not reading it, the later cut at 80; the part that keeps C-1 taken for one whose loops
+    the cut tells when its total reads none of the figures recorded for it, the four cuts at 300.)"""
+    steps, checks = _AS_TYPED[case]
+    _walk(hooked, network, steps)
+    totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
+    assert totals == pytest.approx(checks), _totals_along(network)
+    copy = next(f.id() for f in network.cables.getFeatures() if f["naziv"] == "pasted")
+    reported = sorted(fid for _rule, _layer, fid, _message in _findings(instance, "D4"))
+    assert reported == sorted([_part_at(network, next(iter(checks))).id(), copy])
 
 
 #: A part of C-1 cut again before the save after FiberQ's slack tools wrote its slack total. 50 m are typed on the new
