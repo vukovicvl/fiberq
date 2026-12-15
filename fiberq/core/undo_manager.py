@@ -1201,13 +1201,19 @@ class FiberQUndoManager:
         at the address a dropped one had. FiberQ Undo's and Redo's own edits
         are such edits too, made while the operation they are for is off both
         stacks: :meth:`_rescan` looks at its notes once it is back on one. A
-        layer being deleted, whose stack emits it as it goes, is left alone.
+        layer being deleted, at Project > Close, when the project is read again
+        or when the layer is removed, emits it as its stack goes, and the stack
+        takes every command on it along: the notes of that layer keep
+        :data:`_DROPPED`, and the layer is not read. The layer the project
+        reads anew has the id the deleted one had, and QGIS may make a command
+        on its stack where a dropped one was.
         """
         try:
             layer = self._watched.get(layer_id, (None,))[0]
-            if layer is None or sip.isdeleted(layer):
+            if layer is None:
                 return
-            held = None     # the stack's commands, read once for every note
+            # The stack's commands, read once for every note; none on a layer being deleted.
+            held = set() if sip.isdeleted(layer) else None
             for op in self._ops():
                 if not op.cuts:
                     continue

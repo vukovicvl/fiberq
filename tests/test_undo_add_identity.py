@@ -1741,7 +1741,7 @@ def test_closing_the_project_or_removing_a_layer_while_a_cut_with_no_id_waits_ra
         project, tmp_path, lay, cut, undo_warnings, storage, closed_by):
     """C is cut on a layer with no FiberQ ID column and the cut is not saved, so FiberQ Undo follows the layer's undo
     list. Project > Close, or removing the layer, deletes the layer and its undo list, which takes its commands
-    with it as it goes: FiberQ Undo leaves the layer being deleted alone, and logs nothing."""
+    with it as it goes: FiberQ Undo does not read the layer being deleted, and logs nothing."""
     _manager, undo, iface = lay
     cables, added = _added_with_no_id(project, tmp_path, undo, storage)
     assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
@@ -1751,6 +1751,38 @@ def test_closing_the_project_or_removing_a_layer_while_a_cut_with_no_id_waits_ra
     else:
         project.removeMapLayer(cables.id())
     assert not project.mapLayers(), "premise: the layer is gone"
+    assert undo_warnings == []
+
+
+@pytest.mark.parametrize("read_by", ["read again", "closed, then read again"])
+def test_a_cut_taken_back_stays_taken_back_when_the_project_is_read_again_and_qgis_makes_a_later_cut_there(
+        project, tmp_path, lay, cut, monkeypatch, undo_warnings, read_by):
+    """C is cut on a GeoPackage table with no FiberQ ID column, QGIS's Undo takes the cut back, and the project is
+    read again, or closed and read again: the layer read anew has the id the deleted one had. Cut infrastructure
+    cuts C-saved there, and QGIS makes the edit command of that cut, with the same text, at the address the Cut's
+    command had on the deleted layer's undo list (forced here, as QGIS's allocator may do it). FiberQ Undo removes
+    C, whole, and nothing else, and logs nothing. FiberQ Undo refused, saying that Cut infrastructure had cut C in
+    two since: the deleted layer's undo list took the command with it as it went, unread, so the note of the cut
+    kept the address."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    layer_id, path = cables.id(), str(tmp_path / "cables.qgz")
+    assert project.write(path)
+    if read_by == "closed, then read again":
+        project.clear()
+    assert project.read(path)
+    cables = project.mapLayersByName("Kablovi_podzemni")[0]
+    assert cables.id() == layer_id, "premise: the layer read anew has the id the deleted one had"
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([], *dropped))
+    assert cut(cables, _fid_named(cables, "C-saved"), 5.0), iface.bar.messages[-1:]
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved"]
     assert undo_warnings == []
 
 
