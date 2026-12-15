@@ -56,8 +56,14 @@ whose turn comes later loses the moves. Those rows stay on the part that kept
 the cable, and Validate's rule D4 reports both parts' slack totals. In an
 automatic group, such an event loop at the ``afterCommitChanges`` or
 ``editingStopped`` of the layer whose save it is runs the job there too, once
-the group's transaction has ended: its session starts the group's editing
-again inside that save, and the moves are saved.
+the group's transaction has ended, and its session starts the group's editing
+again inside that save. The moves are saved there on QGIS 3.22, and on QGIS
+3.40, 4.2 and 4.4 when that layer is the cable layer, a fibre break layer or
+another layer of the group. When it is a slack layer whose save stops
+editing, that slack layer refuses the moves of its loops on QGIS 3.40, 4.2
+and 4.4: the loops stay on the part that kept the cable, and the message bar
+says so, while the fibre breaks move and the slack totals stay as the cut
+shared them.
 
 **What moves** (:func:`move_cuts`; :func:`move_links` for one family). The
 pass reads everything first, then writes each layer once for all its
