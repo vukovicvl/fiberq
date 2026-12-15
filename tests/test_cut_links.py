@@ -17,7 +17,10 @@ commit-time hooks attached as initGui attaches them and the plugin's queue of cu
 it; the event loop turns after each save, as it does in QGIS. The second part runs in a child process with the
 plugin started as QGIS starts it, in each edit mode: ordinary edit buffers, automatic transaction groups
 (``autoTransaction`` on QGIS 3.22) and buffered transaction groups (QGIS 3.26+), with another plugin running an
-event loop inside the save, with a save that keeps editing, and at the plugin's unload.
+event loop inside the save, with a save that keeps editing, and at the plugin's unload. The third part, in a child
+process too, checks the cut's count of the other cables holding the cable's FiberQ ID against what the saves leave
+them, with ordinary edit buffers and in an automatic transaction group: an unsaved copy in another GeoPackage,
+beside the Preview Map's same-named copy of the cables or not, and cables stored with Save Layer Edits.
 """
 import contextlib
 import json
@@ -2057,3 +2060,324 @@ def test_a_slack_layer_whose_data_source_refuses_the_move_keeps_its_loops_and_th
     new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
     assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx((40.0, 25.0)), output
     assert [text for text in result["pushes"] if "Optical slack" in text], output
+
+
+# ---------------------------------------------------------------------------
+# Who still holds the cable's FiberQ ID after the saves, in a child process, in each edit mode
+# ---------------------------------------------------------------------------
+
+HOLDERS = r'''
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import time
+
+REPO = @@REPO@@
+CFG = json.loads(@@CFG@@)
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+
+from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt.QtWidgets import QMessageBox
+
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+from fiberq.main_plugin import FiberQPlugin
+
+X, Y = 2437000.0, 5365000.0
+CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS = @@FIELDS@@
+HERE = os.getcwd()
+NET = os.path.join(HERE, "network.gpkg")
+AERIAL = os.path.join(HERE, "aerial.gpkg")
+COPY = os.path.join(HERE, "copy.gpkg")
+
+
+def table(path, name, geometry, fields, rows):
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&%s" % (geometry, fields), name, "memory")
+    feats = []
+    for geom, attrs in rows:
+        feat = QgsFeature(mem.fields())
+        feat.setGeometry(geom)
+        for key, value in attrs.items():
+            feat.setAttribute(key, value)
+        feats.append(feat)
+    if feats:
+        assert mem.dataProvider().addFeatures(feats)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = name
+    if os.path.exists(path):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+
+
+def line(*xs, y=0.0):
+    return QgsGeometry.fromPolylineXY([QgsPointXY(X + x, Y + y) for x in xs])
+
+
+def point(x, y=0.0):
+    return QgsGeometry.fromPointXY(QgsPointXY(X + x, Y + y))
+
+
+def spin(seconds=1.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        APP.processEvents()
+        time.sleep(0.005)
+
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+project.setEllipsoid("EPSG:7030")
+if CFG["mode"] == "auto":
+    if hasattr(project, "setTransactionMode"):
+        from qgis.core import Qgis
+        project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+
+table(NET, "Underground_cables", "LineString", CABLE_FIELDS, [
+    (line(0, 200, 400), {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": 291.34, "slack_m": 65.0,
+                         "total_len_m": 356.34, "fiberq_uuid": "u-c1"}),
+    (line(0, 300, y=500), {"naziv": "C-2", "od": "P-3", "do": "P-4", "duzina_m": 218.5, "slack_m": 0.0,
+                           "total_len_m": 218.5, "fiberq_uuid": "u-c2"})])
+cables = QgsVectorLayer("%s|layername=Underground_cables" % NET, "Underground cables", "ogr")
+LINK = {"cable_layer_id": cables.id(), "cable_fid": 1, "cable_uuid": "u-c1"}
+table(NET, "Optical_slack", "Point", SLACK_FIELDS,
+      [(point(x, 2.0), dict(LINK, tip="Terminal", duzina_m=metres, lokacija="Objekat", strana="od",
+                            fiberq_uuid="s-%d" % x))
+       for x, metres in ((0, 20.0), (100, 5.0), (250, 30.0), (400, 10.0))])
+table(NET, "Fiber_break", "Point", BREAK_FIELDS,
+      [(point(x, 1.0), dict(LINK, naziv="Fiber break", distance_m=float(x), fiberq_uuid="b-%d" % x))
+       for x in (50, 300)])
+if CFG.get("aerial"):
+    table(AERIAL, "Aerial_cables", "LineString", CABLE_FIELDS, [])
+if CFG.get("namesake"):
+    # The Preview Map's copy of the cables: another data source, the same layer name, every ID.
+    table(COPY, "Underground_cables", "LineString", CABLE_FIELDS,
+          [(line(0, 200, 400), {"naziv": "C-1", "slack_m": 65.0, "fiberq_uuid": "u-c1"})])
+# The cable layer reads its GeoPackage again, now that every table is written, as in the child above.
+cables.setDataSource("%s|layername=Underground_cables" % NET, "Underground cables", "ogr")
+slack = QgsVectorLayer("%s|layername=Optical_slack" % NET, "Optical slack", "ogr")
+breaks = QgsVectorLayer("%s|layername=Fiber_break" % NET, "Fiber break", "ogr")
+layers = [cables, slack, breaks]
+aerial = None
+if CFG.get("aerial"):
+    aerial = QgsVectorLayer("%s|layername=Aerial_cables" % AERIAL, "Aerial cables", "ogr")
+    layers.append(aerial)
+if CFG.get("namesake"):
+    layers.append(QgsVectorLayer("%s|layername=Underground_cables" % COPY, "Underground cables", "ogr"))
+for layer in layers:
+    assert layer.isValid(), layer.name()
+project.addMapLayers(layers)
+
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = FiberQPlugin(FakeIface())
+plugin.initGui()
+plugin.iface.mapCanvas().setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+SAVES = []
+
+
+def save(layer, stop=True):
+    SAVES.append([layer.name(), layer.commitChanges(stop), list(layer.commitErrors())[:4]])
+    spin(0.5)
+
+
+def edit(layer):
+    assert layer.isEditable() or layer.startEditing(), layer.name()
+
+
+def paste(target, original, name):
+    """QGIS's Paste Features of ``original`` into ``target``: its attributes by name, never the fid."""
+    copy = QgsFeature(target.fields())
+    copy.setGeometry(QgsGeometry(original.geometry()))
+    for field in target.fields().names():
+        if field != "fid" and field in original.fields().names():
+            copy.setAttribute(field, original[field])
+    copy.setAttribute("naziv", name)
+    target.beginEditCommand("Features pasted")
+    assert target.addFeature(copy), "the paste"
+    target.endEditCommand()
+    return copy.id()
+
+
+def add(layer, geometry, **attrs):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(geometry)
+    for key, value in attrs.items():
+        feature.setAttribute(key, value)
+    assert layer.addFeature(feature), "the add"
+    return feature
+
+
+CASE = CFG["case"]
+target, y = 1, 0.0
+HOLDER = None
+if CASE == "paste":
+    # An unsaved paste of C-1 in Aerial cables, in another GeoPackage.
+    edit(aerial)
+    HOLDER = paste(aerial, cables.getFeature(1), "A-copy")
+elif CASE == "settled":
+    # W, with an ID typed on it and a loop of its own, added and stored with Save Layer Edits, which keeps the
+    # layers editing; then pasted, and W cut.
+    edit(cables)
+    add(cables, line(0, 200, 400, y=900), naziv="W-1", slack_m=30.0, fiberq_uuid="u-w1")
+    save(cables, stop=False)
+    target = next(f.id() for f in cables.getFeatures() if f["naziv"] == "W-1")
+    edit(slack)
+    add(slack, point(50, 902), tip="Terminal", duzina_m=30.0, lokacija="Objekat", strana="od",
+        cable_layer_id=cables.id(), cable_fid=target, cable_uuid="u-w1", fiberq_uuid="s-w")
+    save(slack, stop=False)
+    edit(cables)
+    HOLDER = paste(cables, cables.getFeature(target), "pasted")
+    y = 900.0
+elif CASE == "typed":
+    # S added with no ID and stored with Save Layer Edits, which gives it one; then C-1's ID typed on it.
+    edit(cables)
+    add(cables, line(0, 300, y=900), naziv="S", slack_m=0.0)
+    save(cables, stop=False)
+    HOLDER = next(f.id() for f in cables.getFeatures() if f["naziv"] == "S")
+    edit(cables)
+    cables.beginEditCommand("typed")
+    assert cables.changeAttributeValue(HOLDER, cables.fields().indexOf("fiberq_uuid"), "u-c1"), "the typed ID"
+    cables.endEditCommand()
+edit(cables)
+tool = InfrastructureCutTool(plugin.iface, plugin)
+CUT = tool._split_feature_at_point(cables, cables.getFeature(target), QgsPointXY(X + 160.0, Y + y))
+SAID = {push: [str(call.args[-1]) for call in getattr(plugin.iface.messageBar(), push).call_args_list]
+        for push in ("pushSuccess", "pushWarning")}
+for layer in [cables] + [layer for layer in layers if layer is not cables]:
+    if layer.isEditable():
+        save(layer)
+spin()
+
+
+def on_disk(path, name, columns):
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as db:
+        return [list(row) for row in db.execute(
+            'SELECT %s FROM "%s" ORDER BY fid' % (", ".join('"%s"' % c for c in columns), name))]
+
+
+RESULT = {"cut": bool(CUT), "said": SAID, "holder": HOLDER, "target": target, "saves": SAVES,
+          "cables": on_disk(NET, "Underground_cables", ("fid", "naziv", "fiberq_uuid", "slack_m")),
+          "slack": {r[0]: r[1:] for r in on_disk(NET, "Optical_slack", ("fiberq_uuid", "cable_fid", "cable_uuid"))},
+          "breaks": {r[0]: r[1:] for r in on_disk(NET, "Fiber_break", ("fiberq_uuid", "cable_fid", "cable_uuid"))},
+          "aerial": on_disk(AERIAL, "Aerial_cables", ("fid", "naziv", "fiberq_uuid")) if aerial else []}
+print("RESULT " + json.dumps(RESULT, default=str), flush=True)
+plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _holders(tmp_path, **cfg):
+    script = tmp_path / "holders.py"
+    script.write_text(HOLDERS.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CFG@@", repr(json.dumps(cfg)))
+                      .replace("@@FIELDS@@", repr((CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS))), encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "the child exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    assert result["cut"] is True and all(ok for _name, ok, _errors in result["saves"]), output
+    return result, output
+
+
+def _shared_with(result, layer, fid):
+    """True when the cut said that the cable's FiberQ ID is also used by the feature ``fid`` of ``layer`` alone,
+    and promised nothing."""
+    warned = result["said"]["pushWarning"]
+    if result["said"]["pushSuccess"] or len(warned) != 1:
+        return False
+    return warned[0].partition(" used by ")[2].partition(", so ")[0] == "'%s' feature %d" % (layer, fid)
+
+
+def _followed(result):
+    """True when the cut said that the rows follow the two parts, and said nothing else."""
+    said = result["said"]
+    if said["pushWarning"] or len(said["pushSuccess"]) != 1:
+        return False
+    return said["pushSuccess"][0].endswith(" follow the two parts.")
+
+
+HOLDER_MODES = ["plain", "auto"]
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_an_unsaved_copy_in_a_third_data_source_beside_a_namesake_copy_keeps_the_slack_and_rows_on_one_part(
+        tmp_path, mode):
+    """C-1 pasted, unsaved, into Aerial cables of another GeoPackage, and the Preview Map's same-named copy of
+    the cables loaded from a third: the save of the aerial cables reads only the copy's layers of that name in the
+    data sources it does not share, never C-1's own layer, so the paste keeps C-1's FiberQ ID. The cut keeps all
+    65 m on the part that keeps C-1, says that the ID is also used by the aerial copy alone, and queues nothing,
+    so after both saves every loop and break still names C-1. In both edit modes; in an automatic group the paste
+    has its saved fid at once. The cut said that the rows follow and shared the slack out, 40 and 25, and the save
+    moved the rows to the new part beside a copy still holding C-1's ID."""
+    result, output = _holders(tmp_path, mode=mode, case="paste", aerial=True, namesake=True)
+    assert _shared_with(result, "Aerial cables", result["holder"]), output
+    assert result["aerial"] == [[1, "A-copy", "u-c1"]], output
+    totals = {row[2]: row[3] for row in result["cables"] if row[1] == "C-1"}
+    assert sorted(totals.values()) == pytest.approx([0.0, 65.0]) and totals["u-c1"] == pytest.approx(65.0), output
+    assert {key: row[1] for key, row in {**result["slack"], **result["breaks"]}.items()} == dict.fromkeys(
+        ("s-0", "s-100", "s-250", "s-400", "b-50", "b-300"), "u-c1"), output
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_an_unsaved_copy_in_a_third_data_source_with_no_namesake_gives_way_at_its_save(tmp_path, mode):
+    """The same paste with no same-named copy loaded: the save of the aerial cables reads C-1's layer, names C-1
+    the original and gives the paste an ID of its own, so the cut shares the slack out, 40 and 25, says that the
+    rows follow, and the loops and the break along the new part name it once the cable layer is saved (guard;
+    mutant: a waiting copy in another data source always counts)."""
+    result, output = _holders(tmp_path, mode=mode, case="paste", aerial=True)
+    assert _followed(result), output
+    pasted = [row[2] for row in result["aerial"]]
+    new = [row for row in result["cables"] if row[1] == "C-1" and row[2] != "u-c1"]
+    assert len(pasted) == 1 and len(new) == 1 and pasted[0] not in ("u-c1", new[0][2]), output
+    totals = {row[2]: row[3] for row in result["cables"] if row[1] == "C-1"}
+    assert (totals["u-c1"], totals[new[0][2]]) == pytest.approx((40.0, 25.0)), output
+    named = {key: row[1] for key, row in {**result["slack"], **result["breaks"]}.items()}
+    assert named == {"s-0": new[0][2], "s-100": new[0][2], "b-50": new[0][2], "s-250": "u-c1", "s-400": "u-c1",
+                     "b-300": "u-c1"}, output
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_a_cable_stored_by_save_layer_edits_and_pasted_gives_its_loop_to_the_part_it_lies_on(tmp_path, mode):
+    """W, a cable with an ID typed on it and a 30 m loop of its own, added and stored with Save Layer Edits, which
+    keeps the layers editing; then pasted, unsaved, and W cut: the save names W the original and gives the paste an
+    ID of its own, so the cut says that the rows follow, and once saved the loop names the new part it lies on, which
+    holds the 30 m. In an automatic group the edit buffer still lists W among its adds after that save; the cut
+    took W for unsaved there, said that the paste uses the ID too and kept the 30 m on the part that keeps W's ID,
+    away from the loop (Validate B3)."""
+    result, output = _holders(tmp_path, mode=mode, case="settled")
+    assert _followed(result), output
+    parts = {row[2]: (row[0], row[3]) for row in result["cables"] if row[1] == "W-1"}
+    pasted = [row[2] for row in result["cables"] if row[1] == "pasted"]
+    assert len(parts) == 2 and len(pasted) == 1 and pasted[0] not in parts, output
+    new_uuid = next(uuid for uuid in parts if uuid != "u-w1")
+    assert (parts["u-w1"][1], parts[new_uuid][1]) == pytest.approx((0.0, 30.0)), output
+    assert result["slack"]["s-w"] == [parts[new_uuid][0], new_uuid], output
+
+
+@pytest.mark.parametrize("mode", HOLDER_MODES)
+def test_a_cable_whose_id_was_typed_on_a_cable_stored_by_save_layer_edits_keeps_its_slack_and_rows(tmp_path, mode):
+    """S added with no ID and stored with Save Layer Edits, which gives it one and keeps the layers editing; then
+    C-1's FiberQ ID typed on S, and C-1 cut: S is a saved cable, which the save leaves holding the ID, so the cut
+    keeps all 65 m on the part that keeps C-1, says that the ID is also used by S, and every loop and break still
+    names C-1. In an automatic group the edit buffer still lists S among its adds after that save; the cut took S
+    for unsaved there, shared the slack out, 40 and 25, and said that the rows follow, which the save did not do."""
+    result, output = _holders(tmp_path, mode=mode, case="typed")
+    assert _shared_with(result, "Underground cables", result["holder"]), output
+    totals = {(row[1], row[2]): row[3] for row in result["cables"]}
+    assert totals[("S", "u-c1")] == pytest.approx(0.0) and totals[("C-1", "u-c1")] == pytest.approx(65.0), output
+    assert {key: row[1] for key, row in {**result["slack"], **result["breaks"]}.items()} == dict.fromkeys(
+        ("s-0", "s-100", "s-250", "s-400", "b-50", "b-300"), "u-c1"), output

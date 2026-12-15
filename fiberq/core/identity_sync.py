@@ -967,6 +967,11 @@ class IdentitySync:
             _capped(self._gone, value, tuple)
             self._gone[value] = sources
 
+    def settled(self, layer, fid) -> bool:
+        """True when a save of ``layer``'s open edit session in an automatic transaction group stored its add
+        ``fid``: the session's edit buffer still lists the add, but the feature is a saved one (:meth:`_settle`)."""
+        return is_passthrough(layer) and fid in self._settled.get(layer.id(), ())
+
     def leaves_open(self, value) -> bool:
         """True when what the sweep keeps of earlier saves can leave ``value`` on a new feature beside a saved one.
 

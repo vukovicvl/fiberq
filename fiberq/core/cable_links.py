@@ -954,12 +954,14 @@ def other_holders(project, cable_layer, fid, value, standing=False, sweep=None) 
     (:mod:`fiberq.addons.infrastructure_cut`): the cables among them that
     will still hold ``value`` once the layers are saved, read in the cable
     layers alone, the only features a slack loop, a fibre break or a
-    relation names. An add waiting in its layer's edit session is left out
-    when ``sweep``, the FiberQ ID sweep that runs at the saves
+    relation names. An add waiting in its layer's edit session, which no
+    save of the session stored (:func:`_unsaved`), is left out only when
+    ``sweep``, the FiberQ ID sweep that runs at the saves
     (:class:`~fiberq.core.identity_sync.IdentitySync`), will name the cable
-    its original, so that the add gets an ID of its own at its save
-    (:func:`_named_original`). The namesake copies of other data sources are
-    not read.
+    its original (:func:`_named_original`) and the add's own save reads the
+    cable's layer (:func:`_read_at_its_save`), so that the add gets an ID of
+    its own at that save. The namesake copies of other data sources are not
+    read.
     """
     followed = [layer for layer in (cable_layers(project) if standing else followed_layers(project))
                 if layer.fields().indexOf(UUID_FIELD) >= 0]
@@ -976,7 +978,8 @@ def other_holders(project, cable_layer, fid, value, standing=False, sweep=None) 
     others = [holder for holder in found if (holder.layer_id, holder.fid) != here]
     if standing:
         if _named_original(project, cable_layer, fid, value, sweep):
-            others = [holder for holder in others if not _waiting_holder(project, holder)]
+            read = _read_at_its_save(project, cable_layer, sources, own)
+            others = [holder for holder in others if not (_waiting_holder(project, holder, sweep) and read(holder))]
         return others
     wider = [holder for holder in others
              if not (holder.layer_id == cable_layer.id() and _waiting(cable_layer, holder.fid))]
@@ -1002,14 +1005,54 @@ def _named_original(project, cable_layer, fid, value, sweep) -> bool:
     if uuid_utils.carrier(value) == (cable_layer.id(), fid):
         named = not uuid_utils.needs_check(value)
     else:
-        named = not _waiting(cable_layer, fid) and not uuid_utils.is_trusted(value)
+        named = not _unsaved(cable_layer, fid, sweep) and not uuid_utils.is_trusted(value)
     return named and not sweep.leaves_open(value)
 
 
-def _waiting_holder(project, holder) -> bool:
-    """True when ``holder`` is an add of its layer's open edit session."""
+def _unsaved(layer, fid, sweep) -> bool:
+    """True when ``fid`` is an add of ``layer``'s open edit session that no save of the session stored.
+
+    In an automatic transaction group the edit buffer keeps listing an add
+    that Save Layer Edits stored while the layer stays in its edit session;
+    the FiberQ ID sweep ``sweep`` knows those
+    (:meth:`~fiberq.core.identity_sync.IdentitySync.settled`). With no
+    sweep every add the edit buffer lists counts.
+    """
+    return _waiting(layer, fid) and not (sweep is not None and sweep.settled(layer, fid))
+
+
+def _waiting_holder(project, holder, sweep=None) -> bool:
+    """True when ``holder`` is an add of its layer's open edit session that no save of the session stored."""
     layer = project.mapLayer(holder.layer_id)
-    return isinstance(layer, QgsVectorLayer) and _waiting(layer, holder.fid)
+    return isinstance(layer, QgsVectorLayer) and _unsaved(layer, holder.fid, sweep)
+
+
+def _read_at_its_save(project, cable_layer, sources, own):
+    """A test of a holder of the cable's FiberQ ID in a cable layer: True when the FiberQ ID sweep at the save of
+    the holder's layer reads ``cable_layer``.
+
+    The sweep reads the FiberQ layers of the saved layer's data source, and
+    those of other data sources whose name no other data source holds
+    (IdentitySync's near layers); a namesake of another data source only
+    when the value is held more than once nearer. So the cable's layer is
+    read when the holder's layer is in its data source ``own`` (``sources``
+    maps the cable layers to theirs), or when no other data source holds a
+    FiberQ layer of the cable layer's name, as the sweep counts them over
+    the project's FiberQ layers with an ID column. Otherwise the save may
+    leave the holder the ID, and the holder counts.
+    """
+    name = canonical_layer_name(cable_layer.name())
+    shared = []
+
+    def read(holder) -> bool:
+        if sources.get(holder.layer_id) == own:
+            return True
+        if not shared:
+            layers = [layer for layer in followed_layers(project) if layer.fields().indexOf(UUID_FIELD) >= 0]
+            shared.append(name in namesake_names(layers, data_source_key))
+        return not shared[0]
+
+    return read
 
 
 def _uuid_for_waiting(project, cable_layer, fid, value, errors):
