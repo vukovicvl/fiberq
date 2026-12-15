@@ -622,6 +622,7 @@ class FiberQUndoManager:
             self._refuse(op, layer, self._undo_stack, text=_CUT if cut else _GONE)
         else:
             self._stack_back(op, layer, errors)
+        self._rescan()
         self._prune()
 
         return success
@@ -786,6 +787,7 @@ class FiberQUndoManager:
                     "FiberQ Undo",
                     safe_format(QCoreApplication.translate('FiberQUndo', _HELD_BACK), _HELD_BACK,
                                 layer=layer.name()))
+        self._rescan()
         self._prune()
 
         return success
@@ -1196,8 +1198,10 @@ class FiberQUndoManager:
         QGIS's undo stack drops commands when a save or a discard empties it,
         and drops the commands QGIS's Undo took back when a new edit comes; it
         emits indexChanged after that, before a later command can stand on it
-        at the address a dropped one had. A layer being deleted, whose stack
-        emits it as it goes, is left alone.
+        at the address a dropped one had. FiberQ Undo's and Redo's own edits
+        are such edits too, made while the operation they are for is off both
+        stacks: :meth:`_rescan` looks at its notes once it is back on one. A
+        layer being deleted, whose stack emits it as it goes, is left alone.
         """
         try:
             layer = self._watched.get(layer_id, (None,))[0]
@@ -1219,6 +1223,32 @@ class FiberQUndoManager:
                 op.cuts = notes
         except Exception as e:
             logger.warning(f"FiberQ Undo could not follow the undo stack of {layer_id}: {e}")
+
+    def _rescan(self):
+        """:meth:`_stack_moved` for each watched layer, once FiberQ Undo or Redo has put its operation back on a stack.
+
+        FiberQ Undo's or Redo's own edit drops the commands QGIS's Undo took
+        back from the layer's undo stack, the Cut's among them, while the
+        operation the edit is for is off both stacks, where
+        :meth:`_stack_moved` does not see its notes. They are looked at once
+        it is back, before a later command can be where a dropped one was.
+        Each layer such a note waits in is watched again first: a save made
+        while the operation was off both stacks may have let the layer go
+        (:meth:`_committed`'s :meth:`_prune`), as FiberQ Undo's own save does
+        when it also stores a feature the user added in the session a save
+        FiberQ was refused left open.
+        """
+        try:
+            project = QgsProject.instance()
+            waiting = {str(layer_id) for op in self._ops() for layer_id, _new_uuid, shape in op.cuts
+                       if isinstance(shape, _NoIdCut) and shape.command not in (None, _DROPPED) and not shape.saved}
+            for layer in (project.mapLayer(layer_id) for layer_id in waiting):
+                if isinstance(layer, QgsVectorLayer):
+                    self._watch(layer)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not watch the undo stack of a layer again: {e}")
+        for layer_id in list(self._watched):
+            self._stack_moved(layer_id)
 
     def _cut_saved(self, layer_id, _geometries=None):
         """committedGeometriesChanges of a watched layer, and its committedFeaturesAdded (:meth:`_committed`): each

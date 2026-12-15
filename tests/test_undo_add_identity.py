@@ -27,13 +27,15 @@ the new part is there, also after the save and after the project was closed and 
 whole cable once the cut is taken back (driven through the tool's own cut). On a layer with no FiberQ ID column, a
 shapefile or a memory layer, the same holds for one cut or several: a cut stands once saved, and until then while
 its own edit command is applied in QGIS's undo list or the part it added is still there; a cut taken back stays
-taken back once QGIS dropped that command, also when QGIS makes a later command where it was.
+taken back once QGIS dropped that command, also when FiberQ Undo's or Redo's own edit dropped it, and when QGIS
+makes a later command where it was.
 
 A save that deletes features packs a shapefile, after the commit listed the fids of its adds, and the pack gives
 every later feature another fid: an add saved with such a delete is looked up by its shape, as before the commit
 said the fids (``utils.errors.packs_on_save``).
 """
 import contextlib
+import sqlite3
 
 import pytest
 from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
@@ -1593,6 +1595,125 @@ def test_fiberq_undo_removes_the_whole_cable_when_qgis_makes_a_later_cut_where_t
     if cables.isEditable():
         assert cables.commitChanges(), cables.commitErrors()
     assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved"]
+
+
+class _NewAt:
+    """``sip`` as FiberQ Undo reads edit commands through it, except that each command made from now on, at an
+    address not among ``seen``, with the text ``text``, reads as being at ``old``: QGIS made it where a command it
+    dropped was, as its allocator may."""
+
+    def __init__(self, seen, old, text):
+        from qgis.PyQt import sip
+        self._sip, self._seen, self._old, self._text = sip, set(seen), old, text
+
+    def unwrapinstance(self, obj):
+        address = self._sip.unwrapinstance(obj)
+        return self._old if address not in self._seen and obj.text() == self._text else address
+
+    def __getattr__(self, name):
+        return getattr(self._sip, name)
+
+
+#: Where FiberQ Redo puts C back: before the later cut of C-saved or after it; or C, removed by FiberQ Undo in the
+#: user's session and brought back by QGIS's Undo, is cut there, the cut taken back, and FiberQ Redo adds C again.
+OWN_EDITS = ["FiberQ Redo, then the later cut", "the later cut, then FiberQ Redo", "C cut after FiberQ Undo"]
+
+
+@pytest.mark.parametrize("order", OWN_EDITS)
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_when_its_own_edit_dropped_the_cut_and_qgis_makes_a_later_cut_there(
+        project, tmp_path, lay, cut, monkeypatch, storage, order):
+    """C is cut on a layer with no FiberQ ID column and QGIS's Undo takes the cut back. FiberQ Undo removes C, and
+    its own delete drops the Cut's edit command from QGIS's undo list; or FiberQ Redo adds C again, and its own add
+    drops it. Cut infrastructure then cuts C-saved, and QGIS makes the edit command of that cut, with the same
+    text, at the address the dropped command had (forced here, as QGIS's allocator may do it). FiberQ Undo removes
+    the C FiberQ added last, whole, and nothing else. FiberQ Undo refused, saying that Cut infrastructure had cut C
+    in two since: the operation was off both of FiberQ Undo's lists while its own edit dropped the command, so the
+    note of the cut kept the address, and the later command read as the dropped one."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved_fid = _fid_named(cables, "C-saved")
+    redone = order == "C cut after FiberQ Undo"
+    if redone:
+        assert cables.startEditing()
+        assert undo.undo() is True, "premise: FiberQ Undo removes C in the user's session"
+        cables.undoStack().undo()
+        assert _fid_named(cables, "C-new") == added.id(), "premise: QGIS's Undo brought C back"
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    if redone:
+        assert undo.redo() is True, "premise: FiberQ Redo adds C again"
+    else:
+        assert undo.undo() is True, "premise: FiberQ Undo removes C once its cut is taken back"
+    assert dropped not in _commands(cables), "premise: FiberQ's own edit dropped the Cut's edit command"
+    if order == "FiberQ Redo, then the later cut":
+        assert undo.redo() is True
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([address for address, _text in _commands(cables)], *dropped))
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    if order == "the later cut, then FiberQ Redo":
+        assert undo.redo() is True
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == (["C-new"] if redone else []) + ["C-saved", "C-saved"]
+
+
+def _refuse_deletes(layer, refuse):
+    """Make the GeoPackage table of ``layer`` refuse every delete (``refuse``) or accept deletes again."""
+    path, _, table = layer.source().partition("|layername=")
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        if refuse:
+            db.execute('CREATE TRIGGER refuse_delete BEFORE DELETE ON "%s" '
+                       "BEGIN SELECT RAISE(ABORT, 'refused by the test'); END" % table)
+        else:
+            db.execute("DROP TRIGGER refuse_delete")
+        db.commit()
+
+
+@pytest.mark.parametrize("order", OWN_EDITS[:2])
+def test_fiberq_undo_removes_the_whole_cable_when_its_own_save_stored_a_line_of_the_session_a_refused_save_left_open(
+        project, tmp_path, lay, cut, monkeypatch, order):
+    """A GeoPackage table with no FiberQ ID column refuses deletes: FiberQ Undo's save of its delete of C is
+    refused, and the session it opened stays open, holding the delete. In that session QGIS's Undo brings C back,
+    the user draws the line E, Cut infrastructure cuts C and QGIS's Undo takes the cut back. Once the table accepts
+    deletes again, FiberQ Undo removes C, and its save stores E as well. FiberQ Redo adds C again, and Cut
+    infrastructure cuts C-saved, QGIS making the edit command of that cut at the address the dropped command of the
+    first cut had (forced here, as QGIS's allocator may do it). FiberQ Undo removes the C FiberQ Redo added, whole,
+    and nothing else. FiberQ Undo refused, saying that Cut infrastructure had cut C in two since: the save of E let
+    go of the table's undo list while the operation was off both of FiberQ Undo's lists, so the note of the cut
+    kept the address."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+    saved_fid = _fid_named(cables, "C-saved")
+    _refuse_deletes(cables, True)
+    assert undo.undo() is False and cables.isEditable(), "premise: the save is refused and its session stays open"
+    cables.undoStack().undo()
+    assert _fid_named(cables, "C-new") == added.id(), "premise: QGIS's Undo brought C back"
+    drawn = QgsFeature(cables.fields())
+    drawn.setGeometry(QgsGeometry.fromWkt("LineString (0 50, 20 50)"))
+    drawn["naziv"] = "E"
+    cables.beginEditCommand("Add feature")
+    assert cables.addFeature(drawn)
+    cables.endEditCommand()
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    _refuse_deletes(cables, False)
+    assert undo.undo() is True and not cables.isEditable(), "premise: FiberQ Undo removes C and its save stores E"
+    if order == "FiberQ Redo, then the later cut":
+        assert undo.redo() is True
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([address for address, _text in _commands(cables)], *dropped))
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    if order == "the later cut, then FiberQ Redo":
+        assert undo.redo() is True
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved", "E"]
 
 
 @pytest.fixture
