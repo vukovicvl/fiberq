@@ -117,7 +117,11 @@ of a GeoJSON file can carry "id" members, which QGIS reads as their fids:
 unless its fids were 0, 1, 2 and so on, a save that deletes features there,
 or changes an attribute or a geometry, can give a feature with no such member
 another fid, and every place named by its fid alone in the file names nothing
-from it on (``_fids_numbered``). At FiberQ's
+from it on (``_fids_numbered``). A save with Save Layer Edits, which keeps the
+layer in edit mode, leaves the records of the features it deleted in a
+shapefile on QGIS 3.40 and 4.4, and the fids with them, until QGIS packs the
+file once editing stops (QGIS 3.22 packs it at that save): such a place names
+nothing from that pack on (``_fids_packed``). At FiberQ's
 own save of its adds to a FlatGeobuf file, the fids the commit lists are the
 ones from before the file was written again, and FiberQ does not take them
 (``commit_and_take_ids``): it looks each add up by its FiberQ ID or, on a layer
@@ -184,7 +188,9 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
 from ..utils.commit_window import uses_buffered_groups
-from ..utils.errors import OperationErrors, commit_and_take_ids, keeps_file_ids, sorts_on_save
+from ..utils.errors import (
+    OperationErrors, commit_and_take_ids, keeps_file_ids, pack_pending, packs_on_save, sorts_on_save
+)
 from ..utils.uuid_utils import FIBERQ_UUID_FIELD, bind_carrier, forget_trusted, is_blank, trust_once
 from ..utils.logger import get_logger
 from ..utils.spatial import indexable_box
@@ -461,6 +467,11 @@ class FiberQUndoManager:
         #: save that deletes features, or changes an attribute or a geometry,
         #: reads them (:meth:`_fids_saved`).
         self._fid_order = {}
+        #: layer id -> the lowest fid a save deleted from a shapefile in
+        #: :attr:`_fid_watch` that QGIS has not packed yet (:func:`pack_pending`):
+        #: the places at that fid or above name nothing once it has
+        #: (:meth:`_fids_packed`, :meth:`_settle_packs`).
+        self._pack_low = {}
 
     # -----------------------------------------------------------------
     # Recording operations
@@ -597,6 +608,7 @@ class FiberQUndoManager:
         saving = self._saving()
         if saving is None:
             self._settle_all()
+        self._settle_packs()
         if not self._undo_stack:
             self.iface.messageBar().pushInfo("FiberQ Undo", "Nothing to undo.")
             return False
@@ -762,6 +774,7 @@ class FiberQUndoManager:
         saving = self._saving()
         if saving is None:
             self._settle_all()
+        self._settle_packs()
         if not self._redo_stack:
             self.iface.messageBar().pushInfo("FiberQ Undo", "Nothing to redo.")
             return False
@@ -911,6 +924,7 @@ class FiberQUndoManager:
         (:func:`_same_layer`).
         """
         try:
+            self._settle_packs()
             source = (str(source_layer_id), int(source_fid))
             source_layer = QgsProject.instance().mapLayer(str(source_layer_id))
             target = (target_layer.id(), target_layer.name(), int(target_fid), _token(target_layer))
@@ -1184,9 +1198,10 @@ class FiberQUndoManager:
 
         Only the signals the layer's rule needs are connected: committedFeaturesRemoved for a file that a save
         that deletes features numbers again, and also committedFeaturesAdded and committedGeometriesChanges for
-        a FlatGeobuf file, and committedGeometriesChanges, committedAttributeValuesChanges and
-        afterCommitChanges (:meth:`_fids_numbered`) for a GeoJSON file. A layer read again with the project, or
-        given another data source, is connected anew.
+        a FlatGeobuf file, committedGeometriesChanges, committedAttributeValuesChanges and
+        afterCommitChanges (:meth:`_fids_numbered`) for a GeoJSON file, and editingStopped, afterCommitChanges
+        and its data provider's dataChanged (:meth:`_fids_packed`) for a shapefile. A layer read again with the
+        project, or given another data source, is connected anew.
         """
         try:
             project = QgsProject.instance()
@@ -1221,18 +1236,32 @@ class FiberQUndoManager:
                     layer.afterCommitChanges.connect(slot)
                     connections.append(("afterCommitChanges", slot))
                     self._fid_order[layer_id] = _numbered_in_order(layer)
+                if rule == "deletes" and packs_on_save(layer):
+                    for name, after in (("editingStopped", False), ("afterCommitChanges", True)):
+                        slot = functools.partial(self._fids_packed, layer_id, after)
+                        getattr(layer, name).connect(slot)
+                        connections.append((name, slot))
+                    provider = layer.dataProvider()
+                    slot = functools.partial(self._fids_packed, layer_id, True)
+                    provider.dataChanged.connect(slot)
+                    connections.append((provider, slot))
                 self._fid_watch[layer_id] = (layer, rule, connections)
         except Exception as e:
             logger.warning(f"FiberQ Undo could not follow the saves of a layer it names features of by fid: {e}")
 
     def _unwatch_fids(self, layer_id):
-        """Disconnect what :meth:`_watch_fids` connected to the layer ``layer_id``."""
+        """Disconnect what :meth:`_watch_fids` connected to the layer ``layer_id`` and its data provider."""
         layer, _rule, connections = self._fid_watch.pop(layer_id)
         self._fid_order.pop(layer_id, None)
+        self._pack_low.pop(layer_id, None)
         if sip.isdeleted(layer):
             return      # a layer deleted since took its connections with it
         for name, slot in connections:
             try:
+                if not isinstance(name, str):
+                    if not sip.isdeleted(name):
+                        name.dataChanged.disconnect(slot)
+                    continue
                 getattr(layer, name).disconnect(slot)
             except (RuntimeError, TypeError) as e:
                 logger.warning(f"FiberQ Undo was not connected to the saves of layer {layer_id}: {e}")
@@ -1246,14 +1275,16 @@ class FiberQUndoManager:
         first deleted one lower fids, and a GeoJSON file can give a feature
         the save adds a deleted fid (measured on 3.22, 3.40 and 4.4): each
         place named by its fid alone at the lowest of those fids or above
-        names nothing from then on. The features of a GeoJSON file can carry
-        "id" members, which QGIS reads as their fids: such a save, and one
-        that changes an attribute or a geometry there, writes the file again
-        in the order of the fids, and QGIS reads a feature with no "id"
-        member at the fid after the one before it in the file, so it can take
-        a lower fid that was another feature's (measured on 3.40 and 4.4).
-        Unless the saved features had the fids 0, 1, 2 and so on before the
-        save (:meth:`_fids_numbered`), every place named by its fid alone
+        names nothing from then on, in a shapefile from when QGIS packs the
+        file, which a save with Save Layer Edits leaves until editing stops on
+        QGIS 3.40 and 4.4 (:meth:`_fids_packed`). The features of a GeoJSON
+        file can carry "id" members, which QGIS reads as their fids: such a
+        save, and one that changes an attribute or a geometry there, writes
+        the file again in the order of the fids, and QGIS reads a feature with
+        no "id" member at the fid after the one before it in the file, so it
+        can take a lower fid that was another feature's (measured on 3.40 and
+        4.4). Unless the saved features had the fids 0, 1, 2 and so on before
+        the save (:meth:`_fids_numbered`), every place named by its fid alone
         there names nothing from then on. A FlatGeobuf file is written again
         in the order of its spatial index at a save that adds or deletes
         features or changes a geometry, which QGIS says with any of the three
@@ -1274,6 +1305,9 @@ class FiberQUndoManager:
                 in_order = self._fid_order.pop(layer_id, False) if keeps_file_ids(layer) else True
                 if deleted and not in_order:
                     self._fids_lost(layer, lambda _fid: True)
+                elif deleted and packs_on_save(layer):
+                    low = min(deleted)
+                    self._pack_low[layer_id] = min(low, self._pack_low.get(layer_id, low))
                 elif deleted:
                     low = min(deleted)
                     self._fids_lost(layer, lambda fid: fid >= low)
@@ -1281,6 +1315,45 @@ class FiberQUndoManager:
                 self._fids_lost(layer, lambda _fid: True)
         except Exception as e:
             logger.warning(f"FiberQ Undo could not follow a save of layer {layer_id}: {e}")
+
+    def _fids_packed(self, layer_id, after_commit=False):
+        """editingStopped, afterCommitChanges or the data provider's dataChanged of a shapefile
+        :meth:`_watch_fids` connected: once QGIS has packed the file, each place named by its fid alone at the
+        lowest fid a save deleted (:attr:`_pack_low`) or above names nothing (:meth:`_fids_lost`).
+
+        A save that deletes features from a shapefile packs it, which gives
+        the features after the first deleted one lower fids. A save with Save
+        Layer Edits, which keeps the layer in edit mode, leaves the deleted
+        records in the file (:func:`pack_pending`) until QGIS packs it after
+        editingStopped, at a save that stops editing or a roll-back (measured
+        on 3.40 and 4.4); a save that stops editing and fails packs it too,
+        with neither afterCommitChanges nor editingStopped, and the layer
+        stays in edit mode. QGIS 3.22 packs the file inside the save itself,
+        after its afterCommitChanges. The data provider emits dataChanged at
+        each of these packs, and at none on a layer with a filter (measured on
+        3.22, 3.40 and 4.4). So the places go at editingStopped, and at
+        afterCommitChanges or dataChanged (``after_commit``) once the file no
+        longer holds the deleted records; a pack no signal told of is seen by
+        :meth:`_settle_packs`.
+        """
+        try:
+            entry = self._fid_watch.get(layer_id)
+            if entry is None or sip.isdeleted(entry[0]):
+                self._pack_low.pop(layer_id, None)
+                return
+            if layer_id not in self._pack_low or (after_commit and pack_pending(entry[0])):
+                return
+            low = self._pack_low.pop(layer_id)
+            self._fids_lost(entry[0], lambda fid: fid >= low)
+        except Exception as e:
+            logger.warning(f"FiberQ Undo could not follow the pack of layer {layer_id}: {e}")
+
+    def _settle_packs(self):
+        """Before FiberQ Undo or Redo reads a place, and before Change element type moves one (:meth:`follow`):
+        the places of each shapefile that QGIS has packed since a save deleted features, with no signal
+        :meth:`_fids_packed` heard, name nothing from now on, as there."""
+        for layer_id in list(self._pack_low):
+            self._fids_packed(layer_id, True)
 
     def _fids_numbered(self, layer_id):
         """afterCommitChanges of a GeoJSON file :meth:`_watch_fids` connected: note whether its saved features have

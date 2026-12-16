@@ -408,6 +408,56 @@ def packs_on_save(layer) -> bool:
         return False
 
 
+def pack_pending(layer) -> bool:
+    """True when ``layer`` is a shapefile that still holds the records of features a save deleted, which QGIS packs
+    only once editing stops after a save with Save Layer Edits (measured on 3.40 and 4.4): its data provider counts
+    more features than it reads. With a filter on the layer the provider counts only the features that pass it, so
+    there the file's DBF says it (:func:`_dbf_marks_deleted`). Reads each feature's fid, or the DBF's mark of each
+    record, nothing more."""
+    if not packs_on_save(layer):
+        return False
+    try:
+        from qgis.core import QgsFeatureRequest
+        provider = layer.dataProvider()
+        if provider.subsetString():
+            return _dbf_marks_deleted(provider.dataSourceUri())
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
+        return int(provider.featureCount()) > sum(1 for _feature in provider.getFeatures(request))
+    except (AttributeError, RuntimeError) as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", layer, describe(exc))
+        return False
+
+
+def _dbf_marks_deleted(uri) -> bool:
+    """True when the DBF file of the shapefile ``uri`` marks a record deleted, as it marks each record a save deleted
+    until QGIS packs the file (measured on 3.22, 3.40 and 4.4): read from the file itself, its header and the first
+    byte of each record. False, with a warning, when there is no such file to read."""
+    import os
+    import struct
+    path = str(uri).split("|")[0]
+    stem = path[:-4] if path.lower().endswith(".shp") else path
+    names = [name for name in (stem + ".dbf", stem + ".DBF") if os.path.isfile(name)]
+    if not names:
+        logger.warning("found no DBF file beside %s to read whether it waits for its pack", path)
+        return False
+    try:
+        with open(names[0], "rb") as handle:
+            head = handle.read(12)
+            records, start, size = struct.unpack("<IHH", head[4:12]) if len(head) == 12 else (0, 0, 0)
+            handle.seek(start)
+            while records > 0 and size > 0:
+                chunk = handle.read(size * min(records, 4096))
+                if b"*" in chunk[::size]:
+                    return True
+                if len(chunk) < size:
+                    break
+                records -= len(chunk) // size
+            return False
+    except OSError as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", names[0], describe(exc))
+        return False
+
+
 def sorts_on_save(layer) -> bool:
     """True when a save that adds or deletes features, or changes a geometry, can give ``layer``'s features other
     fids, whatever else it holds: an OGR FlatGeobuf file, written again in the order of its spatial index then."""
@@ -668,4 +718,4 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
 
 
 __all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',
-           'packs_on_save', 'report_error', 'sorts_on_save']
+           'pack_pending', 'packs_on_save', 'report_error', 'sorts_on_save']

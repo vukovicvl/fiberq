@@ -218,7 +218,9 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   not 0, 1, 2 and so on; adds or deletes features in a FlatGeobuf file, FiberQ's own adds included,
   or changes their geometry; or saves a feature that FiberQ left in your editing session. FiberQ 1.7.0
   could remove a different feature there. As above, the step stays in FiberQ's history while the
-  layer has unsaved edits, and is dropped otherwise.
+  layer has unsaved edits, and is dropped otherwise. After Save Layer Edits, QGIS 3.40 and later can
+  keep the numbers of a shapefile's features until you stop editing the layer, and until QGIS gives
+  them new numbers, Undo (FiberQ) can still remove the feature FiberQ added.
 - From FiberQ 1.8.0, when Cut infrastructure has cut a feature that FiberQ added, Undo (FiberQ)
   removes neither part and says so: "Cut infrastructure has cut the feature FiberQ recorded in
   Underground cables in two since, so nothing was removed: take the cut back with QGIS's Undo before
