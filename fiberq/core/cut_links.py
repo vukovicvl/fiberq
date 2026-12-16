@@ -275,9 +275,13 @@ class Family:
     ``retotals``, the slack total FiberQ's slack tools last wrote on each
     part since its latest cut, as the column holds it, by FiberQ ID
     (:func:`note_fiberq_total`): a later cut of the part does not take it
-    for a total typed. A cut of the part forgets its figure, unless the
-    part read it then: the total the cut left on it takes its place. The
-    save of the cable layer forgets every figure.
+    for a total typed. A cut of the part forgets its figure, unless the part
+    read it then: the total the cut left on the part takes its place, and
+    the total the part read goes to ``fiberq_before``, Cut infrastructure's
+    own too, by FiberQ ID, which QGIS's Undo of the cut brings back, so that
+    a cut made again does not take it for a total typed either. A cut
+    forgets that one as well, and keeps both the same way when the part read
+    it. The save of the cable layer forgets every figure.
     """
 
     def __init__(self, layer_id, root, original_start, crs, remainder=0.0):
@@ -290,6 +294,7 @@ class Family:
         self.left = {}
         self.before = {}
         self.retotals = {}
+        self.fiberq_before = {}
         self.typed = {}
         self.starts = {}
         self.cuts = []
@@ -552,6 +557,7 @@ class PendingCuts:
             for family in families.values():
                 family.due = True
                 family.retotals.clear()
+                family.fiberq_before.clear()
             self._start(0)
         except Exception as e:
             logger.warning(f"Cut infrastructure could not queue the cable references of a saved cut: {e}")

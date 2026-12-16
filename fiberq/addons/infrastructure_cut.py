@@ -66,19 +66,21 @@ the part reads the slack total FiberQ's slack tools wrote on it since its
 latest cut, Place slack's say
 (:func:`fiberq.core.cut_links.note_fiberq_total`): that total is not one
 typed, nor is the total such a cut leaves on the part, those metres less
-the new part's loops. Otherwise the part's slack total was typed since its
-latest cut, and the cut cannot share it out from the loops: the part that
-keeps the feature keeps it as typed, and the new part gets the loops the cut
-counts on its side. The save keeps that total as typed while the part reads
-it, and so does a later cut of the part that cannot tell its loops either.
-Validate's D4 reports the part when that total is not its loops; while a
-copy still holds the part's FiberQ ID, as in a buffered transaction group,
-rule B4 reports the copy instead and D4 leaves the part alone. The cut keeps,
-as the part's remainder, the metres of that total beyond the loops it
-counts, leaving out a loop that lies at least as near a copy as the part,
-which may be the copy's. Once FiberQ's slack tools write the part's total,
-Place slack's say, the save gives the part its loops and that remainder. A
-slack total typed on a part after the cut is kept at the save.
+the new part's loops, nor the total of FiberQ's that such a cut read, which
+QGIS's Undo of that cut brings back. Otherwise the part's slack total was
+typed since its latest cut, and the cut cannot share it out from the loops:
+the part that keeps the feature keeps it as typed, and the new part gets the
+loops the cut counts on its side. The save keeps that total as typed while
+the part reads it, and so does a later cut of the part that cannot tell its
+loops either. Validate's D4 reports the part when that total is not its
+loops; while a copy still holds the part's FiberQ ID, as in a buffered
+transaction group, rule B4 reports the copy instead and D4 leaves the part
+alone. The cut keeps, as the part's remainder, the metres of that total
+beyond the loops it counts, leaving out a loop that lies at least as near a
+copy as the part, which may be the copy's. Once FiberQ's slack tools write
+the part's total, Place slack's say, the save gives the part its loops and
+that remainder. A slack total typed on a part after the cut is kept at the
+save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -553,17 +555,21 @@ class InfrastructureCutTool(QgsMapTool):
 
     def _pass_on(self, layer, current, keep):
         """After a cut of ``current``, a part of a cable cut earlier and not saved since: the cut set the part's slack
-        total, so the one FiberQ's slack tools wrote on it (``Family.retotals``) is forgotten; unless ``current``
-        read it, when the total the cut left on ``keep``, those metres less the new part's loops, is FiberQ's in its
-        turn."""
+        total, so the one FiberQ's slack tools wrote on it (``Family.retotals``) is forgotten, and so is the total
+        of FiberQ's its latest cut read (``Family.fiberq_before``); unless ``current`` read either, when the total
+        the cut left on ``keep``, those metres less the new part's loops, is FiberQ's in its turn, and the total
+        ``current`` read, which QGIS's Undo of the cut brings back, stays FiberQ's."""
         family = self._family(layer, current)
         if family is None:
             return
         value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
-        figure = family.retotals.pop(value, None)
-        field = slack_total_field(layer) if figure is not None else ""
+        figures = [figure for figure in (family.retotals.pop(value, None), family.fiberq_before.pop(value, None))
+                   if figure is not None]
+        field = slack_total_field(layer) if figures else ""
         index = layer.fields().indexOf(field) if field else -1
-        if index >= 0 and _same_total(current.attribute(index), figure):
+        stored = current.attribute(index) if index >= 0 else None
+        if index >= 0 and any(_same_total(stored, figure) for figure in figures):
+            family.fiberq_before[value] = _number(stored)
             kept = _number(keep.attribute(index))
             if kept is not None:
                 family.retotals[value] = kept
@@ -606,8 +612,9 @@ class InfrastructureCutTool(QgsMapTool):
         slack total, still reads what its latest cut left on it
         (:meth:`_hidden`). It is False too while ``stored`` reads the total
         FiberQ's slack tools wrote on ``current`` since its latest cut, or the
-        one a cut that read it left (``Family.retotals``, :meth:`_pass_on`):
-        it is not a total typed.
+        one a cut that read it left (``Family.retotals``, :meth:`_pass_on`),
+        or the one that cut read, which QGIS's Undo of the cut brings back
+        (``Family.fiberq_before``): it is not a total typed.
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
@@ -641,7 +648,8 @@ class InfrastructureCutTool(QgsMapTool):
                 told = False
         if family is not None:
             value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
-            if value in family.retotals and _same_total(stored, family.retotals[value]):
+            figures = [totals[value] for totals in (family.retotals, family.fiberq_before) if value in totals]
+            if any(_same_total(stored, figure) for figure in figures):
                 told = False
         return keep_metres, new_metres, told, near_metres
 

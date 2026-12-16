@@ -960,6 +960,18 @@ _RETOTAL = {
     "0 m typed on the part 60 to 160, cut at 120": (
         (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("type", 100, 0.0), ("cut", 100, 120.0)),
         {90: 5.0}),
+    "Place slack on the part 60 to 160, cut at 120, QGIS's Undo of the cut, cut at 120 again": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0),
+         ("undo",), ("cut", 100, 120.0)), {90: 30.0}),
+    "Generate terminal slacks on the part 60 to 160, cut at 120, QGIS's Undo of the cut, cut at 120 again": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("generate", 100), ("cut", 100, 120.0),
+         ("undo",), ("cut", 100, 120.0)), {90: 50.0}),
+    "Place slack on the part 60 to 160, cut at 120, QGIS's Undo of the cut, cut at 100": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0),
+         ("undo",), ("cut", 100, 100.0)), {130: 37.0, 80: 0.0}),
+    "Place slack on the part 60 to 160, cut at 120 three times, QGIS's Undo after the first two": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0),
+         ("undo",), ("cut", 100, 120.0), ("undo",), ("cut", 100, 120.0)), {90: 30.0}),
 }
 
 
@@ -975,13 +987,19 @@ def test_a_slack_total_fiberq_wrote_on_a_part_is_not_taken_for_one_typed_when_th
     typed after the cut, as the save gives the part without the last cut (37 m on the part 60 to 160). Nor does a
     second cut take the total the first one left for one typed, 7 m on the part 60 to 120 with the 7 m loop at 70:
     30 m on the part 80 to 120. A total typed is still one typed, also when it reads the loops naming the part,
-    65 m, or 0 m, as FiberQ wrote before a cut since: 55 and 10 m, and 5 m. Before, the cut took FiberQ's total for
-    one typed and shared it out again: the save gave 5, 25, 5, 72, 72 and 5 m. (New API: Family.retotals, which
-    cut_links.note_fiberq_total fills. Mutants: the total FiberQ wrote not read at the cut fails those six; not
-    noted where Place slack and Generate write it, the five cases with them, and where the Undo writes it, the
-    case with the Undo; the total the cut left not FiberQ's in its turn, the second cut; any total that reads the
-    loops naming the part taken for FiberQ's, the 65 m and both 0 m typed; the total FiberQ wrote kept through a
-    cut, the 0 m typed on the part 60 to 120; and taken for one typed at the save, the case with no cut.)"""
+    65 m, or 0 m, as FiberQ wrote before a cut since: 55 and 10 m, and 5 m. QGIS's Undo of a cut that read FiberQ's
+    total brings that total back, and a cut made again does not take it for one typed either, nor does one made
+    after a second Undo: 30 m on the part 60 to 120 after Place slack, 50 m after Generate, and, with the cut made
+    at 100 instead, 37 m on the part 100 to 160 and 0 m on the part 60 to 100. Before, the cut took FiberQ's total
+    for one typed and shared it out again: the save gave 5, 25, 5, 72, 72 and 5 m, and after QGIS's Undo 5, 25,
+    12 and 5 m. (New API: Family.retotals, which cut_links.note_fiberq_total fills, and Family.fiberq_before.
+    Mutants: the total FiberQ wrote not read at the cut fails those six; not noted where Place slack and Generate
+    write it, the five cases with them, and where the Undo writes it, the case with the Undo; the total the cut
+    left not FiberQ's in its turn, the second cut; any total that reads the loops naming the part taken for
+    FiberQ's, the 65 m and both 0 m typed; the total FiberQ wrote kept through a cut, the 0 m typed on the part 60
+    to 120; and taken for one typed at the save, the case with no cut. The total a cut read not kept for after
+    QGIS's Undo, or not read at the cut made again, fails the four cases with the Undo; not kept again by the cut
+    made again, the case with two.)"""
     steps, checks = _RETOTAL[case]
     _walk(hooked, network, steps)
     totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
