@@ -3046,6 +3046,42 @@ def test_fiberq_undo_follows_the_pack_of_a_shapefile_it_names_a_feature_of_by_fi
     assert followed_now() == (0, 0, 0)
 
 
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV", "GPKG", "memory"])
+def test_fiberq_undo_removes_a_point_change_element_type_moved_out_of_a_layer_with_no_fiberq_id_column(
+        project, tmp_path, lay, monkeypatch, driver):
+    """A placement tool adds E to a point layer holding O-1 and O-2, with no FiberQ ID column and not in edit mode;
+    Change element type moves E to TB and saves the delete of E: FiberQ Undo removes E from TB. In a shapefile, a
+    GeoJSON or a CSV file that save gives up every place at E's fid or above, and it gave E's up before Change
+    element type told FiberQ Undo where E went, so FiberQ Undo refused E. A GeoPackage and a memory layer keep their
+    fids at such a save."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, "Point", saved=(("O-1", 50.0), ("O-2", 60.0)))
+    target = _tb(project)
+    _placed_as(layer, undo, "E", _shape("Point", 0.0))
+    _change_type(layer, _fid_named(layer, "E"), target, monkeypatch, undo)
+    assert not layer.isEditable() and _names(target) == ["E"], "premise: Change element type moved E to TB"
+    said = _undone(undo, layer)
+    assert said == [(True, ["Undone: Added E (Lines)"])], said
+    assert _names(target) == [] and _names(layer) == ["O-1", "O-2"], said
+
+
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV"])
+def test_fiberq_undo_refuses_the_point_placed_after_one_change_element_type_moved_and_removes_the_moved_one(
+        project, tmp_path, lay, monkeypatch, driver):
+    """A placement tool adds E and then E2 to a point layer with no FiberQ ID column; Change element type moves E to
+    TB, and the save of E's delete gives E2 E's fid. FiberQ Undo refuses E2, says why, and then removes E from TB.
+    It refused E too."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, "Point", saved=(("O-1", 50.0), ("O-2", 60.0)))
+    target = _tb(project)
+    _placed_as(layer, undo, "E", _shape("Point", 0.0))
+    _placed_as(layer, undo, "E2", _shape("Point", 10.0))
+    _change_type(layer, _fid_named(layer, "E"), target, monkeypatch, undo)
+    said = _undone(undo, layer)
+    assert said == [(False, [_RENUMBERED]), (True, ["Undone: Added E (Lines)"])], said
+    assert _names(target) == [] and _names(layer) == ["E2", "O-1", "O-2"], said
+
+
 # ---------------------------------------------------------------------------
 # the Objects tools
 # ---------------------------------------------------------------------------

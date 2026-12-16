@@ -914,12 +914,15 @@ class FiberQUndoManager:
         """FiberQ moved the feature ``source_fid`` of ``source_layer_id`` to ``target_fid`` of ``target_layer``.
 
         Change element type calls it once the copy is added and the source
-        deleted. Every operation that names the source, and carries ``uuid``
-        when one is given, names the copy from then on; the source stays among
-        its earlier places, for a user who takes the move back (_resolve). A
-        place the operation had after the source is dropped: the user took the
-        moves that made it back, since the source was there to be moved again.
-        A place recorded in another layer under the source's layer id, as before
+        deleted in its edit buffer, before the source's save, which in a
+        shapefile, a GeoJSON or a CSV file gives up every place it may give
+        another fid, the source's among them (:meth:`_fids_saved`). Every
+        operation that names the source, and carries ``uuid`` when one is
+        given, names the copy from then on; the source stays among its earlier
+        places, for a user who takes the move back (_resolve). A place the
+        operation had after the source is dropped: the user took the moves
+        that made it back, since the source was there to be moved again. A
+        place recorded in another layer under the source's layer id, as before
         a memory layer was read again with the project, is not the source
         (:func:`_same_layer`).
         """

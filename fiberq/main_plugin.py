@@ -1176,6 +1176,13 @@ class FiberQPlugin:
         else:
             removed = True
         deleted = removed
+        if removed and getattr(self, "undo_manager", None) is not None:
+            # FiberQ Undo of the element's placement follows it here: the
+            # element moved, it was not copied (core/undo_manager.py). Before
+            # the source's save: in a shapefile, a GeoJSON or a CSV file that
+            # save gives up every place it may give another fid, the moved
+            # element's among them.
+            self.undo_manager.follow(src_layer.id(), int(src_fid), dst_layer, new_f.id(), uuid=moved_uuid)
         if removed and not src_was_editing:
             # The CONSEQUENCE goes in check_commit's `what`, not in a second
             # add(). OperationErrors renders its first few distinct reasons and
@@ -1189,10 +1196,6 @@ class FiberQPlugin:
                     " both layers")):
                 forget_trusted(vouch)
                 deleted = False
-        if removed and getattr(self, "undo_manager", None) is not None:
-            # FiberQ Undo of the element's placement follows it here: the
-            # element moved, it was not copied (core/undo_manager.py).
-            self.undo_manager.follow(src_layer.id(), int(src_fid), dst_layer, new_f.id(), uuid=moved_uuid)
         if deleted and getattr(self, "relations_manager", None) is not None:
             # Its pass-through marks too, once the original is gone: an element
             # left in both layers keeps them where they are.
