@@ -70,9 +70,15 @@ the new part's loops. Otherwise the part's slack total was typed since its
 latest cut, and the cut cannot share it out from the loops: the part that
 keeps the feature keeps it as typed, and the new part gets the loops the cut
 counts on its side. The save keeps that total as typed while the part reads
-it, and so does a later cut of the part that cannot tell its loops either;
-Validate's D4 reports it when it is not the part's loops. A slack total typed
-on a part after the cut is kept at the save.
+it, and so does a later cut of the part that cannot tell its loops either.
+Validate's D4 reports the part when that total is not its loops; while a
+copy still holds the part's FiberQ ID, as in a buffered transaction group,
+rule B4 reports the copy instead and D4 leaves the part alone. The cut keeps,
+as the part's remainder, the metres of that total beyond the loops it
+counts, leaving out a loop that lies at least as near a copy as the part,
+which may be the copy's. Once FiberQ's slack tools write the part's total,
+Place slack's say, the save gives the part its loops and that remainder. A
+slack total typed on a part after the cut is kept at the save.
 
 **One edit command**, "Cut infrastructure": the feature's new shape and its
 changed values, then the new part. A refusal of any write takes the whole
@@ -507,9 +513,12 @@ class InfrastructureCutTool(QgsMapTool):
         """Give ``keep`` and ``new`` their slack totals (the module docstring), on a cable layer that keeps one:
         ``(remainder, as_typed)``. ``remainder`` is the metres of the stored total no loop accounts for, which the
         part that keeps the feature keeps, or None when there is no slack total to share; for a part of a cable cut
-        earlier whose loops cannot be told (:meth:`_loops_by_side`), what :meth:`_untold` gives. ``as_typed`` is
-        True when ``keep`` keeps the stored total as it reads, a total typed on the part since its latest cut that
-        such a cut cannot share out: ``new`` gets the metres of the loops the cut counts on its side.
+        earlier whose loops cannot be told (:meth:`_loops_by_side`), None, which keeps the part's earlier remainder,
+        when :meth:`_untold` gives None. ``as_typed`` is True when ``keep`` keeps the stored total as it reads, a
+        total typed on the part since its latest cut that such a cut cannot share out: ``new`` gets the metres of
+        the loops the cut counts on its side, and ``remainder`` is the metres of that total beyond the loops the cut
+        counts on both sides, those that lie at least as near a copy as the part left out, or 0, which the save adds
+        to the part's loops once FiberQ's slack tools wrote its total.
 
         ``shared``: another feature holds the cable's FiberQ ID, so the part
         that keeps it keeps the stored total and the new part gets 0. So it
@@ -528,12 +537,12 @@ class InfrastructureCutTool(QgsMapTool):
             if stored is not None:
                 new.setAttribute(index, self._fitted(column, 0.0))
             return None, False
-        keep_loops, new_loops, told = loops
+        keep_loops, new_loops, told, near = loops
         untold = None if told else self._untold(layer, current, stored)
         if untold is not None:
             if stored is not None or new_loops:
                 new.setAttribute(index, self._fitted(column, new_loops))
-            return untold, True
+            return max((stored or 0.0) - (keep_loops + new_loops - near), 0.0), True
         if stored is None and not new_loops:
             return (0.0 if told else None), False
         rest = (stored or 0.0) - new_loops
@@ -577,8 +586,9 @@ class InfrastructureCutTool(QgsMapTool):
         return None if any(_same_total(stored, figure) for figure in figures) else 0.0
 
     def _loops_by_side(self, project, layer, current, plan, stored=None):
-        """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part, told)``, of
-        the loops that name ``current``; None when a slack layer has no cable reference or length columns.
+        """``(metres of the loops nearer the part that keeps the feature, metres nearer the new part, told, metres
+        of those loops that lie at least as near a copy)``, of the loops that name ``current``; None when a slack
+        layer has no cable reference or length columns.
 
         For a part of a cable cut earlier and not saved since (a family of the
         plugin's queue), the loops still name the cable: those that lie
@@ -601,7 +611,7 @@ class InfrastructureCutTool(QgsMapTool):
         A loop whose length is blank counts 0; one no number reads from is
         left out, as the slack totals leave it out.
         """
-        source, parts, told, copies, near = current, None, True, [], []
+        source, parts, told, copies = current, None, True, []
         family = self._family(layer, current)
         if family is not None:
             found, held, copies = self._family_parts(layer, family)
@@ -610,11 +620,12 @@ class InfrastructureCutTool(QgsMapTool):
                 told = not self._hidden(family, held, current, stored)
             else:
                 told = False
-        keep_metres = new_metres = 0.0
+        keep_metres = new_metres = near_metres = 0.0
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
             if not length or not link_fields(slack_layer).layer_id:
                 return None
+            near = []
             for loop in self._counted_loops(slack_layer, layer, current, source, parts, copies, near):
                 value = loop.attribute(length)
                 metres = _number(value)
@@ -624,13 +635,15 @@ class InfrastructureCutTool(QgsMapTool):
                     new_metres += metres or 0.0
                 else:
                     keep_metres += metres or 0.0
-        if near:
-            told = False
+                if loop.id() in near:
+                    near_metres += metres or 0.0
+            if near:
+                told = False
         if family is not None:
             value = link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD))
             if value in family.retotals and _same_total(stored, family.retotals[value]):
                 told = False
-        return keep_metres, new_metres, told
+        return keep_metres, new_metres, told, near_metres
 
     @staticmethod
     def _counted_loops(slack_layer, layer, current, source, parts, copies=(), near=None):

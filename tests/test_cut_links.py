@@ -705,9 +705,9 @@ def _part_at(network, x):
 def _walk(plugin, network, steps):
     """``steps`` on the parts of C-1, each on the part whose span holds a map unit, then the cable layer's save:
     ("cut", x, at) cuts it at map unit ``at``, ("type", x, metres) types its slack total, ("paste", x) pastes a copy
-    of it, unsaved, ("delete", x) deletes it, unsaved, ("undo",) is QGIS's Undo, ("place", x, metres) is FiberQ's
-    Place slack at map unit ``x``, ("generate", x) its Generate terminal slacks on the part, and ("fiberq undo",) its
-    Undo. The event loop turns after each step."""
+    of it, unsaved, ("delete", x) deletes it, unsaved, ("delete copies",) deletes every copy pasted, unsaved,
+    ("undo",) is QGIS's Undo, ("place", x, metres) is FiberQ's Place slack at map unit ``x``, ("generate", x) its
+    Generate terminal slacks on the part, and ("fiberq undo",) its Undo. The event loop turns after each step."""
     tool = _tool(plugin)
     cables = network.cables
     index = cables.fields().indexOf("slack_m")
@@ -723,6 +723,10 @@ def _walk(plugin, network, steps):
         elif step[0] == "delete":
             cables.beginEditCommand("Features deleted")
             assert cables.deleteFeature(_part_at(network, step[1]).id()), step
+            cables.endEditCommand()
+        elif step[0] == "delete copies":
+            cables.beginEditCommand("Features deleted")
+            assert cables.deleteFeatures([f.id() for f in cables.getFeatures() if f["naziv"] == "pasted"]), step
             cables.endEditCommand()
         elif step[0] == "place":
             _place_slack(plugin, network, step[1], step[2], cable=_part_at(network, step[1]))
@@ -871,6 +875,57 @@ def test_a_part_cut_again_beside_a_copy_keeps_a_slack_total_typed_since_its_late
     copy = next(f.id() for f in network.cables.getFeatures() if f["naziv"] == "pasted")
     reported = sorted(fid for _rule, _layer, fid, _message in _findings(instance, "D4"))
     assert reported == sorted([_part_at(network, next(iter(checks))).id(), copy])
+
+
+#: Cases of ``_AS_TYPED`` followed by a FiberQ tool that writes the slack total of the part kept as typed, before the
+#: save: Place slack of a 7 m loop on it, Generate terminal slacks on it (a 20 m loop at each of its ends), FiberQ's
+#: Undo of the Place, or the Place and then a cut of the part at 200, or a delete of the copy. The figures are the
+#: slack totals of the parts of C-1 holding map units, as saved, the first that of the part kept as typed.
+_AS_TYPED_RETOTAL = {
+    "the part 0 to 60 pasted, 40 m typed, cut at 120, Place slack": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("paste", 30), ("type", 100, 40.0),
+         ("cut", 100, 120.0), ("place", 100, 7.0)), {90: 47.0, 140: 0.0}),
+    "the part 0 to 60 pasted, 40 m typed, cut at 120, Generate terminal slacks": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("paste", 30), ("type", 100, 40.0),
+         ("cut", 100, 120.0), ("generate", 90)), {90: 80.0, 140: 0.0}),
+    "80 m typed on the part that keeps C-1, the first part pasted, cut at 300, Place slack": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0),
+         ("place", 250, 7.0)), {200: 77.0, 350: 10.0}),
+    "80 m typed on the part that keeps C-1, the first part pasted, cut at 300, Generate terminal slacks": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0),
+         ("generate", 200)), {200: 110.0, 350: 10.0}),
+    "80 m typed on the part that keeps C-1, the first part pasted, cut at 300, Place slack, FiberQ's Undo of it": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0),
+         ("place", 250, 7.0), ("fiberq undo",)), {200: 70.0, 350: 10.0}),
+    "80 m typed on the part that keeps C-1, the first part pasted, cut at 300, Place slack, cut at 200": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0),
+         ("place", 250, 7.0), ("cut", 250, 200.0)), {250: 77.0, 180: 0.0, 350: 10.0}),
+    "80 m typed on the part that keeps C-1, the first part pasted, cut at 300, Place slack, the copy deleted": (
+        (("type", 300, 100.0), ("cut", 100, CUT), ("type", 300, 80.0), ("paste", 100), ("cut", 300, 300.0),
+         ("place", 250, 7.0), ("delete copies",)), {200: 77.0, 350: 10.0}),
+}
+
+
+@pytest.mark.parametrize("case", list(_AS_TYPED_RETOTAL))
+def test_a_slack_total_a_cut_beside_a_copy_kept_as_typed_keeps_its_typed_metres_when_fiberq_writes_the_part_s_total(
+        hooked, network, instance, case):
+    """``_AS_TYPED_RETOTAL``. The cut that keeps the part's total as typed also keeps, as the part's remainder, the
+    metres typed beyond the loops it counts, the loops that lie at least as near the copy as the part left out:
+    35 m on the part 60 to 120, beyond its 5 m loop, and 40 m on the part 160 to 300, beyond the loops of 30 and
+    10 m. Once FiberQ's tool wrote the part's total, the loops naming it, the save gives the part its loops and
+    those metres, as without the copy: 47, 80, 77, 110 and 70 m, and 77 m on the part 200 to 300 that keeps its
+    FiberQ ID. Validate's D4 reports that part, whose total is not its loops, and the copy while it is there.
+    Before, the cut kept no remainder, and the save gave the part its loops alone, 12, 45, 37, 70, 30, 37 and 37 m,
+    with D4 on the copy alone, or nothing at all once the copy was deleted. (Mutants: the loops near the copy
+    counted too, the part's earlier remainder kept in place of the cut's, or no remainder at all, as before, each
+    fails the seven.)"""
+    steps, checks = _AS_TYPED_RETOTAL[case]
+    _walk(hooked, network, steps)
+    totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
+    assert totals == pytest.approx(checks), _totals_along(network)
+    copies = [f.id() for f in network.cables.getFeatures() if f["naziv"] == "pasted"]
+    reported = sorted(fid for _rule, _layer, fid, _message in _findings(instance, "D4"))
+    assert reported == sorted([_part_at(network, next(iter(checks))).id()] + copies)
 
 
 #: A part of C-1 cut again before the save after FiberQ's slack tools wrote its slack total. 50 m are typed on the new

@@ -101,12 +101,14 @@ layers, saved once:
   layer's slack layers (:func:`~fiberq.core.cable_links.slack_layers_of`),
   and the root, and each new part cut again before the save, also the slack
   typed by hand beyond them, as the latest cut of it that could tell its
-  loops left it, or none when a later cut could not tell them and the part's
-  total read neither what its latest cut left on it, what it read before
-  that cut, nor what FiberQ's slack tools wrote on it since
-  (:func:`note_fiberq_total`, :mod:`fiberq.addons.infrastructure_cut`): that
-  total was typed since, and the cut left it on the part as typed
-  (``Family.typed``). With no slack layer there, the totals the cut set
+  loops left it. When a later cut could not tell them and the part's total
+  read neither what its latest cut left on it, what it read before that cut,
+  nor what FiberQ's slack tools wrote on it since
+  (:func:`note_fiberq_total`, :mod:`fiberq.addons.infrastructure_cut`), that
+  total was typed since: the cut left it on the part as typed
+  (``Family.typed``), and the metres of it beyond the loops the cut counted,
+  a loop that lies at least as near a copy as the part left out, as the
+  slack typed beyond them. With no slack layer there, the totals the cut set
   stay, and no layer or column is added; they stay too when one of those
   layers refused the moves. A part whose total was typed after the cut keeps
   it: one that reads neither what the cut left, unless the cut left it as
