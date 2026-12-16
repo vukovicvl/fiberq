@@ -128,6 +128,27 @@ when the root is not there. Nothing is guessed: a row, an entry or an element
 that cannot be named is left as it is, and the log says so. One log line
 gives the counts.
 
+**A line with no FiberQ ID.** The Cut gives the part that keeps the feature of
+a line with no FiberQ ID an ID of its own, in its edit. When the line was
+added in the edit session before the FiberQ ID column reached the layer's data
+source, its edit-buffer copy has no slot for the column: QGIS takes the write
+and drops it, and the part would be saved without an ID.
+:meth:`PendingCuts.late_id` then keeps the ID, with the part's shape as the
+edit buffer holds it, and once the layer's save went through (its
+``afterCommitChanges``) writes it into the layer's data source, on the one
+saved feature with no FiberQ ID that has that shape, looked for in the shape's
+bounding box. When no such feature has it, or more than one, as after QGIS's
+Undo of the cut or beside another line of that shape with no FiberQ ID, or
+when another part waiting matches the same feature, nothing is written, and
+the part is saved without an ID. In an automatic transaction group the Cut's
+write goes into the data source and is kept, and nothing waits. A discard of
+the layer's edit session, the layer's removal, the project's clear and
+:meth:`PendingCuts.detach` drop what waits. The FiberQ ID sweep's line in the
+"FiberQ UUID" log tab leaves out the parts that wait
+(:func:`given_after_save`; :mod:`fiberq.core.identity_sync`, step 6), and
+after the save a line there says how many got their ID, and another how many
+of the parts it left out are saved without one.
+
 **When the project is cleared, a layer removed, and at unload.** When the
 project is cleared (``aboutToBeCleared``, or on QGIS 3.22, which lacks it, a
 ``layersWillBeRemoved`` carrying every layer of the project), or a cable layer
@@ -144,7 +165,7 @@ a save.
 :meth:`PendingCuts.detach`, which the plugin's unload calls before it
 detaches its commit-time hooks, moves the due families with every hook still
 attached, then disconnects everything and stops the timer. Nothing is
-connected until a cut is queued.
+connected until a cut is queued or a part waits for its FiberQ ID.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -160,8 +181,8 @@ import math
 import weakref
 from collections import Counter
 
-from qgis.core import (QgsCoordinateTransform, QgsExpression, QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsProject,
-                       QgsVectorLayer)
+from qgis.core import (Qgis, QgsCoordinateTransform, QgsExpression, QgsFeatureRequest, QgsGeometry, QgsMessageLog,
+                       QgsPointXY, QgsProject, QgsVectorLayer)
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
@@ -169,6 +190,7 @@ from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
 from ..utils.commit_window import (CLOSED_TRANSACTION, buffered_save_running, commit_window, is_passthrough,
                                    plain_edit_mode, still_saving, uses_buffered_groups)
+from ..utils.compat import geometries_equal
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
@@ -177,7 +199,7 @@ from . import interchange_fields as fm
 from . import link_entries
 from .cable_links import (link_fields, link_layers, link_uuid, near_link_layers, rows_of_cable, slack_layers_of,
                           slack_total_field)
-from .identity_sync import data_source_key, holders_of
+from .identity_sync import LOG_TAG, data_source_key, holders_of, log_saved_without_id
 from .link_sync import fiberq_retotals, note_retotalled
 from .undo_manager import _STILL_SAVING_MS
 
@@ -287,13 +309,27 @@ class Family:
         return bool(value) and (value == self.root or value in self.members)
 
 
-#: The queues of cut cables of the plugin loads alive, which :func:`note_fiberq_total` tells.
+#: The queues of cut cables of the plugin loads alive, which :func:`note_fiberq_total` tells and
+#: :func:`given_after_save` asks.
 _QUEUES = weakref.WeakSet()
 
 
+class _Late:
+    """The FiberQ ID a cut gave the part that keeps the feature of a line with no FiberQ ID, which the edit buffer
+    dropped, and the part's shape as the edit buffer holds it (:meth:`PendingCuts.late_id`)."""
+
+    __slots__ = ("value", "shape", "swept")
+
+    def __init__(self, value, shape):
+        self.value = value
+        self.shape = QgsGeometry(shape)
+        #: True once the FiberQ ID sweep left the part out of its line at a save (:func:`given_after_save`).
+        self.swept = False
+
+
 class PendingCuts:
-    """The cut cables of a project waiting for their save, and the pass that moves what names them (the module
-    docstring).
+    """The cut cables of a project waiting for their save, and the pass that moves what names them; the parts of
+    cut lines waiting for the save to get their FiberQ ID (the module docstring).
 
     One instance per plugin load, made on first use by
     ``FiberQPlugin.pending_cuts()``; :meth:`detach` is safe to call twice.
@@ -306,7 +342,10 @@ class PendingCuts:
         self.plugin = plugin
         #: layer id -> {root FiberQ ID: Family}
         self._families = {}
-        #: layer id -> (layer, [(signal name, slot)]), for the cable layers with families.
+        #: layer id -> {fid: _Late}, the parts waiting for the layer's save to get their FiberQ ID.
+        self._late = {}
+        #: layer id -> (layer, [(signal name, slot)]), for the cable layers with families and the layers with
+        #: parts waiting for their FiberQ ID.
         self._layers = {}
         #: The project signals connected, as (name, slot).
         self._project_slots = []
@@ -377,6 +416,69 @@ class PendingCuts:
         if child_fid is not None:
             family.temporary.append(int(child_fid))
 
+    # --- a FiberQ ID the edit buffer dropped ----------------------------------
+
+    def late_id(self, layer, fid, value) -> bool:
+        """A cut gave the feature ``fid`` of ``layer``, the part that keeps the feature of a line with no FiberQ
+        ID, the FiberQ ID ``value``: when the edit buffer dropped it, it waits for the layer's save, with the
+        part's shape as the edit buffer holds it, and a later cut of the part takes its place (the module
+        docstring). True when it waits."""
+        index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
+        if index < 0 or not _text(value) or is_passthrough(layer):
+            return False
+        feature = layer.getFeature(fid)
+        values = feature.attributes()
+        if not feature.isValid() or (index < len(values) and not is_blank(values[index])):
+            return False
+        self._late.setdefault(layer.id(), {})[fid] = _Late(_text(value), feature.geometry())
+        self._connect(layer)
+        return True
+
+    def swept(self, layer_id, fids) -> set:
+        """The fids among ``fids`` of the layer ``layer_id`` whose FiberQ ID waits for the save (:meth:`late_id`),
+        each marked as left out of the FiberQ ID sweep's line (:func:`given_after_save`)."""
+        waiting = self._late.get(layer_id, {})
+        found = {fid for fid in fids if fid in waiting}
+        for fid in found:
+            waiting[fid].swept = True
+        return found
+
+    def _give_late(self, layer_id):
+        """Write the FiberQ ID of each part of the saved layer ``layer_id`` that waits for it into the layer's data
+        source, on the one saved feature with no FiberQ ID that has the part's shape; say in the "FiberQ UUID" log
+        tab how many got theirs, and how many of the parts the FiberQ ID sweep left out of its line are saved
+        without one (the module docstring)."""
+        waiting = self._late.pop(layer_id, None)
+        if not waiting:
+            return
+        name = layer_id
+        try:
+            layer = self._layer(layer_id)
+            if layer is None:
+                return
+            name = layer.name()
+            provider = layer.dataProvider()
+            index = provider.fields().indexOf(FIBERQ_UUID_FIELD)
+            found = {fid: _blank_with_shape(provider, index, late.shape) if index >= 0 else []
+                     for fid, late in waiting.items()}
+            claims = Counter(hits[0] for hits in found.values() if len(hits) == 1)
+            given = {fid: hits[0] for fid, hits in found.items() if len(hits) == 1 and claims[hits[0]] == 1}
+            changes = {saved: {index: waiting[fid].value} for fid, saved in given.items()}
+            if changes and not provider.changeAttributeValues(changes):
+                logger.warning(f"{name}: the data source refused the FiberQ ID of {len(changes)} cut line(s) after "
+                               f"the save, so they are saved without one")
+                given = {}
+            if given:
+                QgsMessageLog.logMessage(
+                    f"{name}: gave {len(given)} feature(s) their own FiberQ ID after the save (the part a cut kept of "
+                    f"a line added before the FiberQ ID column existed).", LOG_TAG, Qgis.MessageLevel.Info)
+            unsaid = sum(1 for fid, late in waiting.items() if late.swept and fid not in given)
+            if unsaid:
+                log_saved_without_id(name, unsaid)
+        except Exception as e:
+            logger.warning(f"{name}: Cut infrastructure could not give {len(waiting)} cut line(s) the FiberQ ID of "
+                           f"the cut after the save, so they are saved without one: {e}")
+
     def _take(self, layer_id, family):
         """``family`` off the list: once its pass starts, or when it is dropped."""
         families = self._families.get(layer_id, {})
@@ -388,7 +490,8 @@ class PendingCuts:
     # --- the connections, made on demand ------------------------------------
 
     def _connect(self, layer):
-        """Connect ``layer``'s save and discard, and the project's clear and layer removal, once each."""
+        """Connect ``layer``'s save and discard, and the project's clear and layer removal, once each: for a cable
+        layer with families, or a layer with a part waiting for its FiberQ ID."""
         layer_id = layer.id()
         if layer_id not in self._layers:
             slots = []
@@ -418,10 +521,12 @@ class PendingCuts:
                 logger.warning(f"Cut infrastructure was not connected to {name} of layer {layer_id}: {e}")
 
     def _tidy(self):
-        """Disconnect each layer with no family left, and the project once no family is left at all."""
-        for layer_id in [layer_id for layer_id in self._layers if layer_id not in self._families]:
+        """Disconnect each layer with no family and no part waiting for its FiberQ ID left, and the project once
+        neither is left at all."""
+        for layer_id in [layer_id for layer_id in self._layers
+                         if layer_id not in self._families and layer_id not in self._late]:
             self._disconnect(layer_id)
-        if self._families or not self._project_slots:
+        if self._families or self._late or not self._project_slots:
             return
         connected, self._project_slots = self._project_slots, []
         for name, slot in connected:
@@ -433,11 +538,14 @@ class PendingCuts:
     # --- the slots --------------------------------------------------------
 
     def _committed(self, layer_id, *_signal_extras):
-        """``afterCommitChanges`` of a cable layer with families: they are due, and forget the slack totals FiberQ's
+        """``afterCommitChanges`` of a cable layer with families, or of a layer with parts waiting for their FiberQ
+        ID: those parts get it (:meth:`_give_late`); the families are due, and forget the slack totals FiberQ's
         slack tools wrote, which the save kept; the job runs once the event loop turns."""
+        self._give_late(layer_id)
         try:
             families = self._families.get(layer_id)
             if not families:
+                self._tidy()
                 return
             for family in families.values():
                 family.due = True
@@ -447,17 +555,20 @@ class PendingCuts:
             logger.warning(f"Cut infrastructure could not queue the cable references of a saved cut: {e}")
 
     def _rolled_back(self, layer_id, *_signal_extras):
-        """``afterRollBack``: the cuts not saved yet were discarded with the rest of the session."""
+        """``afterRollBack``: the cuts not saved yet were discarded with the rest of the session, the parts waiting
+        for their FiberQ ID with them."""
         try:
             for family in [family for family in self._families.get(layer_id, {}).values() if not family.due]:
                 self._take(layer_id, family)
+            self._late.pop(layer_id, None)
             self._tidy()
         except Exception as e:
             logger.warning(f"Cut infrastructure could not forget a discarded cut: {e}")
 
     def _layers_will_be_removed(self, payload):
         """``layersWillBeRemoved`` carries layer ids, or layers: a removed cable layer's due families move their
-        rows now (the module docstring), and its families go."""
+        rows now (the module docstring), and its families go, as do a removed layer's parts waiting for their
+        FiberQ ID."""
         try:
             removed = set()
             for item in payload or []:
@@ -466,6 +577,8 @@ class PendingCuts:
             clearing = not hasattr(self.project, "aboutToBeCleared") and removed >= set(self.project.mapLayers())
             for layer_id in [layer_id for layer_id in self._families if layer_id in removed]:
                 self._flush(layer_id, clearing)
+            for layer_id in removed:
+                self._late.pop(layer_id, None)
             self._tidy()
         except Exception as e:
             logger.warning(f"Cut infrastructure could not move the cable references of a removed layer's cuts: {e}")
@@ -594,8 +707,8 @@ class PendingCuts:
                                f"cut cable {family.root} could follow its parts; they still name the part that kept it")
 
     def detach(self):
-        """Move the due families (unless a save still writes), then disconnect everything and stop the timer. Safe
-        to call twice."""
+        """Move the due families (unless a save still writes), drop the parts waiting for their FiberQ ID, then
+        disconnect everything and stop the timer. Safe to call twice."""
         try:
             ready = []
             for layer_id in list(self._families):
@@ -619,6 +732,7 @@ class PendingCuts:
             logger.warning(f"Cut infrastructure could not move the cable references of a saved cut at unload: {e}")
         finally:
             self._families.clear()
+            self._late.clear()
             _QUEUES.discard(self)
             timer, self._timer = self._timer, None
             if timer is not None:
@@ -628,6 +742,31 @@ class PendingCuts:
                 except (RuntimeError, TypeError) as e:
                     logger.warning(f"Cut infrastructure's timer was not connected: {e}")
             self._tidy()
+
+
+def given_after_save(layer, fids) -> set:
+    """The fids among ``fids``, new features of ``layer`` whose edit-buffer copies have no slot for the FiberQ ID
+    column, whose FiberQ ID a cut gave and a queue of cut cables writes after the save
+    (:meth:`PendingCuts.late_id`): the FiberQ ID sweep leaves them out of its line, and the write after the save
+    says what became of them (the module docstring)."""
+    found = set()
+    for queue in list(_QUEUES):
+        found |= queue.swept(layer.id(), fids)
+    return found
+
+
+def _blank_with_shape(provider, index, shape) -> list:
+    """The ids of the features ``provider`` holds with no value in its column ``index`` whose shape is ``shape``,
+    vertex for vertex, read in the shape's bounding box."""
+    box = shape.boundingBox()
+    box.grow(max(box.width(), box.height()) / 100.0)
+    request = QgsFeatureRequest().setFilterRect(box).setSubsetOfAttributes([index])
+    found = []
+    for feature in provider.getFeatures(request):
+        values = feature.attributes()
+        if (index >= len(values) or is_blank(values[index])) and geometries_equal(feature.geometry(), shape):
+            found.append(feature.id())
+    return found
 
 
 def note_fiberq_total(cable_layer, fid, value, field) -> None:

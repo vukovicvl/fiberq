@@ -613,6 +613,9 @@ CRITICAL = {
         "_move_entries",
         "_plan_totals",
         "_counted",
+        # v1.8.0, unclaimed: the write, once the layer is saved, of the FiberQ ID a cut gave the part that keeps
+        # the feature of a line added before its layer's data source got the column, into that data source.
+        "PendingCuts._give_late",
     }),
 }
 
@@ -1097,8 +1100,12 @@ def test_d_package_wide_silence_does_not_grow():
 #: (_counted_up). No R-row moved. Then one, unclaimed (v1.8.0), in
 #: core/export_manager.py: the commit of every layer Save all or
 #: export_planned_layers may move, taken out of their loops so that it runs
-#: before the first move (_saved_first). No R-row moved.
-HARDENED_FUNCTIONS = 300
+#: before the first move (_saved_first). No R-row moved. Then one, unclaimed
+#: (v1.8.0), in core/cut_links.py: the write, once the layer is saved, of the
+#: FiberQ ID a cut gave the part that keeps the feature of a line added before
+#: its layer's data source got the column, which the edit buffer dropped
+#: (PendingCuts._give_late). No R-row moved.
+HARDENED_FUNCTIONS = 301
 HARDENED_FILES = 32
 
 

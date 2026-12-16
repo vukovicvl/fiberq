@@ -591,6 +591,75 @@ def test_a_line_whose_values_do_not_line_up_with_the_columns_is_cut_only_once_sa
                   if f["naziv"] == "N") == [("kept", 8.0), ("kept", 12.0)]
 
 
+class _Queuing:
+    """What the tool reads of the plugin for a cut of a line with no FiberQ ID: its queue of cut cables; no FiberQ
+    ID sweep and no FiberQ Undo."""
+
+    def __init__(self, project):
+        from fiberq.core.cut_links import PendingCuts
+        self.queue = PendingCuts(project)
+        self.undo_manager = None
+
+    def pending_cuts(self):
+        return self.queue
+
+    def identity_sweep(self):
+        return None
+
+
+def test_a_saved_line_with_no_fiberq_id_takes_the_cut_s_id_in_its_edit_and_nothing_waits(instance, qgis_canvas):
+    """R, saved before FiberQ added the FiberQ ID column to the data source of Lines, holds no FiberQ ID; cut, the
+    part that keeps it takes the cut's ID in the edit buffer, and nothing waits for the save: the queue connects
+    nothing. Guard (mutant: an ID that went into the edit buffer waits too)."""
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+    plugin = _Queuing(instance)
+    tool = InfrastructureCutTool(_Iface(qgis_canvas), plugin)
+    layer, _line = _added_before_a_column(instance, "Lines", "field=naziv:string", {"naziv": "N"})
+    assert ensure_uuid_field(layer), "premise: the column was added"
+    saved = next(f for f in layer.getFeatures() if f.id() >= 0)
+    assert is_blank(saved["fiberq_uuid"]), "premise: R has no FiberQ ID"
+    tool._map_tol = lambda: 1.0
+    assert tool._split_feature_at_point(layer, saved, QgsPointXY(12.0, 50.0)), tool.iface.bar.messages[-1:]
+    assert not is_blank(layer.getFeature(saved.id())["fiberq_uuid"]), "the part that keeps R has no FiberQ ID"
+    queue = plugin.queue
+    assert (getattr(queue, "_late", {}), queue._layers, queue._project_slots) == ({}, {}, [])
+
+
+@pytest.mark.parametrize("then", ["remove", "clear", "roll back", "unload"])
+def test_the_id_a_cut_gave_a_line_added_before_the_column_waits_only_while_its_edits_can_be_saved(
+        instance, qgis_canvas, then):
+    """N is added to Lines before FiberQ adds the FiberQ ID column to its data source, and cut: the FiberQ ID the
+    cut gave the part that keeps the feature waits for the save, Lines and the project connected. Removing Lines,
+    clearing the project, rolling Lines' edits back (editing kept) or unloading FiberQ drops it and disconnects
+    everything; after the roll-back a new line of the part's shape is saved with no FiberQ ID. New API (mutants:
+    each of the four keeps the ID waiting)."""
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+    plugin = _Queuing(instance)
+    tool = InfrastructureCutTool(_Iface(qgis_canvas), plugin)
+    layer, line = _added_before_a_column(instance, "Lines", "field=naziv:string", {"naziv": "N"})
+    assert ensure_uuid_field(layer), "premise: the column was added"
+    assert _cut_at_12(tool, layer, line.id()), tool.iface.bar.messages[-1:]
+    queue = plugin.queue
+    assert is_blank(layer.getFeature(line.id())["fiberq_uuid"]), "premise: the edit buffer dropped the cut's ID"
+    assert (list(queue._late), list(queue._layers), bool(queue._project_slots)) == ([layer.id()], [layer.id()], True)
+    if then == "remove":
+        instance.removeMapLayer(layer.id())
+    elif then == "clear":
+        instance.clear()
+    elif then == "roll back":
+        assert layer.rollBack(False)
+    else:
+        queue.detach()
+    assert (queue._late, queue._layers, queue._project_slots) == ({}, {}, []), then
+    if then == "roll back":
+        assert layer.addFeature(_feature(layer, QgsGeometry.fromWkt("LineString (0 0, 10 0, 12 0)"), naziv="N2"))
+        assert layer.commitChanges(), layer.commitErrors()
+        assert sorted((f["naziv"], is_blank(f["fiberq_uuid"])) for f in layer.getFeatures() if f["naziv"]) == [
+            ("N2", True)], "the roll-back kept the cut's ID waiting"
+
+
 # ---------------------------------------------------------------------------
 # An automatic transaction group: QGIS's Undo, Redo and Undo of a cut
 # ---------------------------------------------------------------------------
@@ -1009,6 +1078,264 @@ def test_every_mode_saves_a_cut_keeps_a_cable_whose_new_part_is_refused_and_answ
     taken_back = result["undo_taken_back"]
     assert (taken_back["cut"], taken_back["undone"], taken_back["saved"]) == (True, True, True), output
     assert taken_back["disk"] == [[1, "C-1", "u-c1"]], output
+
+
+#: The cases of LATE_DRIVER, "<memory|gpkg>-<cables|lines>-<what is done>": N, added before the layer's data source
+#: got the FiberQ ID column, then cut 12 m along its 20 (cut), and the part that kept the feature cut again 5 m along
+#: (recut), the cut taken back with QGIS's Undo (undocut), not cut (nocut), cut beside D, another such line of the
+#: shape of the part the cut keeps (dup), cut after M, a copy of N cut the same, and the part that kept N deleted
+#: (twins), or cut, the edits rolled back (editing kept) and a new line of that shape added (rollback). A memory
+#: layer is in no transaction group.
+LATE_CASES = {
+    "plain": ["memory-cables-cut", "gpkg-cables-cut", "memory-lines-cut", "gpkg-lines-cut", "memory-cables-recut",
+              "gpkg-lines-recut", "memory-cables-nocut", "memory-cables-undocut", "gpkg-cables-undocut",
+              "memory-cables-dup", "gpkg-cables-dup", "memory-cables-twins", "memory-lines-rollback",
+              "gpkg-lines-rollback"],
+    "auto": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut"],
+    "buffered": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-undocut",
+                 "gpkg-cables-dup", "memory-lines-rollback", "gpkg-lines-rollback"],
+}
+
+LATE_DRIVER = r'''
+import json
+import os
+import sys
+
+REPO = @@REPO@@
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+MODE = @@MODE@@
+CASES = @@CASES@@
+
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature,
+                       QgsGeometry, QgsMessageLog, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from qgis.PyQt.QtWidgets import QMessageBox
+
+for _kind in ("critical", "warning", "information", "question"):
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+
+from support.fake_iface import FakeIface
+import fiberq.addons.infrastructure_cut as cut_module
+from fiberq.main_plugin import FiberQPlugin
+from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+
+project = QgsProject.instance()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+if MODE == "auto":
+    if hasattr(project, "setTransactionMode"):
+        project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+elif MODE == "buffered":
+    project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
+
+FiberQPlugin._run_schema_migrations = lambda self: None
+plugin = FiberQPlugin(FakeIface())
+plugin.initGui()
+tool = cut_module.InfrastructureCutTool(plugin.iface, plugin)
+tool._map_tol = lambda: 1.0
+
+# The FiberQ ID each cut gives the part that keeps the feature of a line with none.
+GIVEN = []
+_fresh = cut_module.fresh_uuid
+
+
+def fresh():
+    GIVEN.append(_fresh())
+    return GIVEN[-1]
+
+
+cut_module.fresh_uuid = fresh
+SAID = []
+PROBE = "FiberQ test: can the message log be watched here?"
+
+
+def listen():
+    # The lines of the "FiberQ UUID" log tab, on the first signal that delivers a line logged here: QGIS 4.0 and
+    # 4.2 deliver one on messageReceivedWithFormat alone, 3.22 to 3.44 on the three-argument messageReceived (the
+    # qgis_log fixture of tests/test_feature_links.py).
+    log = QgsApplication.messageLog()
+    signals = [log.messageReceivedWithFormat] if hasattr(log, "messageReceivedWithFormat") else []
+    try:
+        signals.append(log.messageReceived[str, str, Qgis.MessageLevel])
+    except (AttributeError, KeyError):
+        pass
+    for signal in signals:
+        heard = []
+
+        def probe(message, tag, level, *_format):
+            heard.append(message)
+
+        signal.connect(probe)
+        QgsMessageLog.logMessage(PROBE, "FiberQ tests", Qgis.MessageLevel.Info)
+        signal.disconnect(probe)
+        if PROBE in heard:
+            signal.connect(lambda message, tag, level, *_format: SAID.append(message)
+                           if "FiberQ ID column existed" in message else None)
+            return True
+    return False
+
+
+assert listen(), "no signal delivered a line logged through QgsMessageLog.logMessage"
+FIELDS = {"cables": ("Underground cables", @@CABLE_FIELDS@@), "lines": ("Lines", "field=naziv:string")}
+
+
+def layer_of(folder, kind, which):
+    name, fields = FIELDS[which]
+    mem = QgsVectorLayer("LineString?crs=EPSG:3857&" + fields, name, "memory")
+    saved = QgsFeature(mem.fields())
+    saved.setGeometry(QgsGeometry.fromWkt("LineString (0 50, 20 50)"))
+    saved.setAttribute("naziv", "R")
+    assert mem.dataProvider().addFeatures([saved])[0]
+    if kind == "memory":
+        return mem
+    path = os.path.join(folder, "lines.gpkg")
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "lines"
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.WriterError.NoError, error
+    layer = QgsVectorLayer(path + "|layername=lines", name, "ogr")
+    assert layer.isValid()
+    return layer
+
+
+def add(layer, name, wkt):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(wkt))
+    feature.setAttribute("naziv", name)
+    assert layer.addFeature(feature)
+    return feature
+
+
+def lines(layer, given):
+    # Each line but R: [name, length, its FiberQ ID: "given" (the cut's), "blank" or "own"].
+    found = []
+    for feature in layer.getFeatures():
+        if feature["naziv"] != "R":
+            value = feature["fiberq_uuid"]
+            held = "blank" if is_blank(value) else ("given" if str(value) == given else "own")
+            found.append([str(feature["naziv"]), round(feature.geometry().length(), 3), held])
+    return sorted(found)
+
+
+RESULTS = {}
+for case in CASES:
+    kind, which, action = case.split("-")
+    folder = os.path.join(os.getcwd(), case)
+    os.makedirs(folder)
+    layer = layer_of(folder, kind, which)
+    project.addMapLayer(layer)
+    assert layer.startEditing()
+    line = add(layer, "N", "LineString (0 0, 10 0, 20 0)")
+    if action == "dup":
+        add(layer, "D", "LineString (0 0, 10 0, 12 0)")
+    elif action == "twins":
+        twin = add(layer, "M", "LineString (0 0, 10 0, 20 0)")
+    assert ensure_uuid_field(layer) and layer.fields().indexOf("fiberq_uuid") >= 0, "premise: the column was added"
+    cut, given = None, None
+    if action == "twins":
+        assert tool._split_feature_at_point(layer, layer.getFeature(twin.id()), QgsPointXY(12.0, 0.0))
+    if action != "nocut":
+        cut = tool._split_feature_at_point(layer, layer.getFeature(line.id()), QgsPointXY(12.0, 0.0))
+        given = GIVEN[-1]
+    if action == "recut":
+        cut = tool._split_feature_at_point(layer, layer.getFeature(line.id()), QgsPointXY(5.0, 0.0))
+        given = GIVEN[-1]
+    elif action == "twins":
+        assert layer.deleteFeature(line.id())
+    elif action == "undocut":
+        layer.undoStack().undo()
+    elif action == "rollback":
+        assert layer.rollBack(False)
+        add(layer, "N2", "LineString (0 0, 10 0, 12 0)")
+    before = len(SAID)
+    saved = layer.commitChanges()
+    pending = plugin.pending_cuts()
+    seen = {"cut": cut, "saved": saved, "errors": list(layer.commitErrors()), "said": SAID[before:],
+            "lines": lines(layer, given), "held": [bool(getattr(pending, "_late", None)), bool(pending._layers),
+                                                    bool(pending._project_slots)]}
+    if kind == "gpkg":
+        seen["disk"] = lines(QgsVectorLayer(layer.source(), "disk", "ogr"), given)
+    RESULTS[case] = seen
+    project.removeMapLayer(layer.id())
+print("RESULT " + json.dumps(RESULTS), flush=True)
+plugin.unload()
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _late_in_mode(tmp_path, mode):
+    """Run LATE_CASES[mode] in one child process in the transaction mode ``mode``, with the plugin started as QGIS
+    starts it: ``({case: what it saw}, the child's output)``."""
+    if mode == "buffered" and not hasattr(QgsProject(), "setTransactionMode"):
+        pytest.skip("buffered transaction groups arrived in QGIS 3.26")
+    script = tmp_path / "late_id.py"
+    script.write_text(LATE_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@MODE@@", repr(mode))
+                      .replace("@@CASES@@", repr(LATE_CASES[mode])).replace("@@CABLE_FIELDS@@", repr(
+                          CABLE_FIELDS.replace("&field=fiberq_uuid:string", ""))), encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "the child exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    return result, output
+
+
+_WITHOUT = ("{layer}: {count} feature(s) added before the FiberQ ID column existed are saved without one; they get it"
+            " when the project is next opened.")
+_GAVE = ("{layer}: gave 1 feature(s) their own FiberQ ID after the save (the part a cut kept of a line added before"
+         " the FiberQ ID column existed).")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part_that_keeps_it(tmp_path, mode):
+    """N is added to a cable layer, or to Lines, in memory or in a GeoPackage, in an edit session before FiberQ adds
+    the FiberQ ID column to the layer's data source (``ensure_uuid_field``), and cut 12 m along its 20
+    (LATE_CASES). The part that keeps the feature gets the FiberQ ID the cut gave it, on disk too, and the new part
+    its own; cut again, it gets the ID of its latest cut. The edit buffer dropped the cut's write, and the save left
+    the part with none (the 12 m part blank); on a cable layer with ordinary edit buffers the FiberQ ID sweep said in
+    the "FiberQ UUID" log tab that it was saved without one, where a line now says that it got its ID after the
+    save. A GeoPackage in an automatic transaction group takes the cut's write at once. Nothing is written when the cut
+    was taken back with QGIS's Undo, when another line of the part's shape has no FiberQ ID either, when the part
+    another cut kept of a copy of the line has its shape while the part this cut kept was deleted, or when the edits
+    were rolled back and a new line of that shape added; the log's counts of lines saved without one stay true then.
+    The queue lets go of every layer and of the project. Guards: the cases of the cut taken back, of D, of M and of
+    the roll-back pass on the commit before (mutants: the part's shape not compared, one of several such lines
+    written, a line two parts waiting match written, a roll-back that keeps the ID waiting, the parts the sweep left
+    out not said); so do the GeoPackage in an automatic transaction group and the line not cut."""
+    result, output = _late_in_mode(tmp_path, mode)
+    for case, seen in sorted(result.items()):
+        kind, which, action = case.split("-")
+        layer = "Lines" if which == "lines" else "Underground cables"
+        where = "%s in %s mode: %s\n%s" % (case, mode, seen, output)
+        assert (seen["saved"], seen["cut"]) == (True, None if action == "nocut" else True), where
+        swept = mode == "plain" and which == "cables"
+        if action in ("cut", "recut"):
+            parts = [["N", 8.0, "own"], ["N", 12.0, "given"]] if action == "cut" else [
+                ["N", 5.0, "own"], ["N", 7.0, "given"], ["N", 8.0, "own"]]
+            assert seen["lines"] == parts, where
+            waited = not (mode == "auto" and kind == "gpkg")
+            assert seen["said"] == ([_GAVE.format(layer=layer)] if waited else []), where
+        elif action in ("nocut", "undocut"):
+            assert seen["lines"] == [["N", 20.0, "blank"]], where
+            assert seen["said"] == ([_WITHOUT.format(layer=layer, count=1)] if swept else []), where
+        elif action == "twins":
+            assert seen["lines"] == [["M", 8.0, "own"], ["M", 12.0, "blank"], ["N", 8.0, "own"]], where
+            assert seen["said"] == [_WITHOUT.format(layer=layer, count=1)], where
+        elif action == "dup":
+            assert seen["lines"] == [["D", 12.0, "blank"], ["N", 8.0, "own"], ["N", 12.0, "blank"]], where
+            counts = [int(said.split(": ")[1].split(" ")[0]) for said in seen["said"]]
+            assert sum(counts) == (2 if swept else 0), where
+            assert seen["said"] == [_WITHOUT.format(layer=layer, count=count) for count in counts], where
+        else:
+            assert seen["lines"] == [["N2", 12.0, "blank"]] and seen["said"] == [], where
+        assert seen.get("disk", seen["lines"]) == seen["lines"], where
+        assert seen["held"] == [False, False, False], where
 
 
 # ---------------------------------------------------------------------------

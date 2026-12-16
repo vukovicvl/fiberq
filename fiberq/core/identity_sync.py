@@ -58,7 +58,11 @@ each layer, in this order:
    and the layer's line in the "FiberQ UUID" log tab says how many. A new
    feature whose edit-buffer copy has no slot for the column, because the column
    reached the data source during the session, is saved without one, and
-   another line there says so: the project-open backfill gives it one.
+   another line there says so (:func:`log_saved_without_id`): the project-open
+   backfill gives it one. That line leaves out such a feature when a Cut
+   infrastructure cut gave it an ID that the plugin's queue of cut cables
+   writes after the save, which says then what became of it
+   (:func:`fiberq.core.cut_links.given_after_save`).
 
 **Who is the original.** A saved feature is named the original of the ID it
 holds, against any new feature but two: a new feature brought back (step 4) is
@@ -181,6 +185,14 @@ def _seniority(fid):
     Only an order: no rule of the sweep decides by it.
     """
     return (0, fid) if fid >= 0 else (1, -fid)
+
+
+def log_saved_without_id(layer_name, count):
+    """Say in the "FiberQ UUID" log tab that ``count`` new features of the layer ``layer_name`` are saved without a
+    FiberQ ID, their edit-buffer copies having no slot for the column (step 6 of the module docstring)."""
+    QgsMessageLog.logMessage(
+        f"{layer_name}: {count} feature(s) added before the FiberQ ID column existed are saved without one; they get "
+        f"it when the project is next opened.", LOG_TAG, Qgis.MessageLevel.Info)
 
 
 def _no_slot(feature, index):
@@ -797,9 +809,12 @@ class IdentitySync:
             # nothing, and its fid may come back on the next new feature.
             self._settle(layer, {fid for fid in adds if fid in values})
         if short:
-            QgsMessageLog.logMessage(
-                f"{layer.name()}: {len(short)} feature(s) added before the FiberQ ID column existed are saved "
-                f"without one; they get it when the project is next opened.", LOG_TAG, Qgis.MessageLevel.Info)
+            # The part a cut kept of such a line gets the ID the cut gave it after the save, and the Cut's queue
+            # says then what became of it. Imported here: cut_links imports this module.
+            from .cut_links import given_after_save
+            short = short - given_after_save(layer, short)
+        if short:
+            log_saved_without_id(layer.name(), len(short))
         if written:
             QgsMessageLog.logMessage(
                 f"{layer.name()}: gave {written} feature(s) their own FiberQ ID (copies or split parts of "
