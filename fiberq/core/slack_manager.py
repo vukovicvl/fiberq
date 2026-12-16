@@ -698,13 +698,14 @@ class SlackManager:
         f = self._terminal_slack(vl, cable_layer, cable_f, side, point,
                                  layer_id_field, fid_field, tool_class, errors, index)
 
+        was_editing = vl.isEditable()
         vl.startEditing()
         if not vl.addFeature(f):
             errors.add(vl.name(), QCoreApplication.translate(
                 'FiberQSlack', "the slack point was rejected by the layer"))
             return False
         # WP5-FU-11: f comes back carrying the fid it was saved under.
-        if not commit_and_take_ids(vl, [f], errors):
+        if not commit_and_take_ids(vl, [f], errors, opened=not was_editing):
             return False
 
         self._record_slack_undo(vl, f, errors)

@@ -320,7 +320,7 @@ def check_commit(layer, errors, what=None) -> bool:
     return False
 
 
-def commit_and_take_ids(layer, features, errors, what=None) -> bool:
+def commit_and_take_ids(layer, features, errors, what=None, opened=False) -> bool:
     """:func:`check_commit`, after which each of ``features`` carries the fid it was saved under.
 
     WP5-FU-11. ``addFeature`` gives a feature the id it has in the edit
@@ -357,6 +357,19 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     listed for it only when the feature read back at that fid agrees with it
     the same way; otherwise it keeps its temporary id, and the undo record
     looks it up by its shape.
+
+    A save the user made with Save Layer Edits, which keeps the layer in edit
+    mode, leaves the records of the features it deleted in a shapefile, and
+    QGIS packs the file once editing stops (measured on 3.40 and 4.4; QGIS
+    3.22 packs it at that save): a commit here that ends such a session
+    packs the file after it listed its adds, so the fids listed are the ones
+    before the pack. So when ``opened`` is False, a session the caller did
+    not open itself, a feature takes the fid listed for it in a shapefile
+    only when the feature read back at that fid has its geometry, once both
+    are made multi and 2D (:func:`_same_saved`); otherwise it keeps its
+    temporary id, and the undo record looks it up by its shape. A session
+    the caller opened itself (``opened`` True) held no earlier save, so
+    nothing waits to be packed, and nothing is read back.
     """
     try:
         buffer = layer.editBuffer()
@@ -379,8 +392,9 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     finally:
         signal.disconnect(took)
     if committed and not packed:
-        stored = _read_back(layer, saved, what) if keeps_file_ids(layer) else None
-        _take_saved_ids(features, pending, saved, stored)
+        waits = packs_on_save(layer) and not opened
+        stored = _read_back(layer, saved, what) if waits or keeps_file_ids(layer) else None
+        _take_saved_ids(features, pending, saved, stored, loose=waits)
     return committed
 
 
@@ -426,9 +440,10 @@ def _read_back(layer, saved, what):
         return {}
 
 
-def _take_saved_ids(features, pending, saved, stored=None) -> None:
+def _take_saved_ids(features, pending, saved, stored=None, loose=False) -> None:
     """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``; when ``stored``
-    holds the features read back at those fids, only where the one read back agrees with it too."""
+    holds the features read back at those fids, only where the one read back agrees with it too: with ``loose``,
+    a shapefile's, by :func:`_same_saved`."""
     if len(saved) != len(pending):
         # In an automatic transaction group nothing is listed, and each
         # feature already carries its saved fid: nothing to say then.
@@ -441,9 +456,25 @@ def _take_saved_ids(features, pending, saved, stored=None) -> None:
         row = by_temporary_id.get(feature.id())
         if row is None or not _same_feature(feature, row):
             continue
-        if stored is not None and (row.id() not in stored or not _same_feature(feature, stored[row.id()])):
+        same = _same_saved if loose else _same_feature
+        if stored is not None and (row.id() not in stored or not same(feature, stored[row.id()])):
             continue
         feature.setId(row.id())
+
+
+def _same_saved(feature, row) -> bool:
+    """True when ``row``, read back from a shapefile at the fid the commit listed for ``feature``, has its geometry
+    once both are made multi and 2D: a shapefile reads a line back as a multi line, and one with z values stores a
+    2D add with z 0 (z and m values are dropped)."""
+    from qgis.core import QgsGeometry
+    from .compat import geometries_equal
+    mine, theirs = QgsGeometry(feature.geometry()), QgsGeometry(row.geometry())
+    for geometry in (mine, theirs):
+        geometry.convertToMultiType()
+        if not geometry.isEmpty():
+            geometry.get().dropZValue()
+            geometry.get().dropMValue()
+    return geometries_equal(mine, theirs)
 
 
 def _same_feature(feature, row) -> bool:
@@ -633,7 +664,7 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
         return False
     if was_editing and not save_open_session:
         return True
-    return commit_and_take_ids(layer, features, errors, what)
+    return commit_and_take_ids(layer, features, errors, what, opened=not was_editing)
 
 
 __all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',

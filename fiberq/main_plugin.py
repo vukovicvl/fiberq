@@ -1146,7 +1146,7 @@ class FiberQPlugin:
 
         # A commit this call makes gives the copy its saved fid, which FiberQ
         # Undo follows the element to below.
-        if not dst_was_editing and not commit_and_take_ids(dst_layer, [new_f], errors):
+        if not dst_was_editing and not commit_and_take_ids(dst_layer, [new_f], errors, opened=True):
             forget_trusted(vouch)
             errors.report()
             raise RuntimeError("Failed to commit changes to target layer.")

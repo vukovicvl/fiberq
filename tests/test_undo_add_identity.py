@@ -32,7 +32,10 @@ makes a later command where it was.
 
 A save that deletes features packs a shapefile, after the commit listed the fids of its adds, and the pack gives
 every later feature another fid: an add saved with such a delete is looked up by its shape, as before the commit
-said the fids (``utils.errors.packs_on_save``).
+said the fids (``utils.errors.packs_on_save``). A save with Save Layer Edits, which keeps the layer in edit mode,
+leaves the records of the features it deleted in the file on QGIS 3.40 and 4.4, and QGIS packs it once editing stops:
+an add a placement tool saves with that session takes the fid listed for it only where the feature read back there
+has its geometry, and is looked up by its shape otherwise.
 
 A later save gives fids to other features too: one that deletes features numbers a shapefile, a GeoJSON file and a
 CSV file again from the first deleted feature on, and a FlatGeobuf file is written again in the order of its spatial
@@ -2095,15 +2098,15 @@ _GONE = ("FiberQ cannot tell which feature in Lines it recorded, so nothing was 
 
 
 def _shape(geometry, y, x=0.0):
-    """A line from (x, y) to (x + 20, y), or a point at (x + 10, y)."""
-    if geometry == "Point":
+    """A line from (x, y) to (x + 20, y), or a point at (x + 10, y), in 2D."""
+    if geometry.startswith("Point"):
         return "Point (%g %g)" % (x + 10.0, y)
     return "LineString (%g %g, %g %g, %g %g)" % (x, y, x + 10.0, y, x + 20.0, y)
 
 
 def _lines(project, tmp_path, driver, geometry="LineString", saved=(("Old", 50.0),)):
     """The layer Lines of ``geometry`` in a file the OGR ``driver`` writes, or in memory, holding ``saved``
-    [(name, height)], with no FiberQ ID column. QGIS 3.22 crashes at a save that only adds features to a
+    [(name, height)], with z 0 where ``geometry`` has z values, and no FiberQ ID column. QGIS 3.22 crashes at a save that only adds features to a
     FlatGeobuf file, with FiberQ or without: a test on such a file is skipped below QGIS 3.40, the next version
     the tests run on."""
     from qgis.core import Qgis
@@ -2113,7 +2116,10 @@ def _lines(project, tmp_path, driver, geometry="LineString", saved=(("Old", 50.0
     rows = []
     for name, y in saved:
         row = QgsFeature(mem.fields())
-        row.setGeometry(QgsGeometry.fromWkt(_shape(geometry, y)))
+        shape = QgsGeometry.fromWkt(_shape(geometry, y))
+        if geometry.endswith("Z"):
+            shape.get().addZValue(0.0)
+        row.setGeometry(shape)
         row["naziv"] = name
         rows.append(row)
     assert mem.dataProvider().addFeatures(rows)[0]
@@ -2669,6 +2675,126 @@ def test_keeps_file_ids_names_a_geojson_file_and_no_other_layer(project, tmp_pat
     a GeoPackage and a memory layer number their features themselves."""
     from fiberq.utils.errors import keeps_file_ids
     assert keeps_file_ids(_lines(project, tmp_path, driver)) is (driver == "GeoJSON")
+
+
+# ---------------------------------------------------------------------------
+# a shapefile saved with Save Layer Edits, which keeps the layer in edit mode
+# ---------------------------------------------------------------------------
+
+def _kept_editing(layer):
+    """The user saves the layer's edits with Save Layer Edits, which keeps the layer in edit mode."""
+    assert layer.commitChanges(False), layer.commitErrors()
+    assert layer.isEditable(), "premise: the layer is still in edit mode"
+
+
+@pytest.mark.parametrize("variant", ["LineString", "Point", "subset filter"])
+def test_fiberq_undo_removes_a_line_placed_on_a_shapefile_after_a_save_that_kept_editing_and_keeps_the_users_line(
+        project, tmp_path, lay, variant):
+    """The user deletes Old, the first of Old and K1 saved in a shapefile with no FiberQ ID column, and saves with
+    Save Layer Edits, which keeps the layer in edit mode and, on QGIS 3.40 and 4.4, Old's record in the file. A
+    placement tool adds B, lines or points, also on a layer with a filter, and its save, which ends the edit
+    session, lists B at the fid after Old's record before QGIS packs the file. The user then adds U and saves: U
+    takes that fid. FiberQ Undo removes B, and U stays. It recorded B at the fid listed, and removed U."""
+    _manager, undo, iface = lay
+    geometry = "Point" if variant == "Point" else "LineString"
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry, saved=(("Old", 50.0), ("K1", 60.0)))
+    if variant == "subset filter":
+        assert layer.setSubsetString('"naziv" IS NOT NULL')
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    _placed_as(layer, undo, "B", _shape(geometry, -20.0))
+    assert not layer.isEditable(), "premise: the placement's save ended the edit session"
+    _drawn_as(layer, "U", _shape(geometry, -40.0))
+    _saved(layer)
+    assert _names(layer) == ["B", "K1", "U"], "premise: Old's delete was saved"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1", "U"], said
+    assert [answer for answer, _messages in said] == [True], said
+
+
+@pytest.mark.parametrize("geometry", ["LineString", "Point"])
+def test_fiberq_undo_after_a_save_that_kept_editing_removes_the_later_placement_and_refuses_the_earlier(
+        project, tmp_path, lay, geometry):
+    """A placement tool adds A to a shapefile holding Old and K1; the user deletes Old and saves with Save Layer
+    Edits; the tool adds B, whose save ends the edit session, and QGIS packs the file, which gives A and B other
+    fids; the user adds U and saves. FiberQ Undo removes B, then refuses A and says why, and U stays. It removed U
+    for B."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry, saved=(("Old", 50.0), ("K1", 60.0)))
+    _placed_as(layer, undo, "A", _shape(geometry, 0.0))
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    _placed_as(layer, undo, "B", _shape(geometry, -20.0))
+    _drawn_as(layer, "U", _shape(geometry, -40.0))
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "U"], said
+    assert [answer for answer, _messages in said] == [True, False] and said[1][1] == [_RENUMBERED], said
+
+
+def test_fiberq_undo_removes_two_lines_placed_in_one_save_on_a_shapefile_after_a_save_that_kept_editing(
+        project, tmp_path, lay):
+    """The user deletes Old, the first of Old and K1 saved in a shapefile, and saves with Save Layer Edits; a
+    placement tool adds B1 and B2 in one save, which ends the edit session, and QGIS packs the file after the commit
+    listed them: B2 is then at B1's listed fid. FiberQ Undo removes B2, then B1. It refused B2, whose listed fid no
+    feature had, and removed B2 for B1."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0)))
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    placed = []
+    for name, y in (("B1", -20.0), ("B2", -30.0)):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromWkt(_shape("LineString", y)))
+        feature["naziv"] = name
+        placed.append(feature)
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, placed, errors), errors.message()
+    for feature in placed:
+        undo.record_add(layer, feature)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1"], said
+    assert said == [(True, ["Undone: Added B2 (Lines)"]), (True, ["Undone: Added B1 (Lines)"])], said
+
+
+@pytest.mark.parametrize("geometry", ["LineStringZ", "PointZ"])
+def test_a_feature_a_placement_saves_with_the_users_session_on_a_shapefile_with_z_values_takes_its_saved_fid(
+        project, tmp_path, geometry):
+    """A placement tool saves its add, in 2D, with the edit session the user has open on a shapefile with z values,
+    which stores it with z 0, and no save waits to be packed: the add carries the fid it was saved under, as on a
+    2D shapefile."""
+    from qgis.core import QgsWkbTypes
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry)
+    assert QgsWkbTypes.hasZ(layer.wkbType()), "premise: the shapefile has z values"
+    assert layer.startEditing()
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(_shape(geometry, 0.0)))
+    feature["naziv"] = "A"
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [feature], errors), errors.message()
+    assert feature.id() == _fid_named(layer, "A") == 1
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_a_placement_reads_its_add_back_from_a_shapefile_only_when_it_saves_the_session_the_user_had_open(
+        project, tmp_path, monkeypatch, editing):
+    """A session a placement opens itself on a shapefile held no earlier save, so nothing waits to be packed, and
+    its save reads nothing back; saving the edit session the user has open, it reads its add back once. The add
+    carries the fid it was saved under either way."""
+    import fiberq.utils.errors as errors_module
+    reads = []
+    read_back = errors_module._read_back
+    monkeypatch.setattr(errors_module, "_read_back", lambda *args: reads.append(args) or read_back(*args))
+    layer = _lines(project, tmp_path, "ESRI Shapefile")
+    if editing:
+        assert layer.startEditing()
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(_shape("LineString", 0.0)))
+    feature["naziv"] = "A"
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [feature], errors), errors.message()
+    assert len(reads) == (1 if editing else 0), reads
+    assert feature.id() == _fid_named(layer, "A") == 1
 
 
 # ---------------------------------------------------------------------------

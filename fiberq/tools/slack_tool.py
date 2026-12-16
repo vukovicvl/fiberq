@@ -435,6 +435,7 @@ class SlackPlaceTool(QgsMapTool):
             # matched on the way back, so it is reported rather than shrugged off.
             errors.add(None, f"could not give the slack an identity: {describe(exc)}")
 
+        was_editing = vl.isEditable()
         vl.startEditing()
         if not vl.addFeature(f):
             errors.add(vl.name(), QCoreApplication.translate(
@@ -442,7 +443,7 @@ class SlackPlaceTool(QgsMapTool):
             return
         # WP5-FU-11: f comes back carrying the fid it was saved under, which
         # the undo record keeps instead of looking the slack up by its point.
-        if not commit_and_take_ids(vl, [f], errors):
+        if not commit_and_take_ids(vl, [f], errors, opened=not was_editing):
             return
         vl.triggerRepaint()
 
