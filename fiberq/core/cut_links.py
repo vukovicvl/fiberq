@@ -136,15 +136,19 @@ added in the edit session before the FiberQ ID column reached the layer's data
 source, its edit-buffer copy has no slot for the column: QGIS takes the write
 and drops it, and the part would be saved without an ID.
 :meth:`PendingCuts.late_id` then keeps the ID, with the part's shape as the
-edit buffer holds it, and once the layer's save went through (its
-``afterCommitChanges``) writes it into the layer's data source, on the one
-saved feature with no FiberQ ID that has that shape, looked for in the shape's
-bounding box. When no such feature has it, or more than one, as after QGIS's
-Undo of the cut or beside another line of that shape with no FiberQ ID, or
-when another part waiting matches the same feature, nothing is written, and
-the part is saved without an ID. In an automatic transaction group the Cut's
-write goes into the data source and is kept, and nothing waits. A discard of
-the layer's edit session, the layer's removal, the project's clear and
+edit buffer holds it, which follows the part's edits until the save (the
+layer's ``geometryChanged``: a vertex moved or added, the feature moved), and
+once the layer's save went through (its ``afterCommitChanges``) writes it into
+the layer's data source, on the one saved feature with no FiberQ ID that has
+that shape, looked for in the shape's bounding box. While the line has its
+shape from before the cut again, after QGIS's Undo of the cut, the shape kept
+follows no edit and nothing is written for the part, until QGIS's Redo gives
+it the shape the cut left again. When no such feature has the part's shape, or
+more than one, as beside another line of that shape with no FiberQ ID, or when
+another part waiting matches the same feature, nothing is written, and the
+part is saved without an ID. In an automatic transaction group the Cut's write
+goes into the data source and is kept, and nothing waits. A discard of the
+layer's edit session, the layer's removal, the project's clear and
 :meth:`PendingCuts.detach` drop what waits. The FiberQ ID sweep's line in the
 "FiberQ UUID" log tab leaves out the parts that wait
 (:func:`given_after_save`; :mod:`fiberq.core.identity_sync`, step 6), and
@@ -323,15 +327,22 @@ _QUEUES = weakref.WeakSet()
 
 class _Late:
     """The FiberQ ID a cut gave the part that keeps the feature of a line with no FiberQ ID, which the edit buffer
-    dropped, and the part's shape as the edit buffer holds it (:meth:`PendingCuts.late_id`)."""
+    dropped, and the part's shape as the edit buffer holds it, which follows the part's edits
+    (:meth:`PendingCuts.late_id`)."""
 
-    __slots__ = ("value", "shape", "swept")
+    __slots__ = ("value", "shape", "swept", "cut", "before", "parked")
 
-    def __init__(self, value, shape):
+    def __init__(self, value, shape, before=None):
         self.value = value
         self.shape = QgsGeometry(shape)
         #: True once the FiberQ ID sweep left the part out of its line at a save (:func:`given_after_save`).
         self.swept = False
+        #: The part's shape as the cut left it, and the line's before the cut, or None: while the line has that
+        #: shape again, after QGIS's Undo of the cut, the part waits parked, and nothing is written for it, until
+        #: it has the shape the cut left again, after QGIS's Redo.
+        self.cut = QgsGeometry(shape)
+        self.before = QgsGeometry(before) if before is not None else None
+        self.parked = False
 
 
 class PendingCuts:
@@ -425,10 +436,11 @@ class PendingCuts:
 
     # --- a FiberQ ID the edit buffer dropped ----------------------------------
 
-    def late_id(self, layer, fid, value) -> bool:
+    def late_id(self, layer, fid, value, before=None) -> bool:
         """A cut gave the feature ``fid`` of ``layer``, the part that keeps the feature of a line with no FiberQ
         ID, the FiberQ ID ``value``: when the edit buffer dropped it, it waits for the layer's save, with the
-        part's shape as the edit buffer holds it, and a later cut of the part takes its place (the module
+        part's shape as the edit buffer holds it, which follows the part's edits, and ``before``, the line's shape
+        before the cut, which tells QGIS's Undo of the cut; a later cut of the part takes its place (the module
         docstring). True when it waits."""
         index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
         if index < 0 or not _text(value) or is_passthrough(layer):
@@ -437,7 +449,7 @@ class PendingCuts:
         values = feature.attributes()
         if not feature.isValid() or (index < len(values) and not is_blank(values[index])):
             return False
-        self._late.setdefault(layer.id(), {})[fid] = _Late(_text(value), feature.geometry())
+        self._late.setdefault(layer.id(), {})[fid] = _Late(_text(value), feature.geometry(), before)
         self._connect(layer)
         return True
 
@@ -466,7 +478,7 @@ class PendingCuts:
             name = layer.name()
             provider = layer.dataProvider()
             index = provider.fields().indexOf(FIBERQ_UUID_FIELD)
-            found = {fid: _blank_with_shape(provider, index, late.shape) if index >= 0 else []
+            found = {fid: _blank_with_shape(provider, index, late.shape) if index >= 0 and not late.parked else []
                      for fid, late in waiting.items()}
             claims = Counter(hits[0] for hits in found.values() if len(hits) == 1)
             given = {fid: hits[0] for fid, hits in found.items() if len(hits) == 1 and claims[hits[0]] == 1}
@@ -497,12 +509,13 @@ class PendingCuts:
     # --- the connections, made on demand ------------------------------------
 
     def _connect(self, layer):
-        """Connect ``layer``'s save and discard, and the project's clear and layer removal, once each: for a cable
-        layer with families, or a layer with a part waiting for its FiberQ ID."""
+        """Connect ``layer``'s save, discard and shape changes, and the project's clear and layer removal, once each:
+        for a cable layer with families, or a layer with a part waiting for its FiberQ ID."""
         layer_id = layer.id()
         if layer_id not in self._layers:
             slots = []
-            for name, method in (("afterCommitChanges", self._committed), ("afterRollBack", self._rolled_back)):
+            for name, method in (("afterCommitChanges", self._committed), ("afterRollBack", self._rolled_back),
+                                 ("geometryChanged", self._reshaped)):
                 slot = functools.partial(method, layer_id)
                 getattr(layer, name).connect(slot)
                 slots.append((name, slot))
@@ -561,6 +574,22 @@ class PendingCuts:
             self._start(0)
         except Exception as e:
             logger.warning(f"Cut infrastructure could not queue the cable references of a saved cut: {e}")
+
+    def _reshaped(self, layer_id, fid, geometry, *_signal_extras):
+        """``geometryChanged``: the shape of a part waiting for its FiberQ ID (:meth:`late_id`) follows its edits, a
+        vertex moved or added or the feature moved, so that the save finds it. While the line has its shape from
+        before the cut again, after QGIS's Undo of the cut, the part waits parked, and once it has the shape the
+        cut left again, after QGIS's Redo, it follows again."""
+        late = self._late.get(layer_id, {}).get(fid)
+        if late is None:
+            return
+        if late.before is not None and geometries_equal(geometry, late.before):
+            late.parked = True
+        elif not late.parked:
+            late.shape = QgsGeometry(geometry)
+        elif geometries_equal(geometry, late.cut):
+            late.parked = False
+            late.shape = QgsGeometry(geometry)
 
     def _rolled_back(self, layer_id, *_signal_extras):
         """``afterRollBack``: the cuts not saved yet were discarded with the rest of the session, the parts waiting

@@ -19,8 +19,8 @@ When the line was added in the edit session before the FiberQ ID column
 reached the layer's data source, an edit buffer outside an automatic
 transaction group drops that write, and the plugin's queue of cut cables
 writes the ID into the data source once the layer is saved, on the one saved
-feature with no FiberQ ID that has the part's shape
-(:meth:`fiberq.core.cut_links.PendingCuts.late_id`).
+feature with no FiberQ ID that has the part's shape, as the part's edits left
+it (:meth:`fiberq.core.cut_links.PendingCuts.late_id`).
 Each part's lengths are measured as before (``_update_length_fields``).
 
 **Checks before any write.** The layer must be editable, and the new part must
@@ -454,7 +454,7 @@ class InfrastructureCutTool(QgsMapTool):
         bind_carriers(layer, [new])
         pending = self._pending() if uuid_index >= 0 and is_blank(parent_uuid) else None
         if pending is not None:
-            pending.late_id(layer, current.id(), keep.attribute(uuid_index))
+            pending.late_id(layer, current.id(), keep.attribute(uuid_index), before=current.geometry())
         self._pass_on(layer, current, keep)
         undo = getattr(self.plugin, "undo_manager", None)
         if undo is not None:

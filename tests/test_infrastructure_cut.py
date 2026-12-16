@@ -1084,16 +1084,22 @@ def test_every_mode_saves_a_cut_keeps_a_cable_whose_new_part_is_refused_and_answ
 #: got the FiberQ ID column, then cut 12 m along its 20 (cut), and the part that kept the feature cut again 5 m along
 #: (recut), the cut taken back with QGIS's Undo (undocut), not cut (nocut), cut beside D, another such line of the
 #: shape of the part the cut keeps (dup), cut after M, a copy of N cut the same, and the part that kept N deleted
-#: (twins), or cut, the edits rolled back (editing kept) and a new line of that shape added (rollback). A memory
-#: layer is in no transaction group.
+#: (twins), or cut, the edits rolled back (editing kept) and a new line of that shape added (rollback); or cut, and
+#: then the part that kept the feature edited before the save: its first vertex moved 3 m back (reshape), a vertex
+#: added at 11 m (addvertex), or the part moved 5 m aside (movefeat); or the cut taken back with QGIS's Undo and
+#: made again with its Redo (undoredo), or cut beside D and taken back with QGIS's Undo (undodup). A memory layer is
+#: in no transaction group.
 LATE_CASES = {
     "plain": ["memory-cables-cut", "gpkg-cables-cut", "memory-lines-cut", "gpkg-lines-cut", "memory-cables-recut",
               "gpkg-lines-recut", "memory-cables-nocut", "memory-cables-undocut", "gpkg-cables-undocut",
               "memory-cables-dup", "gpkg-cables-dup", "memory-cables-twins", "memory-lines-rollback",
-              "gpkg-lines-rollback"],
-    "auto": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut"],
+              "gpkg-lines-rollback", "memory-cables-reshape", "gpkg-cables-addvertex", "gpkg-lines-movefeat",
+              "memory-lines-reshape", "memory-cables-undoredo", "gpkg-lines-undoredo", "memory-cables-undodup"],
+    "auto": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-addvertex",
+             "gpkg-cables-reshape"],
     "buffered": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-undocut",
-                 "gpkg-cables-dup", "memory-lines-rollback", "gpkg-lines-rollback"],
+                 "gpkg-cables-dup", "memory-lines-rollback", "gpkg-lines-rollback", "memory-cables-movefeat",
+                 "gpkg-cables-reshape", "gpkg-lines-addvertex", "gpkg-cables-undoredo", "gpkg-cables-undodup"],
 }
 
 LATE_DRIVER = r'''
@@ -1232,7 +1238,7 @@ for case in CASES:
     project.addMapLayer(layer)
     assert layer.startEditing()
     line = add(layer, "N", "LineString (0 0, 10 0, 20 0)")
-    if action == "dup":
+    if action in ("dup", "undodup"):
         add(layer, "D", "LineString (0 0, 10 0, 12 0)")
     elif action == "twins":
         twin = add(layer, "M", "LineString (0 0, 10 0, 20 0)")
@@ -1248,8 +1254,20 @@ for case in CASES:
         given = GIVEN[-1]
     elif action == "twins":
         assert layer.deleteFeature(line.id())
-    elif action == "undocut":
+    elif action in ("undocut", "undoredo", "undodup"):
         layer.undoStack().undo()
+        if action == "undoredo":
+            layer.undoStack().redo()
+    elif action in ("reshape", "addvertex", "movefeat"):
+        layer.beginEditCommand(action)
+        if action == "reshape":
+            assert layer.moveVertex(-3.0, 0.0, line.id(), 0)
+        elif action == "addvertex":
+            assert layer.insertVertex(11.0, 0.0, line.id(), 2)
+        else:
+            moved = layer.translateFeature(line.id(), 0.0, 5.0)
+            assert int(getattr(moved, "value", moved)) == 0, moved
+        layer.endEditCommand()
     elif action == "rollback":
         assert layer.rollBack(False)
         add(layer, "N2", "LineString (0 0, 10 0, 12 0)")
@@ -1307,7 +1325,15 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
     The queue lets go of every layer and of the project. Guards: the cases of the cut taken back, of D, of M and of
     the roll-back pass on the commit before (mutants: the part's shape not compared, one of several such lines
     written, a line two parts waiting match written, a roll-back that keeps the ID waiting, the parts the sweep left
-    out not said); so do the GeoPackage in an automatic transaction group and the line not cut."""
+    out not said); so do the GeoPackage in an automatic transaction group and the line not cut. The part gets its ID
+    too when a vertex of it was moved or added, or the part moved, before the save: the shape that waits follows the
+    part's edits. Before, the save left it blank then (reshape, addvertex, movefeat). While the line has its shape
+    from before the cut again, after QGIS's Undo of the cut, nothing is written for the part, also beside D, which
+    has the shape the cut left, and once QGIS's Redo gives it the cut's shape again, it gets its ID. Before, the
+    save wrote the cut's ID on D then (undodup; mutant: the shape of a part that waits parked looked for at the
+    save). Guards: the cut taken back and made again passes on the commit before (mutant: a part that waits once
+    the cut was taken back never follows again); the cut taken back fails when the part follows every edit (mutant:
+    the restored line gets the cut's ID). Mutant: no edit followed, the cases of the edits fail."""
     result, output = _late_in_mode(tmp_path, mode)
     for case, seen in sorted(result.items()):
         kind, which, action = case.split("-")
@@ -1315,10 +1341,10 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
         where = "%s in %s mode: %s\n%s" % (case, mode, seen, output)
         assert (seen["saved"], seen["cut"]) == (True, None if action == "nocut" else True), where
         swept = mode == "plain" and which == "cables"
-        if action in ("cut", "recut"):
-            parts = [["N", 8.0, "own"], ["N", 12.0, "given"]] if action == "cut" else [
-                ["N", 5.0, "own"], ["N", 7.0, "given"], ["N", 8.0, "own"]]
-            assert seen["lines"] == parts, where
+        if action in ("cut", "recut", "reshape", "addvertex", "movefeat", "undoredo"):
+            parts = [["N", 5.0, "own"], ["N", 7.0, "given"], ["N", 8.0, "own"]] if action == "recut" else [
+                ["N", 8.0, "own"], ["N", 15.0 if action == "reshape" else 12.0, "given"]]
+            assert seen["lines"] == sorted(parts), where
             waited = not (mode == "auto" and kind == "gpkg")
             assert seen["said"] == ([_GAVE.format(layer=layer)] if waited else []), where
         elif action in ("nocut", "undocut"):
@@ -1327,8 +1353,9 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
         elif action == "twins":
             assert seen["lines"] == [["M", 8.0, "own"], ["M", 12.0, "blank"], ["N", 8.0, "own"]], where
             assert seen["said"] == [_WITHOUT.format(layer=layer, count=1)], where
-        elif action == "dup":
-            assert seen["lines"] == [["D", 12.0, "blank"], ["N", 8.0, "own"], ["N", 12.0, "blank"]], where
+        elif action in ("dup", "undodup"):
+            assert seen["lines"] == ([["D", 12.0, "blank"], ["N", 8.0, "own"], ["N", 12.0, "blank"]]
+                                     if action == "dup" else [["D", 12.0, "blank"], ["N", 20.0, "blank"]]), where
             counts = [int(said.split(": ")[1].split(" ")[0]) for said in seen["said"]]
             assert sum(counts) == (2 if swept else 0), where
             assert seen["said"] == [_WITHOUT.format(layer=layer, count=count) for count in counts], where
