@@ -610,11 +610,20 @@ class _Queuing:
 def test_a_saved_line_with_no_fiberq_id_takes_the_cut_s_id_in_its_edit_and_nothing_waits(instance, qgis_canvas):
     """R, saved before FiberQ added the FiberQ ID column to the data source of Lines, holds no FiberQ ID; cut, the
     part that keeps it takes the cut's ID in the edit buffer, and nothing waits for the save: the queue connects
-    nothing. Guard (mutant: an ID that went into the edit buffer waits too)."""
+    nothing. Guard (mutant: an ID that went into the edit buffer waits too). Only a line added in the edit session,
+    a negative feature number, can lack the column's slot, so the cut does not hand R's ID to the queue, which read
+    R once more and kept nothing before (mutant: every line with no FiberQ ID handed to the queue)."""
     from fiberq.addons.infrastructure_cut import InfrastructureCutTool
     from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
     plugin = _Queuing(instance)
     tool = InfrastructureCutTool(_Iface(qgis_canvas), plugin)
+    asked = []
+
+    def late_id(layer, fid, value, before=None):
+        asked.append(fid)
+        return keep(layer, fid, value, before=before)
+
+    keep, plugin.queue.late_id = plugin.queue.late_id, late_id
     layer, _line = _added_before_a_column(instance, "Lines", "field=naziv:string", {"naziv": "N"})
     assert ensure_uuid_field(layer), "premise: the column was added"
     saved = next(f for f in layer.getFeatures() if f.id() >= 0)
@@ -624,6 +633,7 @@ def test_a_saved_line_with_no_fiberq_id_takes_the_cut_s_id_in_its_edit_and_nothi
     assert not is_blank(layer.getFeature(saved.id())["fiberq_uuid"]), "the part that keeps R has no FiberQ ID"
     queue = plugin.queue
     assert (getattr(queue, "_late", {}), queue._layers, queue._project_slots) == ({}, {}, [])
+    assert asked == [], "the cut handed the FiberQ ID of R, a saved line, to the queue"
 
 
 @pytest.mark.parametrize("then", ["remove", "clear", "roll back", "unload"])

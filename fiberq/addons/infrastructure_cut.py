@@ -452,7 +452,9 @@ class InfrastructureCutTool(QgsMapTool):
             return False
         layer.endEditCommand()
         bind_carriers(layer, [new])
-        pending = self._pending() if uuid_index >= 0 and is_blank(parent_uuid) else None
+        # Only a line added in this edit session, a negative feature number, can lack the column's slot.
+        late = uuid_index >= 0 and is_blank(parent_uuid) and current.id() < 0
+        pending = self._pending() if late else None
         if pending is not None:
             pending.late_id(layer, current.id(), keep.attribute(uuid_index), before=current.geometry())
         self._pass_on(layer, current, keep)
