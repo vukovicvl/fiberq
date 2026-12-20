@@ -2986,6 +2986,31 @@ def _through_folder(project, tmp_path, layer):
     return folder
 
 
+def _by_index(project, tmp_path, layer, how):
+    """``layer``'s shapefile lines.shp opened again through its folder with no layer name, in its place: the folder
+    alone, which opens its layer of index 0 ("the folder alone"), or '<folder>|layerid=0' ("its folder by index");
+    or, once two copies of the file are written beside it, '<folder>|layerid=2', whichever of the three files has
+    that index ("a folder of three by index"). The layer, and the DBF file of that index, as the folder opened alone
+    lists its layers."""
+    import shutil
+    from qgis.core import QgsDataProvider
+    project.removeMapLayer(layer.id())
+    index = 0
+    if how == "a folder of three by index":
+        for copy in ("lines_b", "lines_c"):
+            for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+                if (tmp_path / ("lines" + suffix)).exists():
+                    shutil.copy(str(tmp_path / ("lines" + suffix)), str(tmp_path / (copy + suffix)))
+        index = 2
+    listing = QgsVectorLayer(str(tmp_path), "all", "ogr")
+    names = dict(entry.split(QgsDataProvider.sublayerSeparator())[:2] for entry in listing.dataProvider().subLayers())
+    source = str(tmp_path) if how == "the folder alone" else "%s|layerid=%d" % (tmp_path, index)
+    opened = QgsVectorLayer(source, "Lines", "ogr")
+    assert opened.isValid() and opened.dataProvider().storageType() == "ESRI Shapefile", "premise: the folder opens"
+    project.addMapLayer(opened)
+    return opened, str(tmp_path / (names[str(index)] + ".dbf"))
+
+
 class _CountedReads:
     """A file opened by the code under test, which notes the length of each of its reads in ``reads``."""
 
@@ -3007,7 +3032,8 @@ class _CountedReads:
         return self.handle.seek(*args)
 
 
-@pytest.mark.parametrize("opened", ["its .shp file", "its folder", "a filter"])
+@pytest.mark.parametrize("opened", ["its .shp file", "its folder", "a filter", "the folder alone",
+                                    "its folder by index", "a folder of three by index"])
 def test_pack_pending_reads_the_deletion_mark_of_the_lowest_deleted_record_of_a_shapefile_alone(
         project, tmp_path, monkeypatch, opened):
     """New API: pack_pending(layer, low). The user deletes K1, the second of Old, K1 and K2 saved in a shapefile
@@ -3015,14 +3041,19 @@ def test_pack_pending_reads_the_deletion_mark_of_the_lowest_deleted_record_of_a_
     file's DBF still marks K1's record deleted, as QGIS 3.40 and 4.4 leave it until editing stops, a pack waits for
     the lowest fid deleted, 1, read from the DBF's header and that record's first byte alone, with no feature read;
     record 0, Old's, is a feature's. Once the save that stops editing packs the file, K2's record is at fid 1, and
-    nothing waits. QGIS 3.22 packs the file at Save Layer Edits."""
+    nothing waits. QGIS 3.22 packs the file at Save Layer Edits. So too through the folder with no layer name: the
+    folder alone, which opens its layer of index 0, and the folder by the layer's index, also the layer of index 2
+    of a folder holding two copies of the file (_by_index), where the data provider's list of layers gives the
+    name of the layer of that index; before, pack_pending found no DBF there and read the data provider."""
     import fiberq.utils.errors as errors_module
     layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    dbf = str(tmp_path / "lines.dbf")
     if opened == "its folder":
         layer = _through_folder(project, tmp_path, layer)
     elif opened == "a filter":
         assert layer.setSubsetString(_FILTER)
-    dbf = str(tmp_path / "lines.dbf")
+    elif opened != "its .shp file":
+        layer, dbf = _by_index(project, tmp_path, layer, opened)
     _deleted(layer, "K1")
     _kept_editing(layer)
     reads = []
@@ -3044,7 +3075,7 @@ def test_pack_pending_reads_the_data_provider_where_it_finds_no_dbf_file_to_read
     QGIS 3.40 and 4.4 leave K1's record in the file until editing stops, and no longer once the file is packed."""
     import fiberq.utils.errors as errors_module
     layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
-    monkeypatch.setattr(errors_module, "_dbf_file", lambda _uri: None)
+    monkeypatch.setattr(errors_module, "_dbf_file", lambda *_args: None)
     _deleted(layer, "K1")
     _kept_editing(layer)
     assert errors_module.pack_pending(layer, 1) is (_dbf_records(layer) == 3)
@@ -3073,6 +3104,56 @@ def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_open
     else:
         assert said == [(False, [_RENUMBERED])], said
     assert _names(layer) == kept, said
+
+
+@pytest.fixture
+def pack_warnings():
+    """The warnings logged as FiberQ reads whether a shapefile waits for its pack, read off the logger of
+    fiberq.utils.errors: FiberQ's loggers do not propagate, so caplog never sees them."""
+    import logging
+
+    from fiberq.utils import errors
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    handler = Lines(logging.WARNING)
+    errors.logger.addHandler(handler)
+    yield lines
+    errors.logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("filtered", [False, True], ids=["no filter", "a filter"])
+@pytest.mark.parametrize("opened", ["the folder alone", "its folder by index", "a folder of three by index"])
+def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_opened_through_its_folder_by_index(
+        project, tmp_path, lay, pack_warnings, undo_warnings, opened, filtered):
+    """As above, on the shapefile opened through its folder with no layer name: the folder alone, which opens its
+    layer of index 0, or the folder by the layer's index, also the layer of index 2 of a folder holding two copies
+    of the file (_by_index); with a filter on the layer or none. While the file still holds K1's record, FiberQ Undo
+    removes A, and nothing is logged; where QGIS packed the file at Save Layer Edits, as QGIS 3.22 does, it refuses
+    A and says why. Before, FiberQ found no DBF file for such a source: it read the whole file at each save and
+    FiberQ Undo while the pack waited, and with a filter it took the file for packed, so that FiberQ Undo refused A,
+    and logged that it found no DBF file beside the folder."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    layer, dbf = _by_index(project, tmp_path, layer, opened)
+    if filtered:
+        assert layer.setSubsetString(_FILTER)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    kept = sorted(_names(layer))
+    held = _dbf_records(layer, dbf) > len(kept)
+    said = _undone(undo, layer)
+    if held:
+        assert said == [(True, ["Undone: Added A (Lines)"])], said
+        kept.remove("A")
+    else:
+        assert said == [(False, [_RENUMBERED])], said
+    assert _names(layer) == kept, said
+    assert pack_warnings == [] and undo_warnings == [], (pack_warnings, undo_warnings)
 
 
 def _change_type(layer, fid, target, monkeypatch, undo):

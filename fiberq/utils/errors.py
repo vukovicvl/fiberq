@@ -415,14 +415,17 @@ def pack_pending(layer, low) -> bool:
     later feature or ends the file before it, so the DBF's header and that record's first byte are read
     (:func:`_dbf_record_deleted`). Where that DBF cannot be read, the data provider counts more features than it
     reads, or, with a filter on the layer, where it counts only the features that pass it, the mark of every record
-    is read (:func:`_dbf_marks_deleted`)."""
+    is read (:func:`_dbf_marks_deleted`). A shapefile in a zip file (.shz, .shp.zip) has no DBF file to read, and
+    QGIS 3.40 and 4.4 read it as it was before such a save until editing stops, the features the save deleted
+    included: so it counts as packed from the save that deleted features on, and FiberQ Undo refuses the places it
+    recorded at the lowest fid deleted or above rather than guess which feature holds them now."""
     if not packs_on_save(layer):
         return False
     try:
         from qgis.core import QgsFeatureRequest
         provider = layer.dataProvider()
         uri = provider.dataSourceUri()
-        marked = _dbf_record_deleted(uri, low)
+        marked = _dbf_record_deleted(uri, low, provider)
         if marked is not None:
             return marked
         if provider.subsetString():
@@ -434,15 +437,29 @@ def pack_pending(layer, low) -> bool:
         return False
 
 
-def _dbf_file(uri):
+def _dbf_file(uri, provider=None):
     """The DBF file of the shapefile ``uri``: beside its .shp file, or, for a shapefile opened through its folder,
-    the one of the layer's name in that folder; None when there is none."""
+    the one of the layer's name in that folder; None when there is none. A folder opened by a layer's index
+    ("<folder>|layerid=N"), or alone, which opens its layer of index 0, names no layer: there the entry of that
+    index in the list of layers of ``provider``, the layer's data provider, gives the name."""
     import os
     from qgis.core import QgsProviderRegistry
     parts = QgsProviderRegistry.instance().decodeUri("ogr", str(uri))
     path = parts.get("path") or str(uri).split("|")[0]
-    if os.path.isdir(path) and parts.get("layerName"):
-        stem = os.path.join(path, parts["layerName"])
+    layer_name = parts.get("layerName")
+    if os.path.isdir(path) and not layer_name and provider is not None:
+        from qgis.core import QgsDataProvider
+        try:
+            index = str(int(parts.get("layerId")))
+        except (TypeError, ValueError):
+            index = "0"
+        for entry in provider.subLayers():
+            fields = entry.split(QgsDataProvider.sublayerSeparator())
+            if len(fields) > 1 and fields[0] == index:
+                layer_name = fields[1]
+                break
+    if os.path.isdir(path) and layer_name:
+        stem = os.path.join(path, layer_name)
     elif path.lower().endswith(".shp"):
         stem = path[:-4]
     else:
@@ -451,12 +468,12 @@ def _dbf_file(uri):
     return names[0] if names else None
 
 
-def _dbf_record_deleted(uri, fid):
+def _dbf_record_deleted(uri, fid, provider=None):
     """True when the DBF file of the shapefile ``uri`` marks its record ``fid`` deleted, False when it marks it a
     feature's or holds no such record: its header and that record's first byte read. None when there is no such
-    file to read (:func:`_dbf_file`)."""
+    file to read (:func:`_dbf_file`, which ``provider``, the layer's data provider, helps find)."""
     import struct
-    name = _dbf_file(uri)
+    name = _dbf_file(uri, provider)
     if name is None:
         return None
     try:
