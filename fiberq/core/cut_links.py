@@ -143,7 +143,8 @@ the layer's data source, on the one saved feature with no FiberQ ID that has
 that shape, looked for in the shape's bounding box. While the line has its
 shape from before the cut again, after QGIS's Undo of the cut, the shape kept
 follows no edit and nothing is written for the part, until QGIS's Redo gives
-it the shape the cut left again. When no such feature has the part's shape, or
+it the shape the cut left again. A cut taken back by hand, in edits of the
+user's, is followed. When no such feature has the part's shape, or
 more than one, as beside another line of that shape with no FiberQ ID, or when
 another part waiting matches the same feature, nothing is written, and the
 part is saved without an ID. In an automatic transaction group the Cut's write
@@ -579,17 +580,30 @@ class PendingCuts:
         """``geometryChanged``: the shape of a part waiting for its FiberQ ID (:meth:`late_id`) follows its edits, a
         vertex moved or added or the feature moved, so that the save finds it. While the line has its shape from
         before the cut again, after QGIS's Undo of the cut, the part waits parked, and once it has the shape the
-        cut left again, after QGIS's Redo, it follows again."""
+        cut left again, after QGIS's Redo, it follows again. QGIS's Undo and Redo run outside an edit command of
+        the layer, and the user's edits inside one (:meth:`_editing`): a cut taken back by hand, the part's end
+        moved back onto the line's end and the new part deleted, is followed, and the save gives the line the
+        cut's ID. Taken back so and then undone and redone with QGIS's Undo and Redo, the line has its shape from
+        before the cut again outside an edit command: the part waits parked, and the line is saved without a
+        FiberQ ID, which it gets when the project is next opened."""
         late = self._late.get(layer_id, {}).get(fid)
         if late is None:
             return
-        if late.before is not None and geometries_equal(geometry, late.before):
+        if late.before is not None and geometries_equal(geometry, late.before) and not self._editing(layer_id):
             late.parked = True
         elif not late.parked:
             late.shape = QgsGeometry(geometry)
         elif geometries_equal(geometry, late.cut):
             late.parked = False
             late.shape = QgsGeometry(geometry)
+
+    def _editing(self, layer_id):
+        """True while an edit command of the layer ``layer_id`` runs: an edit of the user's (a vertex moved, the
+        feature moved or deleted), never QGIS's Undo or Redo, which Qt refuses in the middle of a command. False
+        for a layer gone, or a QGIS with no ``isEditCommandActive``."""
+        layer = self._layers.get(layer_id, (None, []))[0]
+        active = getattr(layer, "isEditCommandActive", None) if layer is not None and not sip.isdeleted(layer) else None
+        return bool(active()) if active is not None else False
 
     def _rolled_back(self, layer_id, *_signal_extras):
         """``afterRollBack``: the cuts not saved yet were discarded with the rest of the session, the parts waiting
