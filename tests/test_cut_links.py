@@ -706,8 +706,9 @@ def _walk(plugin, network, steps):
     """``steps`` on the parts of C-1, each on the part whose span holds a map unit, then the cable layer's save:
     ("cut", x, at) cuts it at map unit ``at``, ("type", x, metres) types its slack total, ("paste", x) pastes a copy
     of it, unsaved, ("delete", x) deletes it, unsaved, ("delete copies",) deletes every copy pasted, unsaved,
-    ("undo",) is QGIS's Undo, ("place", x, metres) is FiberQ's Place slack at map unit ``x``, ("generate", x) its
-    Generate terminal slacks on the part, and ("fiberq undo",) its Undo. The event loop turns after each step."""
+    ("undo",) is QGIS's Undo, ("place", x, metres) is FiberQ's Place slack at map unit ``x``, ("place", x, metres,
+    on) its Place slack there on the part holding map unit ``on``, ("generate", x) its Generate terminal slacks on
+    the part, and ("fiberq undo",) its Undo. The event loop turns after each step."""
     tool = _tool(plugin)
     cables = network.cables
     index = cables.fields().indexOf("slack_m")
@@ -729,7 +730,7 @@ def _walk(plugin, network, steps):
             assert cables.deleteFeatures([f.id() for f in cables.getFeatures() if f["naziv"] == "pasted"]), step
             cables.endEditCommand()
         elif step[0] == "place":
-            _place_slack(plugin, network, step[1], step[2], cable=_part_at(network, step[1]))
+            _place_slack(plugin, network, step[1], step[2], cable=_part_at(network, step[-1 if len(step) > 3 else 1]))
         elif step[0] == "generate":
             cables.selectByIds([_part_at(network, step[1]).id()])
             plugin.slack_manager.generate_terminal_slack_for_selected()
@@ -1004,6 +1005,48 @@ def test_a_slack_total_fiberq_wrote_on_a_part_is_not_taken_for_one_typed_when_th
     _walk(hooked, network, steps)
     totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
     assert totals == pytest.approx(checks), _totals_along(network)
+
+
+#: A loop placed on a part of C-1 cut again before the save, and that part cut once more. 50 m are typed on the new
+#: part of the cut at 160, 25 m beyond its loops of 20 and 5 m, and it is cut at 60; Place slack puts a 7 m loop at
+#: 130 on the part 60 to 160, and a cut at 120 leaves that loop on the part 120 to 160; then 9 m or 12 m are typed on
+#: the part 60 to 120, 4 or 7 m beyond its 5 m loop at 100, and that part is cut at 90 or at 80. Or Place slack puts a
+#: 7 m loop at 160, where the new part meets the part that keeps C-1, on the new part, 30 m are typed there, and it is
+#: cut at 60. The figures are the slack totals of the parts of C-1 holding map units, as saved; then the map units of
+#: the parts Validate's D4 reports.
+_MOVED = {
+    "the loop at 130 left on the part 120 to 160, 9 m typed on the part 60 to 120, cut at 90": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0),
+         ("type", 100, 9.0), ("cut", 100, 90.0)), {75: 4.0, 105: 5.0, 140: 7.0}, [75]),
+    "the loop at 130 left on the part 120 to 160, 12 m typed on the part 60 to 120, cut at 80": (
+        (("cut", 100, CUT), ("type", 100, 50.0), ("cut", 100, 60.0), ("place", 130, 7.0), ("cut", 100, 120.0),
+         ("type", 100, 12.0), ("cut", 100, 80.0)), {70: 0.0, 100: 12.0, 140: 7.0}, [100]),
+    "a loop where the new part meets the part that keeps C-1, 30 m typed on the new part, cut at 60": (
+        (("cut", 100, CUT), ("place", CUT, 7.0, 100), ("type", 100, 30.0), ("cut", 100, 60.0)),
+        {30: 20.0, 100: 12.0}, []),
+}
+
+
+@pytest.mark.parametrize("case", list(_MOVED))
+def test_a_loop_a_later_cut_left_on_another_part_counts_for_that_part_when_the_part_it_names_is_cut_again(
+        hooked, network, instance, case):
+    """``_MOVED``. The loop at 130 still names the part 60 to 120 when that part is cut again, but lies on the part 120
+    to 160, cut from it since, where the save moves it: the cut counts it for the part 120 to 160 alone, and shares
+    out the total typed on the part 60 to 120 from its 5 m loop. The save gives the part 90 to 120 its loop, 5 m, and
+    the part 60 to 90 the 4 m typed beyond it, which Validate's D4 reports, as that total is not its loops; with 12 m
+    typed and the cut at 80, the part 80 to 120, which keeps the FiberQ ID of the part cut, keeps the 12 m, with D4.
+    A loop where two parts meet lies as near the part it names as the part that keeps C-1, and counts for the part
+    it names, as the save leaves it there: the part 60 to 160 keeps its loops, 12 m. Before, the cut counted the loop
+    at 130 for the part 60 to 120 too, 12 m of loops, more than the 9 m typed, and the save gave the part 60 to 90 0 m
+    and the part 90 to 120 5 m, with no finding: the 4 m typed beyond the loop were gone; with 12 m typed, the part
+    80 to 120 5 m. (Mutant: a loop that names the part counted where it lies nearest of all the cable's parts, a tie
+    going to the part that keeps C-1, fails the loop where two parts meet: 17 m.)"""
+    steps, checks, reported = _MOVED[case]
+    _walk(hooked, network, steps)
+    totals = {x: network.parts()[_part_at(network, x)["fiberq_uuid"]][1] for x in checks}
+    assert totals == pytest.approx(checks), _totals_along(network)
+    found = sorted(fid for _rule, _layer, fid, _message in _findings(instance, "D4"))
+    assert found == sorted(_part_at(network, x).id() for x in reported), _totals_along(network)
 
 
 @pytest.mark.parametrize("then", ["save", "discard"])

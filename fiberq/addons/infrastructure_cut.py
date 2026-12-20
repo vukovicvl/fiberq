@@ -48,7 +48,8 @@ hand-typed remainder included, or its own loops when the stored total is
 smaller than the new part's loops. A part of a cable cut earlier and not saved
 since counts the loops that still name the cable and lie nearer to it than to
 the cable's other parts, and, for a new part, the loops that name it, placed
-on it since its cut. The hand-typed remainder a cut leaves on the part that
+on it since its cut, but for those nearer a part cut from it since, where the
+save moves them. The hand-typed remainder a cut leaves on the part that
 keeps the feature stays there at the save, whichever part of the cable was
 cut (:mod:`fiberq.core.cut_links`). A cut of such a part, a new part or the
 part that keeps the cable's FiberQ ID, cannot tell its loops from those of
@@ -602,7 +603,9 @@ class InfrastructureCutTool(QgsMapTool):
         plugin's queue), the loops still name the cable: those that lie
         nearer to ``current`` than to the cable's other parts count, and, for
         a new part, so do the loops that name ``current`` itself, which
-        FiberQ's slack tools wrote on it since its cut. ``told`` is False for
+        FiberQ's slack tools wrote on it since its cut, but for those that
+        lie nearer to a part cut from ``current`` since, to which the save
+        moves them (:meth:`_own_pool`). ``told`` is False for
         a part of such a cable, a new part or the part that keeps the cable's
         FiberQ ID, when a part of the cable that may hold loops is left out of
         that count: when ``current`` or the part that keeps the cable's
@@ -630,12 +633,13 @@ class InfrastructureCutTool(QgsMapTool):
             else:
                 told = False
         keep_metres = new_metres = near_metres = 0.0
+        pool = self._own_pool(family, current, parts)
         for slack_layer in slack_layers_of(project, layer):
             length = fm.actual_field(slack_layer.fields().names(), "duzina_m")
             if not length or not link_fields(slack_layer).layer_id:
                 return None
             near = []
-            for loop in self._counted_loops(slack_layer, layer, current, source, parts, copies, near):
+            for loop in self._counted_loops(slack_layer, layer, current, source, parts, copies, near, pool):
                 value = loop.attribute(length)
                 metres = _number(value)
                 if metres is None and not is_blank(value):
@@ -656,13 +660,33 @@ class InfrastructureCutTool(QgsMapTool):
         return keep_metres, new_metres, told, near_metres
 
     @staticmethod
-    def _counted_loops(slack_layer, layer, current, source, parts, copies=(), near=None):
+    def _own_pool(family, current, parts):
+        """``current`` and the parts of ``parts``, its family's parts, cut from it since, directly or not
+        (``Family.cuts``): the parts the save may move a loop that names ``current`` to, the nearest of them, a tie
+        staying with ``current`` (``cut_links._pools``); None for a part of no family."""
+        if family is None or parts is None:
+            return None
+        by_value = {link_entries.uuid_text(part.attribute(FIBERQ_UUID_FIELD)): part for part in parts}
+        children = {}
+        for parent, child, _after in family.cuts:
+            children.setdefault(parent, []).append(child)
+        found, waiting = [], list(children.get(link_entries.uuid_text(current.attribute(FIBERQ_UUID_FIELD)), []))
+        while waiting:
+            child = waiting.pop()
+            if child in by_value:
+                found.append(by_value[child])
+            waiting.extend(children.get(child, []))
+        return [current] + found
+
+    @staticmethod
+    def _counted_loops(slack_layer, layer, current, source, parts, copies=(), near=None, pool=None):
         """The loops of ``slack_layer`` that count for ``current`` (:meth:`_loops_by_side`): those that name
         ``source``, the root of its family or ``current`` itself, and lie nearer to ``current`` than to the other
         ``parts``, its family's parts (None: every one); then, for a part other than the root, those that name it
-        itself, each loop once (compared by feature number). ``copies``: the shapes of the features holding the
-        FiberQ ID of a new part held by more than one; a counted loop that lies at least as near one of them as
-        ``current`` may be that part's, and its feature number goes to ``near``."""
+        itself and lie no farther from it than from the parts cut from it since, the rest of ``pool``
+        (:meth:`_own_pool`), as the save moves them; each loop once (compared by feature number). ``copies``: the
+        shapes of the features holding the FiberQ ID of a new part held by more than one; a counted loop that lies
+        at least as near one of them as ``current`` may be that part's, and its feature number goes to ``near``."""
         loops = list(rows_of_cable(slack_layer, layer, source))
         if parts is None:
             return loops
@@ -676,7 +700,8 @@ class InfrastructureCutTool(QgsMapTool):
         if source.id() == current.id():
             return counted
         seen = {loop.id() for loop in loops}
-        return counted + [loop for loop in rows_of_cable(slack_layer, layer, current) if loop.id() not in seen]
+        own = [loop for loop in rows_of_cable(slack_layer, layer, current) if loop.id() not in seen]
+        return counted + [loop for loop in own if not pool or nearest_part(loop.geometry(), pool) == 0]
 
     def _pending(self):
         """The plugin's queue of cut cables waiting for their save, or None for a tool built without the plugin."""
