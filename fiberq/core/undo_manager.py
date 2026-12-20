@@ -1336,15 +1336,16 @@ class FiberQUndoManager:
         each of these packs, and at none on a layer with a filter (measured on
         3.22, 3.40 and 4.4). So the places go at editingStopped, and at
         afterCommitChanges or dataChanged (``after_commit``) once the file no
-        longer holds the deleted records; a pack no signal told of is seen by
-        :meth:`_settle_packs`.
+        longer holds the deleted records, which :func:`pack_pending` reads
+        from the DBF's mark of the record of the lowest fid deleted alone; a
+        pack no signal told of is seen by :meth:`_settle_packs`.
         """
         try:
             entry = self._fid_watch.get(layer_id)
             if entry is None or sip.isdeleted(entry[0]):
                 self._pack_low.pop(layer_id, None)
                 return
-            if layer_id not in self._pack_low or (after_commit and pack_pending(entry[0])):
+            if layer_id not in self._pack_low or (after_commit and pack_pending(entry[0], self._pack_low[layer_id])):
                 return
             low = self._pack_low.pop(layer_id)
             self._fids_lost(entry[0], lambda fid: fid >= low)

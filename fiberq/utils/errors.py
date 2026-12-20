@@ -408,24 +408,70 @@ def packs_on_save(layer) -> bool:
         return False
 
 
-def pack_pending(layer) -> bool:
+def pack_pending(layer, low) -> bool:
     """True when ``layer`` is a shapefile that still holds the records of features a save deleted, which QGIS packs
-    only once editing stops after a save with Save Layer Edits (measured on 3.40 and 4.4): its data provider counts
-    more features than it reads. With a filter on the layer the provider counts only the features that pass it, so
-    there the file's DBF says it (:func:`_dbf_marks_deleted`). Reads each feature's fid, or the DBF's mark of each
-    record, nothing more."""
+    only once editing stops after a save with Save Layer Edits (measured on 3.40 and 4.4). ``low`` is the lowest fid
+    such a save deleted: the file's DBF marks its record ``low`` deleted until the pack, which gives that record to a
+    later feature or ends the file before it, so the DBF's header and that record's first byte are read
+    (:func:`_dbf_record_deleted`). Where that DBF cannot be read, the data provider counts more features than it
+    reads, or, with a filter on the layer, where it counts only the features that pass it, the mark of every record
+    is read (:func:`_dbf_marks_deleted`)."""
     if not packs_on_save(layer):
         return False
     try:
         from qgis.core import QgsFeatureRequest
         provider = layer.dataProvider()
+        uri = provider.dataSourceUri()
+        marked = _dbf_record_deleted(uri, low)
+        if marked is not None:
+            return marked
         if provider.subsetString():
-            return _dbf_marks_deleted(provider.dataSourceUri())
+            return _dbf_marks_deleted(uri)
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
         return int(provider.featureCount()) > sum(1 for _feature in provider.getFeatures(request))
     except (AttributeError, RuntimeError) as exc:
         logger.warning("could not read whether %s waits for its pack: %s", layer, describe(exc))
         return False
+
+
+def _dbf_file(uri):
+    """The DBF file of the shapefile ``uri``: beside its .shp file, or, for a shapefile opened through its folder,
+    the one of the layer's name in that folder; None when there is none."""
+    import os
+    from qgis.core import QgsProviderRegistry
+    parts = QgsProviderRegistry.instance().decodeUri("ogr", str(uri))
+    path = parts.get("path") or str(uri).split("|")[0]
+    if os.path.isdir(path) and parts.get("layerName"):
+        stem = os.path.join(path, parts["layerName"])
+    elif path.lower().endswith(".shp"):
+        stem = path[:-4]
+    else:
+        return None
+    names = [name for name in (stem + ".dbf", stem + ".DBF") if os.path.isfile(name)]
+    return names[0] if names else None
+
+
+def _dbf_record_deleted(uri, fid):
+    """True when the DBF file of the shapefile ``uri`` marks its record ``fid`` deleted, False when it marks it a
+    feature's or holds no such record: its header and that record's first byte read. None when there is no such
+    file to read (:func:`_dbf_file`)."""
+    import struct
+    name = _dbf_file(uri)
+    if name is None:
+        return None
+    try:
+        with open(name, "rb") as handle:
+            head = handle.read(12)
+            if len(head) < 12:
+                return None
+            records, start, size = struct.unpack("<IHH", head[4:12])
+            if fid < 0 or fid >= records or size <= 0:
+                return False
+            handle.seek(start + fid * size)
+            return handle.read(1) == b"*"
+    except OSError as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", name, describe(exc))
+        return None
 
 
 def _dbf_marks_deleted(uri) -> bool:

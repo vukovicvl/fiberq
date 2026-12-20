@@ -2798,11 +2798,13 @@ def test_a_placement_reads_its_add_back_from_a_shapefile_only_when_it_saves_the_
     assert feature.id() == _fid_named(layer, "A") == 1
 
 
-def _dbf_records(layer):
-    """How many records the DBF of ``layer``'s shapefile holds, the deleted ones a save left there included, as its
-    header says: read from the file, not through QGIS."""
-    path = layer.dataProvider().dataSourceUri().split("|")[0]
-    with open(path[:-4] + ".dbf", "rb") as handle:
+def _dbf_records(layer, dbf=None):
+    """How many records the DBF of ``layer``'s shapefile, or the DBF file ``dbf``, holds, the deleted ones a save
+    left there included, as its header says: read from the file, not through QGIS."""
+    if dbf is None:
+        path = layer.dataProvider().dataSourceUri().split("|")[0]
+        dbf = path[:-4] + ".dbf"
+    with open(dbf, "rb") as handle:
         return struct.unpack("<I", handle.read(8)[4:8])[0]
 
 
@@ -2973,6 +2975,104 @@ def test_fiberq_undo_refuses_its_line_once_qgis_packed_a_shapefile_with_a_filter
     said = _undone(undo, layer)
     assert _names(layer) == ["A", "K1", "K2", "U"], said
     assert said == [(False, [_RENUMBERED])] * (2 if then == "a save that fails" else 1), said
+
+
+def _through_folder(project, tmp_path, layer):
+    """``layer``'s shapefile opened again through its folder, as '<folder>|layername=lines', in its place."""
+    project.removeMapLayer(layer.id())
+    folder = QgsVectorLayer("%s|layername=lines" % tmp_path, "Lines", "ogr")
+    assert folder.isValid() and folder.dataProvider().storageType() == "ESRI Shapefile", "premise: the folder opens"
+    project.addMapLayer(folder)
+    return folder
+
+
+class _CountedReads:
+    """A file opened by the code under test, which notes the length of each of its reads in ``reads``."""
+
+    def __init__(self, handle, reads):
+        self.handle, self.reads = handle, reads
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.handle.close()
+
+    def read(self, size=-1):
+        data = self.handle.read(size)
+        self.reads.append(len(data))
+        return data
+
+    def seek(self, *args):
+        return self.handle.seek(*args)
+
+
+@pytest.mark.parametrize("opened", ["its .shp file", "its folder", "a filter"])
+def test_pack_pending_reads_the_deletion_mark_of_the_lowest_deleted_record_of_a_shapefile_alone(
+        project, tmp_path, monkeypatch, opened):
+    """New API: pack_pending(layer, low). The user deletes K1, the second of Old, K1 and K2 saved in a shapefile
+    opened through its .shp file, through its folder, or with a filter, and saves with Save Layer Edits. While the
+    file's DBF still marks K1's record deleted, as QGIS 3.40 and 4.4 leave it until editing stops, a pack waits for
+    the lowest fid deleted, 1, read from the DBF's header and that record's first byte alone, with no feature read;
+    record 0, Old's, is a feature's. Once the save that stops editing packs the file, K2's record is at fid 1, and
+    nothing waits. QGIS 3.22 packs the file at Save Layer Edits."""
+    import fiberq.utils.errors as errors_module
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    if opened == "its folder":
+        layer = _through_folder(project, tmp_path, layer)
+    elif opened == "a filter":
+        assert layer.setSubsetString(_FILTER)
+    dbf = str(tmp_path / "lines.dbf")
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    reads = []
+    monkeypatch.setattr(errors_module, "open", lambda *args: _CountedReads(open(*args), reads), raising=False)
+    if _dbf_records(layer, dbf) == 3:
+        assert errors_module.pack_pending(layer, 1) is True
+        assert reads == [12, 1], reads
+        assert errors_module.pack_pending(layer, 0) is False
+    _saved(layer)
+    assert _dbf_records(layer, dbf) == 2, "premise: QGIS packed the file"
+    assert errors_module.pack_pending(layer, 1) is False
+    assert errors_module.pack_pending(layer, 2) is False
+
+
+def test_pack_pending_reads_the_data_provider_where_it_finds_no_dbf_file_to_read(project, tmp_path, monkeypatch):
+    """New API: pack_pending(layer, low). Where pack_pending finds no DBF file for a shapefile, a zipped one say, the
+    data provider says whether a pack waits, as it counts more features than it reads while the file still holds the
+    record of a feature a save deleted: it waits after the user deleted K1 and saved with Save Layer Edits, where
+    QGIS 3.40 and 4.4 leave K1's record in the file until editing stops, and no longer once the file is packed."""
+    import fiberq.utils.errors as errors_module
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    monkeypatch.setattr(errors_module, "_dbf_file", lambda _uri: None)
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    assert errors_module.pack_pending(layer, 1) is (_dbf_records(layer) == 3)
+    _saved(layer)
+    assert errors_module.pack_pending(layer, 1) is False
+
+
+def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_opened_through_its_folder(
+        project, tmp_path, lay):
+    """A placement tool adds A to a shapefile opened through its folder, holding Old, K1 and K2; the user deletes K1
+    and saves with Save Layer Edits. While the file still holds K1's record, as QGIS 3.40 and 4.4 leave it until
+    editing stops, A keeps its fid, and FiberQ Undo removes A; where QGIS packed the file at Save Layer Edits, as
+    QGIS 3.22 does, it refuses A and says why."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    layer = _through_folder(project, tmp_path, layer)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    kept = sorted(_names(layer))
+    held = _dbf_records(layer, str(tmp_path / "lines.dbf")) > len(kept)
+    said = _undone(undo, layer)
+    if held:
+        assert said == [(True, ["Undone: Added A (Lines)"])], said
+        kept.remove("A")
+    else:
+        assert said == [(False, [_RENUMBERED])], said
+    assert _names(layer) == kept, said
 
 
 def _change_type(layer, fid, target, monkeypatch, undo):
