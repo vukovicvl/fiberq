@@ -1101,7 +1101,16 @@ def test_every_mode_saves_a_cut_keeps_a_cable_whose_new_part_is_refused_and_answ
 #: back by hand, the part's end moved back onto N's end and the new part deleted, each in an edit command, as QGIS's
 #: tools make them (back); or the part that kept the feature cut again 5 m along and that later cut taken back with
 #: QGIS's Undo (againundone), then the first cut too (bothundone), and the first cut made again with QGIS's Redo
-#: (firstredone). A memory layer is in no transaction group.
+#: (firstredone); or the cut taken back by hand with the part's end moved back inside an edit command after a nested
+#: one ended in it (afterinner), or by a script, the line's shape set back and the new part deleted with no edit
+#: command (nocommand), or with the part's end moved back with no edit command and the new part deleted in one
+#: (baremove), or taken back by hand and then both edits undone and redone with QGIS's Undo and Redo (handredone);
+#: or, in one edit command, the part's end moved back onto N's end, a vertex of R moved and the part's end moved back
+#: to the cut, and that command undone and redone with QGIS's Undo and Redo (toandfro); or the cut taken back with
+#: QGIS's Undo and then N moved 3 m aside and back with no edit command (undoshift), or a vertex of R moved, so that
+#: the cut cannot be made again, and N's end moved 5 m on and back by hand (undothenhand); or a vertex of N moved
+#: before the cut, and then the Undo panel's jump two steps back and two forward (paneljump), or QGIS's Undo twice
+#: and Redo once (undoundoredo). A memory layer is in no transaction group.
 LATE_CASES = {
     "plain": ["memory-cables-cut", "gpkg-cables-cut", "memory-lines-cut", "gpkg-lines-cut", "memory-cables-recut",
               "gpkg-lines-recut", "memory-cables-nocut", "memory-cables-undocut", "gpkg-cables-undocut",
@@ -1109,13 +1118,19 @@ LATE_CASES = {
               "gpkg-lines-rollback", "memory-cables-reshape", "gpkg-cables-addvertex", "gpkg-lines-movefeat",
               "memory-lines-reshape", "memory-cables-undoredo", "gpkg-lines-undoredo", "memory-cables-undodup",
               "memory-cables-back", "gpkg-lines-back", "memory-cables-againundone", "memory-cables-bothundone",
-              "memory-cables-firstredone"],
+              "memory-cables-firstredone", "memory-cables-afterinner", "gpkg-lines-nocommand", "memory-cables-baremove",
+              "memory-cables-handredone", "gpkg-lines-handredone", "memory-cables-toandfro",
+              "memory-cables-undoshift", "memory-cables-undothenhand", "memory-cables-paneljump",
+              "gpkg-lines-undoundoredo"],
     "auto": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-addvertex",
              "gpkg-cables-reshape"],
     "buffered": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-undocut",
                  "gpkg-cables-dup", "memory-lines-rollback", "gpkg-lines-rollback", "memory-cables-movefeat",
                  "gpkg-cables-reshape", "gpkg-lines-addvertex", "gpkg-cables-undoredo", "gpkg-cables-undodup",
-                 "gpkg-cables-back", "gpkg-cables-againundone", "gpkg-cables-bothundone", "gpkg-cables-firstredone"],
+                 "gpkg-cables-back", "gpkg-cables-againundone", "gpkg-cables-bothundone", "gpkg-cables-firstredone",
+                 "gpkg-cables-afterinner", "gpkg-cables-nocommand", "gpkg-cables-baremove", "gpkg-cables-handredone",
+                 "gpkg-cables-toandfro", "gpkg-cables-undoshift", "gpkg-cables-undothenhand",
+                 "gpkg-cables-paneljump", "gpkg-cables-undoundoredo"],
 }
 
 LATE_DRIVER = r'''
@@ -1142,8 +1157,20 @@ for _kind in ("critical", "warning", "information", "question"):
 
 from support.fake_iface import FakeIface
 import fiberq.addons.infrastructure_cut as cut_module
+import fiberq.core.cut_links as cut_links
 from fiberq.main_plugin import FiberQPlugin
 from fiberq.utils.uuid_utils import ensure_uuid_field, is_blank
+
+# Each call of the queue's slot for a layer's undo stack, where the queue has one.
+MOVED = []
+if hasattr(cut_links.PendingCuts, "_stack_moved"):
+    _stack_moved = cut_links.PendingCuts._stack_moved
+
+    def stack_moved(self, *args):
+        MOVED.append(args)
+        return _stack_moved(self, *args)
+
+    cut_links.PendingCuts._stack_moved = stack_moved
 
 project = QgsProject.instance()
 project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
@@ -1259,6 +1286,10 @@ for case in CASES:
     elif action == "twins":
         twin = add(layer, "M", "LineString (0 0, 10 0, 20 0)")
     assert ensure_uuid_field(layer) and layer.fields().indexOf("fiberq_uuid") >= 0, "premise: the column was added"
+    if action in ("paneljump", "undoundoredo"):
+        layer.beginEditCommand("Vertex moved")
+        assert layer.moveVertex(0.0, 1.0, line.id(), 0)
+        layer.endEditCommand()
     cut, given = None, None
     if action == "twins":
         assert tool._split_feature_at_point(layer, layer.getFeature(twin.id()), QgsPointXY(12.0, 0.0))
@@ -1274,10 +1305,29 @@ for case in CASES:
             layer.undoStack().redo()
     elif action == "twins":
         assert layer.deleteFeature(line.id())
-    elif action in ("undocut", "undoredo", "undodup"):
+    elif action in ("undocut", "undoredo", "undodup", "undoshift", "undothenhand"):
         layer.undoStack().undo()
         if action == "undoredo":
             layer.undoStack().redo()
+        elif action == "undoshift":
+            for dy in (3.0, -3.0):
+                moved = layer.translateFeature(line.id(), 0.0, dy)
+                assert int(getattr(moved, "value", moved)) == 0, moved
+        elif action == "undothenhand":
+            layer.beginEditCommand("Vertex moved")
+            assert layer.moveVertex(0.0, 51.0, [f.id() for f in layer.getFeatures() if f["naziv"] == "R"][0], 0)
+            layer.endEditCommand()
+            for x in (25.0, 20.0):
+                layer.beginEditCommand("Vertex moved")
+                assert layer.moveVertex(x, 0.0, line.id(), 2)
+                layer.endEditCommand()
+    elif action == "paneljump":
+        index = layer.undoStack().index()
+        layer.undoStack().setIndex(index - 2)
+        layer.undoStack().setIndex(index)
+    elif action == "undoundoredo":
+        for step in ("undo", "undo", "redo"):
+            getattr(layer.undoStack(), step)()
     elif action in ("reshape", "addvertex", "movefeat"):
         layer.beginEditCommand(action)
         if action == "reshape":
@@ -1288,13 +1338,32 @@ for case in CASES:
             moved = layer.translateFeature(line.id(), 0.0, 5.0)
             assert int(getattr(moved, "value", moved)) == 0, moved
         layer.endEditCommand()
-    elif action == "back":
-        layer.beginEditCommand("Vertex moved")
+    elif action in ("back", "handredone", "afterinner", "baremove"):
+        if action != "baremove":
+            layer.beginEditCommand("outer" if action == "afterinner" else "Vertex moved")
+        if action == "afterinner":
+            layer.beginEditCommand("inner")
+            layer.endEditCommand()
         assert layer.moveVertex(20.0, 0.0, line.id(), 2)
-        layer.endEditCommand()
+        if action != "baremove":
+            layer.endEditCommand()
         layer.beginEditCommand("Features deleted")
         assert layer.deleteFeatures([f.id() for f in layer.getFeatures() if f["naziv"] == "N" and f.id() != line.id()])
         layer.endEditCommand()
+        if action == "handredone":
+            for step in ("undo", "undo", "redo", "redo"):
+                getattr(layer.undoStack(), step)()
+    elif action == "toandfro":
+        layer.beginEditCommand("Vertex moved")
+        assert layer.moveVertex(20.0, 0.0, line.id(), 2)
+        assert layer.moveVertex(0.0, 51.0, [f.id() for f in layer.getFeatures() if f["naziv"] == "R"][0], 0)
+        assert layer.moveVertex(12.0, 0.0, line.id(), 2)
+        layer.endEditCommand()
+        layer.undoStack().undo()
+        layer.undoStack().redo()
+    elif action == "nocommand":
+        assert layer.changeGeometry(line.id(), QgsGeometry.fromWkt("LineString (0 0, 10 0, 20 0)"))
+        assert layer.deleteFeatures([f.id() for f in layer.getFeatures() if f["naziv"] == "N" and f.id() != line.id()])
     elif action == "rollback":
         assert layer.rollBack(False)
         add(layer, "N2", "LineString (0 0, 10 0, 12 0)")
@@ -1306,6 +1375,12 @@ for case in CASES:
                                                     bool(pending._project_slots)]}
     if kind == "gpkg":
         seen["disk"] = lines(QgsVectorLayer(layer.source(), "disk", "ogr"), given)
+    # An edit after the save moves the layer's undo stack: the queue no longer hears it.
+    calls = len(MOVED)
+    if layer.isEditable() or layer.startEditing():
+        add(layer, "Z", "LineString (0 90, 5 90)")
+        layer.rollBack()
+    seen["held"].append(len(MOVED) > calls)
     RESULTS[case] = seen
     project.removeMapLayer(layer.id())
 print("RESULT " + json.dumps(RESULTS), flush=True)
@@ -1371,7 +1446,22 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
     the first cut nor the shapes the earlier cuts left, as before, or keeps those shapes alone). With the first cut
     taken back too, N is saved blank (bothundone; mutant: a part never parked), and once QGIS's Redo makes the first
     cut again, the part follows the shape that cut left and gets its ID (firstredone; mutant: a later cut keeps the
-    shape before the first cut alone, as before for the shapes the earlier cuts left)."""
+    shape before the first cut alone, as before for the shapes the earlier cuts left). A cut taken back outside an edit
+    command waits parked only until the layer's undo stack next moves, and then the part follows unless the stack's
+    index fell, as QGIS's Undo lowers it (``PendingCuts._stack_moved``, new). So N is saved with the cut's ID, where
+    before it waited parked and N was saved blank, when the part's end was moved back inside an edit command after a
+    nested one ended in it (afterinner), when a script set the line's shape back with no edit command (nocommand), when
+    the part's end was moved back with no edit command (baremove), and when the cut taken back by hand was then undone
+    and redone with QGIS's Undo and Redo (handredone). Mutant: a part parked outside an edit command never follows, as
+    before: these four fail. N is saved blank, as after QGIS's Undo of the cut alone, when after that Undo N was moved
+    aside and back with no edit command (undoshift), or a vertex of R was moved, so that the cut cannot be made again,
+    and N's end moved on and back by hand (undothenhand), and when QGIS's Undo took back the cut and a vertex of N moved
+    before it, and its Redo made that move again (undoundoredo) (mutants: a part parked outside an edit command always
+    follows; one already parked waits for the stack too). The Undo panel's jump back over the cut and forward again
+    gives the part its ID (paneljump), and so does a command that moves the part's end onto N's end and back, undone and
+    redone (toandfro; mutant: an edit of the part leaves the wait of an earlier edit in place). Guards: these five pass
+    on the commit before. After the save the queue no longer hears the layer's undo stack (mutant: the stack's slot
+    never disconnected)."""
     result, output = _late_in_mode(tmp_path, mode)
     for case, seen in sorted(result.items()):
         kind, which, action = case.split("-")
@@ -1379,16 +1469,17 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
         where = "%s in %s mode: %s\n%s" % (case, mode, seen, output)
         assert (seen["saved"], seen["cut"]) == (True, None if action == "nocut" else True), where
         swept = mode == "plain" and which == "cables"
-        if action in ("cut", "recut", "reshape", "addvertex", "movefeat", "undoredo", "againundone", "firstredone"):
+        if action in ("cut", "recut", "reshape", "addvertex", "movefeat", "undoredo", "againundone", "firstredone",
+                      "paneljump", "toandfro"):
             parts = [["N", 5.0, "own"], ["N", 7.0, "given"], ["N", 8.0, "own"]] if action == "recut" else [
-                ["N", 8.0, "own"], ["N", 15.0 if action == "reshape" else 12.0, "given"]]
+                ["N", 8.0, "own"], ["N", {"reshape": 15.0, "paneljump": 12.05}.get(action, 12.0), "given"]]
             assert seen["lines"] == sorted(parts), where
             waited = not (mode == "auto" and kind == "gpkg")
             assert seen["said"] == ([_GAVE.format(layer=layer)] if waited else []), where
-        elif action in ("nocut", "undocut", "bothundone"):
-            assert seen["lines"] == [["N", 20.0, "blank"]], where
+        elif action in ("nocut", "undocut", "bothundone", "undoshift", "undothenhand", "undoundoredo"):
+            assert seen["lines"] == [["N", 20.05 if action == "undoundoredo" else 20.0, "blank"]], where
             assert seen["said"] == ([_WITHOUT.format(layer=layer, count=1)] if swept else []), where
-        elif action == "back":
+        elif action in ("back", "afterinner", "nocommand", "baremove", "handredone"):
             assert seen["lines"] == [["N", 20.0, "given"]], where
             assert seen["said"] == [_GAVE.format(layer=layer)], where
         elif action == "twins":
@@ -1403,7 +1494,7 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
         else:
             assert seen["lines"] == [["N2", 12.0, "blank"]] and seen["said"] == [], where
         assert seen.get("disk", seen["lines"]) == seen["lines"], where
-        assert seen["held"] == [False, False, False], where
+        assert seen["held"] == [False, False, False, False], where
 
 
 # ---------------------------------------------------------------------------

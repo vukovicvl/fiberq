@@ -144,8 +144,11 @@ that shape, looked for in the shape's bounding box. While the line has its
 shape from before the cut again, after QGIS's Undo of the cut, the shape kept
 follows no edit and nothing is written for the part, until QGIS's Redo gives
 it the shape the cut left again; QGIS's Undo of a later cut of the part gives
-it the shape the earlier cut left, which it follows. A cut taken back by
-hand, in edits of the user's, is followed. When no such feature has the
+it the shape the earlier cut left, which it follows. A cut taken back by hand,
+in edits of the user's, is followed, and so is one taken back by a script or
+another plugin with no edit command, or taken back by hand and then undone and
+redone with QGIS's Undo and Redo: the index of the layer's undo stack, which
+QGIS's Undo lowers, tells QGIS's Undo from them. When no such feature has the
 part's shape, or more than one, as beside another line of that shape with no
 FiberQ ID, or when another part waiting matches the same feature, nothing is
 written, and the part is saved without an ID. In an automatic transaction
@@ -332,7 +335,7 @@ class _Late:
     dropped, and the part's shape as the edit buffer holds it, which follows the part's edits
     (:meth:`PendingCuts.late_id`)."""
 
-    __slots__ = ("value", "shape", "swept", "cuts", "before", "parked")
+    __slots__ = ("value", "shape", "swept", "cuts", "before", "parked", "pending")
 
     def __init__(self, value, shape, before=None):
         self.value = value
@@ -345,6 +348,11 @@ class _Late:
         self.cuts = [QgsGeometry(shape)]
         self.before = QgsGeometry(before) if before is not None else None
         self.parked = False
+        #: The index of the layer's undo stack and the line's shape when the part, following its edits, got the
+        #: line's shape from before its first cut outside an edit command, or None: the part waits parked until the
+        #: stack's index next changes, and then follows that shape unless the index fell, as QGIS's Undo lowers it
+        #: (:meth:`PendingCuts._stack_moved`).
+        self.pending = None
 
 
 class PendingCuts:
@@ -367,6 +375,9 @@ class PendingCuts:
         #: layer id -> (layer, [(signal name, slot)]), for the cable layers with families and the layers with
         #: parts waiting for their FiberQ ID.
         self._layers = {}
+        #: layer id -> (undo stack, slot), for the layers whose undo stack's indexChanged is connected
+        #: (:meth:`_undo_stack`).
+        self._stacks = {}
         #: The project signals connected, as (name, slot).
         self._project_slots = []
         self._timer = None
@@ -540,7 +551,14 @@ class PendingCuts:
                 self._project_slots.append((name, slot))
 
     def _disconnect(self, layer_id):
-        """Disconnect what :meth:`_connect` connected to the layer ``layer_id``."""
+        """Disconnect what :meth:`_connect` connected to the layer ``layer_id``, and its undo stack's indexChanged
+        where :meth:`_undo_stack` connected it."""
+        stack, moved = self._stacks.pop(layer_id, (None, None))
+        if stack is not None and not sip.isdeleted(stack):
+            try:
+                stack.indexChanged.disconnect(moved)
+            except (RuntimeError, TypeError) as e:
+                logger.warning(f"Cut infrastructure was not connected to the undo stack of layer {layer_id}: {e}")
         layer, slots = self._layers.pop(layer_id, (None, []))
         if layer is None or sip.isdeleted(layer):
             return      # a deleted layer took its connections with it
@@ -590,22 +608,58 @@ class PendingCuts:
         vertex moved or added or the feature moved, so that the save finds it. While the line has its shape from
         before its first cut again, after QGIS's Undo of the cut, the part waits parked, and once it has a shape a
         cut of it left again, after QGIS's Redo, it follows again; QGIS's Undo of a later cut of the part, which
-        gives it the shape the earlier cut left, leaves it following. QGIS's Undo and Redo run outside an edit
-        command of the layer, and the user's edits inside one (:meth:`_editing`): a cut taken back by hand, the
-        part's end moved back onto the line's end and the new part deleted, is followed, and the save gives the
-        line the cut's ID. Taken back so and then undone and redone with QGIS's Undo and Redo, the line has its
-        shape from before the cut again outside an edit command: the part waits parked, and the line is saved
-        without a FiberQ ID, which it gets when the project is next opened."""
+        gives it the shape the earlier cut left, leaves it following. The user's edits run inside an edit command of
+        the layer (:meth:`_editing`): a cut taken back by hand, the part's end moved back onto the line's end and the
+        new part deleted, is followed, and the save gives the line the cut's ID. QGIS's Undo and Redo run outside
+        one, as do the edits of a script or another plugin that opens none, and an edit made inside a command after a
+        nested one ended in it reads as outside one too, as does every edit in a QGIS with no
+        ``isEditCommandActive``: when such a change gives a part that follows its edits the line's shape from before
+        the cut, the part waits parked until the layer's undo stack next moves (:meth:`_stack_moved`), and stays
+        parked if its index fell, as QGIS's Undo lowers it, or else follows that shape. So a cut taken back by a
+        script, or by hand and then undone and redone with QGIS's Undo and Redo, is followed too. Each change of the
+        part's shape decides anew, and a part already parked that gets the line's shape from before the cut again,
+        whatever gives it, stays parked."""
         late = self._late.get(layer_id, {}).get(fid)
         if late is None:
             return
+        late.pending = None
         if late.before is not None and geometries_equal(geometry, late.before) and not self._editing(layer_id):
+            if not late.parked:
+                stack = self._undo_stack(layer_id)
+                late.pending = (stack.index(), QgsGeometry(geometry)) if stack is not None else None
             late.parked = True
         elif not late.parked:
             late.shape = QgsGeometry(geometry)
         elif any(geometries_equal(geometry, shape) for shape in late.cuts):
             late.parked = False
             late.shape = QgsGeometry(geometry)
+
+    def _undo_stack(self, layer_id):
+        """The undo stack of the layer ``layer_id``, its indexChanged connected to :meth:`_stack_moved` once, until
+        :meth:`_disconnect`; None for a layer gone."""
+        layer = self._layers.get(layer_id, (None, []))[0]
+        if layer is None or sip.isdeleted(layer):
+            return None
+        stack = layer.undoStack()
+        if stack is not None and layer_id not in self._stacks:
+            moved = functools.partial(self._stack_moved, layer_id)
+            stack.indexChanged.connect(moved)
+            self._stacks[layer_id] = (stack, moved)
+        return stack
+
+    def _stack_moved(self, layer_id, index, *_signal_extras):
+        """indexChanged of the undo stack of the layer ``layer_id``, which Qt emits once the change the stack records
+        ran: a part that got the line's shape from before its first cut outside an edit command (:meth:`_reshaped`)
+        stays parked where the index fell, as QGIS's Undo lowers it, and else follows that shape, which an edit made
+        outside an edit command, or QGIS's Redo, gave it."""
+        for late in self._late.get(layer_id, {}).values():
+            if late.pending is None:
+                continue
+            was, shape = late.pending
+            late.pending = None
+            if index >= was:
+                late.parked = False
+                late.shape = shape
 
     def _editing(self, layer_id):
         """True while an edit command of the layer ``layer_id`` runs: an edit of the user's (a vertex moved, the
