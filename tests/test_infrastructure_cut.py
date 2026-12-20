@@ -1099,20 +1099,23 @@ def test_every_mode_saves_a_cut_keeps_a_cable_whose_new_part_is_refused_and_answ
 #: added at 11 m (addvertex), or the part moved 5 m aside (movefeat); or the cut taken back with QGIS's Undo and
 #: made again with its Redo (undoredo), or cut beside D and taken back with QGIS's Undo (undodup); or the cut taken
 #: back by hand, the part's end moved back onto N's end and the new part deleted, each in an edit command, as QGIS's
-#: tools make them (back). A memory layer is in no transaction group.
+#: tools make them (back); or the part that kept the feature cut again 5 m along and that later cut taken back with
+#: QGIS's Undo (againundone), then the first cut too (bothundone), and the first cut made again with QGIS's Redo
+#: (firstredone). A memory layer is in no transaction group.
 LATE_CASES = {
     "plain": ["memory-cables-cut", "gpkg-cables-cut", "memory-lines-cut", "gpkg-lines-cut", "memory-cables-recut",
               "gpkg-lines-recut", "memory-cables-nocut", "memory-cables-undocut", "gpkg-cables-undocut",
               "memory-cables-dup", "gpkg-cables-dup", "memory-cables-twins", "memory-lines-rollback",
               "gpkg-lines-rollback", "memory-cables-reshape", "gpkg-cables-addvertex", "gpkg-lines-movefeat",
               "memory-lines-reshape", "memory-cables-undoredo", "gpkg-lines-undoredo", "memory-cables-undodup",
-              "memory-cables-back", "gpkg-lines-back"],
+              "memory-cables-back", "gpkg-lines-back", "memory-cables-againundone", "memory-cables-bothundone",
+              "memory-cables-firstredone"],
     "auto": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-addvertex",
              "gpkg-cables-reshape"],
     "buffered": ["memory-cables-cut", "gpkg-cables-cut", "gpkg-lines-cut", "memory-cables-undocut",
                  "gpkg-cables-dup", "memory-lines-rollback", "gpkg-lines-rollback", "memory-cables-movefeat",
                  "gpkg-cables-reshape", "gpkg-lines-addvertex", "gpkg-cables-undoredo", "gpkg-cables-undodup",
-                 "gpkg-cables-back"],
+                 "gpkg-cables-back", "gpkg-cables-againundone", "gpkg-cables-bothundone", "gpkg-cables-firstredone"],
 }
 
 LATE_DRIVER = r'''
@@ -1262,9 +1265,13 @@ for case in CASES:
     if action != "nocut":
         cut = tool._split_feature_at_point(layer, layer.getFeature(line.id()), QgsPointXY(12.0, 0.0))
         given = GIVEN[-1]
-    if action == "recut":
+    if action in ("recut", "againundone", "bothundone", "firstredone"):
         cut = tool._split_feature_at_point(layer, layer.getFeature(line.id()), QgsPointXY(5.0, 0.0))
         given = GIVEN[-1]
+        for _undone in range({"recut": 0, "againundone": 1, "bothundone": 2, "firstredone": 2}[action]):
+            layer.undoStack().undo()
+        if action == "firstredone":
+            layer.undoStack().redo()
     elif action == "twins":
         assert layer.deleteFeature(line.id())
     elif action in ("undocut", "undoredo", "undodup"):
@@ -1357,7 +1364,14 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
     hand, the part's end moved back onto N's end and the new part deleted, is no Undo of QGIS's, which runs outside
     an edit command: the part follows, and the line N is saved with the cut's ID, where before it waited parked as
     after QGIS's Undo, and N was saved blank (back; mutant: a part parked whether an edit command runs or not, as
-    before; the cut taken back with QGIS's Undo fails when the part is never parked)."""
+    before; the cut taken back with QGIS's Undo fails when the part is never parked). The part that kept N cut again
+    and that later cut taken back with QGIS's Undo has the shape the first cut left: it follows it, and the save
+    gives it its ID, where before the later cut had taken that shape for the line's shape before a cut, the part
+    waited parked, and N's 12 m part was saved blank (againundone; mutants: a later cut keeps neither the shape before
+    the first cut nor the shapes the earlier cuts left, as before, or keeps those shapes alone). With the first cut
+    taken back too, N is saved blank (bothundone; mutant: a part never parked), and once QGIS's Redo makes the first
+    cut again, the part follows the shape that cut left and gets its ID (firstredone; mutant: a later cut keeps the
+    shape before the first cut alone, as before for the shapes the earlier cuts left)."""
     result, output = _late_in_mode(tmp_path, mode)
     for case, seen in sorted(result.items()):
         kind, which, action = case.split("-")
@@ -1365,13 +1379,13 @@ def test_a_line_added_before_the_fiberq_id_column_keeps_the_cut_s_id_on_the_part
         where = "%s in %s mode: %s\n%s" % (case, mode, seen, output)
         assert (seen["saved"], seen["cut"]) == (True, None if action == "nocut" else True), where
         swept = mode == "plain" and which == "cables"
-        if action in ("cut", "recut", "reshape", "addvertex", "movefeat", "undoredo"):
+        if action in ("cut", "recut", "reshape", "addvertex", "movefeat", "undoredo", "againundone", "firstredone"):
             parts = [["N", 5.0, "own"], ["N", 7.0, "given"], ["N", 8.0, "own"]] if action == "recut" else [
                 ["N", 8.0, "own"], ["N", 15.0 if action == "reshape" else 12.0, "given"]]
             assert seen["lines"] == sorted(parts), where
             waited = not (mode == "auto" and kind == "gpkg")
             assert seen["said"] == ([_GAVE.format(layer=layer)] if waited else []), where
-        elif action in ("nocut", "undocut"):
+        elif action in ("nocut", "undocut", "bothundone"):
             assert seen["lines"] == [["N", 20.0, "blank"]], where
             assert seen["said"] == ([_WITHOUT.format(layer=layer, count=1)] if swept else []), where
         elif action == "back":

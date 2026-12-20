@@ -143,15 +143,16 @@ the layer's data source, on the one saved feature with no FiberQ ID that has
 that shape, looked for in the shape's bounding box. While the line has its
 shape from before the cut again, after QGIS's Undo of the cut, the shape kept
 follows no edit and nothing is written for the part, until QGIS's Redo gives
-it the shape the cut left again. A cut taken back by hand, in edits of the
-user's, is followed. When no such feature has the part's shape, or
-more than one, as beside another line of that shape with no FiberQ ID, or when
-another part waiting matches the same feature, nothing is written, and the
-part is saved without an ID. In an automatic transaction group the Cut's write
-goes into the data source and is kept, and nothing waits. A discard of the
-layer's edit session, the layer's removal, the project's clear and
-:meth:`PendingCuts.detach` drop what waits. The FiberQ ID sweep's line in the
-"FiberQ UUID" log tab leaves out the parts that wait
+it the shape the cut left again; QGIS's Undo of a later cut of the part gives
+it the shape the earlier cut left, which it follows. A cut taken back by
+hand, in edits of the user's, is followed. When no such feature has the
+part's shape, or more than one, as beside another line of that shape with no
+FiberQ ID, or when another part waiting matches the same feature, nothing is
+written, and the part is saved without an ID. In an automatic transaction
+group the Cut's write goes into the data source and is kept, and nothing
+waits. A discard of the layer's edit session, the layer's removal, the
+project's clear and :meth:`PendingCuts.detach` drop what waits. The FiberQ ID
+sweep's line in the "FiberQ UUID" log tab leaves out the parts that wait
 (:func:`given_after_save`; :mod:`fiberq.core.identity_sync`, step 6), and
 after the save a line there says how many got their ID, and another how many
 of the parts it left out are saved without one.
@@ -331,17 +332,17 @@ class _Late:
     dropped, and the part's shape as the edit buffer holds it, which follows the part's edits
     (:meth:`PendingCuts.late_id`)."""
 
-    __slots__ = ("value", "shape", "swept", "cut", "before", "parked")
+    __slots__ = ("value", "shape", "swept", "cuts", "before", "parked")
 
     def __init__(self, value, shape, before=None):
         self.value = value
         self.shape = QgsGeometry(shape)
         #: True once the FiberQ ID sweep left the part out of its line at a save (:func:`given_after_save`).
         self.swept = False
-        #: The part's shape as the cut left it, and the line's before the cut, or None: while the line has that
-        #: shape again, after QGIS's Undo of the cut, the part waits parked, and nothing is written for it, until
-        #: it has the shape the cut left again, after QGIS's Redo.
-        self.cut = QgsGeometry(shape)
+        #: The part's shape as each cut of it left it, the earliest first, and the line's before its first cut, or
+        #: None: while the line has that shape again, after QGIS's Undo of the cut, the part waits parked, and
+        #: nothing is written for it, until it has a shape a cut left again, after QGIS's Redo.
+        self.cuts = [QgsGeometry(shape)]
         self.before = QgsGeometry(before) if before is not None else None
         self.parked = False
 
@@ -442,7 +443,9 @@ class PendingCuts:
         ID, the FiberQ ID ``value``: when the edit buffer dropped it, it waits for the layer's save, with the
         part's shape as the edit buffer holds it, which follows the part's edits, and ``before``, the line's shape
         before the cut, which tells QGIS's Undo of the cut; a later cut of the part takes its place (the module
-        docstring). True when it waits."""
+        docstring), and while the part follows its edits, the later cut keeps the line's shape before the first cut
+        and the shapes the earlier cuts left, so that QGIS's Undo of the later cut, which gives the part the shape an
+        earlier cut left, leaves it following. True when it waits."""
         index = layer.fields().indexOf(FIBERQ_UUID_FIELD)
         if index < 0 or not _text(value) or is_passthrough(layer):
             return False
@@ -450,7 +453,13 @@ class PendingCuts:
         values = feature.attributes()
         if not feature.isValid() or (index < len(values) and not is_blank(values[index])):
             return False
-        self._late.setdefault(layer.id(), {})[fid] = _Late(_text(value), feature.geometry(), before)
+        waiting = self._late.setdefault(layer.id(), {})
+        earlier = waiting.get(fid)
+        late = _Late(_text(value), feature.geometry(), before)
+        if earlier is not None and earlier.before is not None and not earlier.parked:
+            late.before = QgsGeometry(earlier.before)
+            late.cuts = earlier.cuts + late.cuts
+        waiting[fid] = late
         self._connect(layer)
         return True
 
@@ -579,13 +588,14 @@ class PendingCuts:
     def _reshaped(self, layer_id, fid, geometry, *_signal_extras):
         """``geometryChanged``: the shape of a part waiting for its FiberQ ID (:meth:`late_id`) follows its edits, a
         vertex moved or added or the feature moved, so that the save finds it. While the line has its shape from
-        before the cut again, after QGIS's Undo of the cut, the part waits parked, and once it has the shape the
-        cut left again, after QGIS's Redo, it follows again. QGIS's Undo and Redo run outside an edit command of
-        the layer, and the user's edits inside one (:meth:`_editing`): a cut taken back by hand, the part's end
-        moved back onto the line's end and the new part deleted, is followed, and the save gives the line the
-        cut's ID. Taken back so and then undone and redone with QGIS's Undo and Redo, the line has its shape from
-        before the cut again outside an edit command: the part waits parked, and the line is saved without a
-        FiberQ ID, which it gets when the project is next opened."""
+        before its first cut again, after QGIS's Undo of the cut, the part waits parked, and once it has a shape a
+        cut of it left again, after QGIS's Redo, it follows again; QGIS's Undo of a later cut of the part, which
+        gives it the shape the earlier cut left, leaves it following. QGIS's Undo and Redo run outside an edit
+        command of the layer, and the user's edits inside one (:meth:`_editing`): a cut taken back by hand, the
+        part's end moved back onto the line's end and the new part deleted, is followed, and the save gives the
+        line the cut's ID. Taken back so and then undone and redone with QGIS's Undo and Redo, the line has its
+        shape from before the cut again outside an edit command: the part waits parked, and the line is saved
+        without a FiberQ ID, which it gets when the project is next opened."""
         late = self._late.get(layer_id, {}).get(fid)
         if late is None:
             return
@@ -593,7 +603,7 @@ class PendingCuts:
             late.parked = True
         elif not late.parked:
             late.shape = QgsGeometry(geometry)
-        elif geometries_equal(geometry, late.cut):
+        elif any(geometries_equal(geometry, shape) for shape in late.cuts):
             late.parked = False
             late.shape = QgsGeometry(geometry)
 
