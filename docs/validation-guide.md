@@ -212,7 +212,7 @@ tools can key on them; only the prose is translated. The JSON carries a
 ## 6. Try it on the demo project
 
 The repository ships a small, deliberately imperfect design in
-[`docs/samples/`](samples/) — thirteen of the fifteen rules fire, each from exactly
+[`docs/samples/`](samples/) — thirteen of the fifteen rules fire (twelve of fourteen before FiberQ 1.8.0), each from exactly
 one planted fault, alongside the report it produces.
 
 1. Open `docs/samples/demo_project.qgz`.
@@ -222,6 +222,8 @@ one planted fault, alongside the report it produces.
 4. Double-click a row to jump to it.
 5. **Plugins → FiberQ → Recalculate lengths…**, then validate again: the D3
    finding goes away and the warning count drops to 9.
+   From FiberQ 1.8.0 rule D4 adds one warning: FiberQ 1.7.0 shows 4 errors,
+   9 warnings and 1 info here, and 8 warnings after recalculating.
 
 The data is synthetic — invented coordinates in an empty stretch of the Adriatic,
 at a European latitude so the Web Mercator scale factor is realistic. No real

@@ -20,7 +20,7 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
 | Fast | `pure` | the python image, with no QGIS | the 45 test files that import with no QGIS, GDAL or Qt: 660 of their tests run, and the 493 that do not stop on QGIS or GDAL are its pure items (492 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,717 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,717 tests on each leg | 19 to 44 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 23 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -635,8 +635,9 @@ processes need QGIS.
 The counts are those of the current tree: v1.8.0 added 2 tests to `tests/test_cable_path_across_routes.py` and
 27 to `tests/test_layer_ensure.py`, on GeoPackages, a CSV file and a saved project too (Change element type,
 Place element and Place Joint Closure keep the element in the file, Lay cable takes such an element for a cable
-end, Draw route snaps to it, and Change element type offers its type first), and they are unclaimed v1.8.0
-work, not WP5's.
+end, Draw route snaps to it, and Change element type offers its type first), and 1 to
+`tests/test_relations_candidates.py` (only a layer that gives a candidate is asked where its FiberQ ID column
+is); they are unclaimed v1.8.0 work, not WP5's.
 
 The app stages run `tests/app/` with `ci/app-smoke.sh` ([The app smoke](#the-app-smoke)).
 
