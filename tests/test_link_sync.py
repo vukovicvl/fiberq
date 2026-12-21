@@ -1003,9 +1003,17 @@ APP.initQgis()
 
 from qgis.PyQt.QtWidgets import QMessageBox
 
-# No window is expected; one would wait for a click until the time limit.
+# A window would wait for a click until the time limit: each is recorded and printed instead.
+DIALOGS = []
+
+
+def dialog(kind, *args):
+    DIALOGS.append([kind] + [str(arg) for arg in args[1:3]])
+    print("DIALOG", kind, args[1:3], flush=True)
+
+
 for _kind in ("critical", "warning", "information", "question"):
-    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: print("DIALOG", _k, a[1:3], flush=True)))
+    setattr(QMessageBox, _kind, staticmethod(lambda *a, _k=_kind, **k: dialog(_k, *a)))
 
 from support.fake_iface import FakeIface
 from fiberq.core import link_sync
@@ -1158,6 +1166,24 @@ if CASE == "refused_then_auto":
     assert poles.startEditing()
     add(poles, point(-20.0), naziv="P-2")
     LINES.append(["group saved", poles.commitChanges()])
+elif CASE.startswith("menu"):
+    # FiberQ Toolbar > Selection > Delete selected of the 30 m loop, triggered as a click triggers it:
+    # QAction.trigger() emits triggered(checked). What a slot raises is recorded instead of ending the process.
+    ERRORS = []
+    sys.excepthook = lambda kind, value, tb: ERRORS.append("%s: %s" % (kind.__name__, value))
+    if CASE == "menu_auto":
+        group("auto")
+        assert poles.startEditing()     # the user's session, which opens the whole group
+    elif CASE == "menu_open":
+        assert slacks.startEditing()
+    slacks.selectByIds([fid_of(slacks, "s-30")])
+    plugin.action_del.trigger()
+    LINES.append(["errors", ERRORS])
+    if CASE == "menu_auto":
+        LINES.append(["cables counted", cables.featureCount(), len(list(cables.getFeatures()))])
+        LINES.append(["saved", poles.commitChanges()])
+    elif CASE == "menu_open":
+        LINES.append(["saved", slacks.commitChanges()])
 else:
     group(CASE.split("_")[0])
     assert slacks.startEditing()
@@ -1184,7 +1210,7 @@ with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % PATH, uri=True)) as 
     DISK = {name: [slack, total] for name, slack, total in
             db.execute('SELECT naziv, slack_m, total_len_m FROM "Underground_cables"')}
     LOOPS = sorted(row[0] for row in db.execute('SELECT duzina_m FROM "Optical_slack"'))
-print("RESULT " + json.dumps({"disk": DISK, "loops": LOOPS, "writes": WRITES, "lines": LINES,
+print("RESULT " + json.dumps({"disk": DISK, "loops": LOOPS, "writes": WRITES, "lines": LINES, "dialogs": DIALOGS,
                               "warnings": [w for w in WARNINGS if "slack total" in w]}), flush=True)
 plugin.unload()
 print("DONE", flush=True)
@@ -1223,6 +1249,37 @@ def test_every_edit_mode_saves_slack_edits_with_every_hook_attached(tmp_path, ca
     assert result["writes"] == [], output
     if case == "auto":
         assert len(result["warnings"]) == 1 and "transaction groups" in result["warnings"][0], output
+
+
+@pytest.mark.parametrize("case", ["menu", "menu_open", "menu_auto"])
+def test_delete_selected_from_its_menu_entry_deletes_the_loop_and_retotals_its_cable(tmp_path, case):
+    """FiberQ Toolbar > Selection > Delete selected of the 30 m loop, triggered as a click triggers it, on the
+    plugin started as QGIS starts it: no Python error, and C-1 holds 40 m and 160.52 m in the end. With the slack
+    layer not in edit mode the loop is deleted and saved at once; in the user's open session the delete joins it
+    and their save re-totals C-1; in an automatic transaction group the user has open, the delete and the total
+    join the group, and the cable layer counts its two cables until the group is saved (an IN query by FiberQ ID
+    there left it counting the one it matched), though QGIS 3.22 refuses the total there, as for FiberQ 1.7.0.
+    Before, the menu entry handed ``delete_selected`` the action's ``checked`` through its decorator, which raised
+    "takes 1 positional argument but 2 were given", and nothing was deleted (tests/test_slot_arguments.py)."""
+    code, result, output = _child(tmp_path, case)
+    assert code == 0 and result is not None, "exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert result["lines"][0] == ["errors", []], output
+    if case == "menu":
+        said = "Deleted 1 selected features from all layers."
+    else:
+        said = ("1 of the selected features were in layers that were already in edit mode, so their deletion is not "
+                "saved yet. Use Layer > Save Layer Edits when you are ready.")
+        assert result["lines"][1:] == ([["saved", True]] if case == "menu_open" else
+                                       [["cables counted", 2, 2], ["saved", True]]), output
+    assert result["dialogs"] == [["information", "Delete", said]], output
+    assert result["loops"] == [40.0], output
+    if case == "menu_auto" and Qgis.QGIS_VERSION_INT < 34000:
+        # On QGIS 3.22 the open group refuses the cable's new total (GDAL: "database is locked"; FiberQ says the
+        # cable would not take it), as it refuses FiberQ 1.7.0's there: C-1 keeps 70 m and 190.52 m.
+        assert result["disk"]["C-1"] == _figures([70.0, C1 + 70.0]), output
+    else:
+        assert result["disk"]["C-1"] == _figures([40.0, C1 + 40.0]), output
+    assert len(result["writes"]) == 1, output
 
 
 def test_undo_and_redo_before_the_save_leave_what_the_save_counts(tmp_path):

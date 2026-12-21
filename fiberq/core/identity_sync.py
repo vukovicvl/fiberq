@@ -258,10 +258,29 @@ def namesake_names(layers, source_of) -> set:
     return {name for name, held in sources.items() if len(held) > 1}
 
 
+def _in_open_transaction(layer) -> bool:
+    """True for a layer read through OGR, a GeoPackage say, whose edits go straight into a transaction of its
+    data source: an automatic transaction group whose edit session is open."""
+    if layer.providerType() != "ogr":
+        return False
+    provider = layer.dataProvider()
+    return provider is not None and provider.transaction() is not None
+
+
 def _read_holders(layer, index, values):
-    """``(fid, value)`` of each feature of ``layer`` holding one of ``values``, once each."""
+    """``(fid, value)`` of each feature of ``layer`` holding one of ``values``, once each.
+
+    Such a layer in an open transaction is read whole, its values compared here: there an IN query left the
+    layer counting only the rows it matched (measured on QGIS 3.22, 3.40 and 4.4: ``featureCount()`` 1 for 3
+    cables, until the group was saved or rolled back, and on 3.22 after the rollback too; and 1 for 2 cables
+    after Delete selected of a slack loop).
+    """
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([index])
-    if layer.providerType() == "memory" and len(values) > MEMORY_IN_LIMIT:
+    if layer.providerType() == "memory":
+        whole = len(values) > MEMORY_IN_LIMIT
+    else:
+        whole = _in_open_transaction(layer)
+    if whole:
         requests = [request]
     else:
         ordered = sorted(values)
@@ -293,7 +312,7 @@ def holders_of(project, uuids, first_layer=None, layers=None, stop=None) -> Dict
     value: it is not looked for in the layers after. Blank values are left out;
     a layer without the ``fiberq_uuid`` column holds nothing. One IN query per
     layer (in chunks of 500 values), or on the memory provider, above 16 values,
-    one read of the column.
+    and through OGR in an open transaction, one read of the column.
     """
     wanted = {str(value) for value in uuids if not uuid_utils.is_blank(value)}
     found = {value: [] for value in wanted}

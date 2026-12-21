@@ -72,7 +72,11 @@ class SelectionUI:
         #: ("the selected features"). Must read as clearly more dangerous than
         #: "Clear selection" above, which merely deselects.
         core.action_del = QAction(icon_del, self.tr('Delete selected'), core.iface.mainWindow())
-        core.action_del.triggered.connect(core.delete_selected)
+        # Through a lambda that takes triggered's "checked" and drops it:
+        # delete_selected has a decorator (link_sync.fiberq_retotals) whose
+        # wrapper takes any arguments, so connected straight it would be
+        # handed "checked" and raise TypeError (tests/test_slot_arguments.py).
+        core.action_del.triggered.connect(lambda _checked=False: core.delete_selected())
         core.actions.append(core.action_del)
         self.menu.addAction(core.action_del)
 
