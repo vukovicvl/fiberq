@@ -417,8 +417,9 @@ def pack_pending(layer, low) -> bool:
     reads, or, with a filter on the layer, where it counts only the features that pass it, the mark of every record
     is read (:func:`_dbf_marks_deleted`). A shapefile in a zip file (.shz, .shp.zip) has no DBF file to read, and
     QGIS 3.40 and 4.4 read it as it was before such a save until editing stops, the features the save deleted
-    included: so it counts as packed from the save that deleted features on, and FiberQ Undo refuses the places it
-    recorded at the lowest fid deleted or above rather than guess which feature holds them now."""
+    included: there the answer is False at the save that deleted features, so the places FiberQ Undo recorded at
+    the lowest fid deleted or above are dropped at that save, and FiberQ Undo refuses them rather than guess which
+    feature holds them now."""
     if not packs_on_save(layer):
         return False
     try:
@@ -441,7 +442,8 @@ def _dbf_file(uri, provider=None):
     """The DBF file of the shapefile ``uri``: beside its .shp file, or, for a shapefile opened through its folder,
     the one of the layer's name in that folder; None when there is none. A folder opened by a layer's index
     ("<folder>|layerid=N"), or alone, which opens its layer of index 0, names no layer: there the entry of that
-    index in the list of layers of ``provider``, the layer's data provider, gives the name."""
+    index in the list of layers of ``provider``, the layer's data provider, gives the name, every field between the
+    index and the last four, as QGIS writes a name that holds the list's separator as it is."""
     import os
     from qgis.core import QgsProviderRegistry
     parts = QgsProviderRegistry.instance().decodeUri("ogr", str(uri))
@@ -453,10 +455,12 @@ def _dbf_file(uri, provider=None):
             index = str(int(parts.get("layerId")))
         except (TypeError, ValueError):
             index = "0"
+        separator = QgsDataProvider.sublayerSeparator()
         for entry in provider.subLayers():
-            fields = entry.split(QgsDataProvider.sublayerSeparator())
-            if len(fields) > 1 and fields[0] == index:
-                layer_name = fields[1]
+            # index, name, feature count, geometry type, geometry column, driver: a name may hold the separator
+            fields = entry.split(separator)
+            if len(fields) >= 6 and fields[0] == index:
+                layer_name = separator.join(fields[1:-4])
                 break
     if os.path.isdir(path) and layer_name:
         stem = os.path.join(path, layer_name)
