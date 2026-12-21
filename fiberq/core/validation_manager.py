@@ -382,5 +382,24 @@ def _project_schema_version(project) -> str:
 def _feature_counts(ctx: ValidationContext) -> Dict[str, int]:
     counts: Dict[str, int] = {}
     for canonical, layers in ctx.layers_by_canonical.items():
-        counts[canonical] = sum(lyr.featureCount() for lyr in layers)
+        counts[canonical] = sum(_feature_count(lyr) for lyr in layers)
     return counts
+
+
+def _feature_count(layer) -> int:
+    """``layer.featureCount()``, or, where the provider cannot count, the layer's features, read with no geometry
+    and no attributes.
+
+    A count QGIS gives is used as it is; a negative one, "not counted", is never added to the total Validate
+    shows. QGIS 3.40 and later answer -1 for a GeoPackage table whose count the file does not keep
+    (``gpkg_ogr_contents``) once the connection they read the file through can no longer read it: a connection
+    opened read-only and without locks, which cannot read a file a connection for writing, an edit session's
+    say, has switched to WAL mode ("unable to open database file" in the log). The table's features still come
+    back when they are read (measured on QGIS 3.40.15, 4.2.3 and 4.4.0).
+    """
+    count = layer.featureCount()
+    if count >= 0:
+        return count
+    from qgis.core import QgsFeatureRequest
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
+    return sum(1 for _ in layer.getFeatures(request))

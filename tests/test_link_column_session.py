@@ -178,6 +178,27 @@ def test_a_qgis_that_reads_with_locks_gets_the_column_through_the_provider(insta
     assert slack.fields().indexOf("cable_uuid") >= 0
 
 
+def test_validate_counts_the_features_of_a_table_qgis_no_longer_counts_while_a_layer_is_edited(instance, tmp_path):
+    """QGIS's own edit session on one layer of a GeoPackage leaves QGIS 3.40, 4.2 and 4.4 unable to count a table
+    of the file whose count the file does not keep (-1), as the column did: Validate's total counts that table's
+    features one by one, and every other count is taken as QGIS gives it (7 in all). Before, and in 1.7.0, the total
+    was 2 there (mutant: the count QGIS gives added as it is)."""
+    from fiberq.core import validation_manager as vm
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    layers = [_open(instance, path, "Underground_cables", "Underground cables"),
+              _open(instance, path, "Optical_slack", "Optical slack"),
+              _open(instance, path, "Transition_pipes", "Transition pipes")]
+    assert layers[0].startEditing()
+    try:
+        counts = vm.run_validation(instance).feature_counts
+    finally:
+        layers[0].rollBack()
+    assert {name: counts.get(name) for name in ("Underground cables", "Optical slack", "Transition pipes")} == {
+        "Underground cables": 2, "Optical slack": 1, "Transition pipes": 4}, counts
+
+
 # ---------------------------------------------------------------------------
 # Transaction groups, in a child process
 # ---------------------------------------------------------------------------
