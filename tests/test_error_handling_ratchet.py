@@ -568,6 +568,10 @@ CRITICAL = {
     }),
     "fiberq/core/cable_links.py": frozenset({
         "ensure_link_field",
+        # v1.8.0, unclaimed: the add of that column itself, through an SQLite
+        # connection of its own or the provider in an update mode of its own.
+        "_add_link_column",
+        "_add_column_apart",
         "keep_links_in_buffer",
         "_keep_row",
         "_Keeper.write",
@@ -1104,8 +1108,12 @@ def test_d_package_wide_silence_does_not_grow():
 #: (v1.8.0), in core/cut_links.py: the write, once the layer is saved, of the
 #: FiberQ ID a cut gave the part that keeps the feature of a line added before
 #: its layer's data source got the column, which the edit buffer dropped
-#: (PendingCuts._give_late). No R-row moved.
-HARDENED_FUNCTIONS = 301
+#: (PendingCuts._give_late). No R-row moved. Then two, unclaimed (v1.8.0), in
+#: core/cable_links.py: the add of the column a project open gives a slack or
+#: fibre break layer, through an SQLite connection of its own or the provider
+#: in an update mode of its own (_add_link_column, _add_column_apart). No
+#: R-row moved.
+HARDENED_FUNCTIONS = 303
 HARDENED_FILES = 32
 
 

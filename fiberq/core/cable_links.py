@@ -140,12 +140,14 @@ version.
 """
 
 import os
+import re
 import sqlite3
 from collections import Counter, namedtuple
 from contextlib import closing, contextmanager
 from urllib.parse import quote
 
-from qgis.core import QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry, QgsVectorLayer, QgsWkbTypes
+from qgis.core import (Qgis, QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry, QgsVectorLayer,
+                       QgsWkbTypes)
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
@@ -481,6 +483,83 @@ def _file_locked(path, asked) -> bool:
     return asked[real]
 
 
+def _read_without_locks() -> bool:
+    """True when QGIS reads a GeoPackage nobody edits through a connection opened read-only and without locks: QGIS
+    3.24 and later with GDAL 3.4.2 and later, whose NOLOCK open option it uses ("OGR provider: only enable
+    journal_mode = wal when editing", in QGIS's change log). Before, QGIS opens the file for writing from the
+    start, as QGIS 3.22 does (measured on 3.22.16)."""
+    try:
+        from osgeo import gdal
+    except ImportError:
+        return False
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)", getattr(gdal, "__version__", ""))
+    return bool(found) and Qgis.QGIS_VERSION_INT >= 32400 and tuple(map(int, found.groups())) >= (3, 4, 2)
+
+
+def _rollback_journal(path) -> bool:
+    """True when ``path`` is an SQLite file in a rollback journal mode: byte 18 of its header, the file format's
+    write version, is 1 (2 is WAL mode). Read from the file, not through a connection, so asking changes nothing."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return False
+    return header[:16] == b"SQLite format 3\x00" and header[18:19] == b"\x01"
+
+
+def _add_column_apart(layer, path) -> bool:
+    """Add the ``cable_uuid`` column to the GeoPackage table ``layer`` reads, through an SQLite connection of this
+    function's own, closed before it returns, and read the layer again so that it has the column. False when the
+    layer's source names no table, or SQLite refuses: the caller then asks the provider, which says why."""
+    table = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("layerName") or ""
+    if not table:
+        return False
+    try:
+        with closing(sqlite3.connect("file:%s?mode=rw" % quote(os.path.realpath(path)), uri=True, timeout=0,
+                                     isolation_level=None)) as db:
+            db.execute('ALTER TABLE "%s" ADD COLUMN "%s" TEXT' % (table.replace('"', '""'), CABLE_UUID_FIELD))
+    except sqlite3.Error:
+        # A read-only file, say: the provider is asked next, and reports the refusal as it always has.
+        return False
+    layer.reload()
+    return True
+
+
+def _add_link_column(layer, provider, path, errors) -> bool:
+    """Add the ``cable_uuid`` column to the data source of ``layer``, leaving the rest of the session as it was.
+
+    QGIS 3.24 and later read the layers of a GeoPackage nobody edits through one connection, opened read-only and
+    without locks, in the file's rollback journal mode (:func:`_read_without_locks`). A column added through the
+    provider opens a second connection, for writing, which switches the file to WAL mode and stays open for the rest
+    of the session (measured on QGIS 3.40.15, 4.2.3 and 4.4.0). The first connection cannot read a file in WAL mode:
+    from then on the other layers of the file fail to count their features ("unable to open database file" in the
+    log, -1 for a table whose count the file does not keep, so a wrong total in Validate). And in an automatic
+    transaction group the layer writes its next feature through the connection kept open, beside the group's, which
+    holds the file's lock: "database is locked", and that feature is not saved.
+
+    So a GeoPackage QGIS reads that way (:func:`_read_without_locks`), in a rollback journal mode, gets the
+    column through an SQLite connection of its own (:func:`_add_column_apart`), with the statement GDAL runs for
+    it, and keeps its journal mode. Any other GeoPackage, and one SQLite refuses the column, gets it through the
+    provider inside an update mode of its own, left at once, so that no connection stays open: a file in WAL
+    mode, which QGIS reads with locks, and every GeoPackage of a QGIS that opens it for writing from the start,
+    as 3.22 does, where the layer read again would leave its transaction group (measured on 3.22.16, the file in
+    either journal mode). Any other data source, a layer set read-only and a data source that takes no new
+    columns go to :func:`add_columns` as before.
+    """
+    field = new_field(CABLE_UUID_FIELD, FieldType.String)
+    takes_columns = bool(provider.capabilities() & provider.Capability.AddAttributes)
+    if provider.storageType() != "GPKG" or layer.readOnly() or not takes_columns:
+        return add_columns(layer, [field], errors)
+    if _rollback_journal(path) and _read_without_locks() and _add_column_apart(layer, path):
+        return True
+    entered = provider.enterUpdateMode()
+    try:
+        return add_columns(layer, [field], errors)
+    finally:
+        if entered:
+            provider.leaveUpdateMode()
+
+
 def ensure_link_field(layer, asked=None) -> bool:
     """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
@@ -488,9 +567,9 @@ def ensure_link_field(layer, asked=None) -> bool:
     folder on this computer (:func:`_alterable_at_open`): a database table,
     read through OGR or another provider, and a file inside an archive are
     never altered when a project is opened, and nothing is logged for them.
-    Straight to the provider, as
-    :func:`~fiberq.utils.uuid_utils.ensure_uuid_field` adds its column, so no
-    session is started or committed, and marked as FiberQ's. A layer being
+    Never through an edit session, so no session is started or committed, and
+    in a way that leaves the rest of the session as it was
+    (:func:`_add_link_column`), and marked as FiberQ's. A layer being
     edited is left for the next open: a column added there would join the
     user's open session. So is a layer in a GeoPackage or SQLite file that
     another program has locked (:func:`_file_locked`; ``asked`` keeps the
@@ -518,7 +597,7 @@ def ensure_link_field(layer, asked=None) -> bool:
                                f"{CABLE_UUID_FIELD} column is added when the project is next opened")
                 return False
             log_only = OperationErrors(f"Adding the {CABLE_UUID_FIELD} column")
-            if not add_columns(layer, [new_field(CABLE_UUID_FIELD, FieldType.String)], log_only):
+            if not _add_link_column(layer, provider, path, log_only):
                 return False
             if provider.fields().indexOf(CABLE_UUID_FIELD) < 0:
                 logger.warning(f"'{layer.name()}' did not keep its new {CABLE_UUID_FIELD} column")
