@@ -541,12 +541,16 @@ def _read_by_another(layer, path, table) -> bool:
 def _read_again(layers) -> None:
     """Read each of ``layers`` again (QgsVectorLayer.reload), keeping its selection, which QGIS clears when it reads
     a layer again: a column added changes no feature number. The edit buffer and the undo stack of a layer being
-    edited are QGIS's own, and stay."""
+    edited are QGIS's own, and stay. Each layer is then counted at once, and QGIS keeps that count: a layer read
+    again forgets the count it had, and in a file in a rollback journal mode the connection it then reads through,
+    opened read-only and without locks, cannot count a table once an edit session has switched the file to WAL mode
+    (-1 for a table whose count the file does not keep, and "unable to open database file" in GDAL's log)."""
     for layer in layers:
         selected = layer.selectedFeatureIds()
         layer.reload()
         if selected:
             layer.selectByIds(selected)
+        layer.featureCount()
 
 
 def _file_layers(project, real) -> list:

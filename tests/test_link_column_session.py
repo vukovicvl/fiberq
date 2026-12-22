@@ -10,7 +10,8 @@ cannot read a file in WAL mode: the other layers of the GeoPackage failed their 
 file" in the log, and -1 for a table whose count the file does not keep, which Validate added to its total). And in
 a transaction group the slack layer wrote its next feature through the connection kept open, beside the group's,
 which held the file's lock: "database is locked", and the loop was not saved. QGIS 3.22 opens a GeoPackage for
-writing from the start, in WAL mode: none of this happened there, and the tests of it pass there before and after.
+writing from the start, in WAL mode: none of this happened there, and the tests of it pass there before and after,
+but for those of the counts the open keeps, which are skipped there: the open reads no layer again on that QGIS.
 
 The transaction groups run in a child process each, as in tests/test_cable_links.py: QGIS's transaction groups
 and the plugin started as QGIS starts it are kept out of the test process, and a crash takes the child alone.
@@ -98,13 +99,14 @@ def _open(project, path, table, name):
     return layer
 
 
-def _network(path):
+def _network(path, ids=("u-c1", "u-c2")):
     """Cables C-1 and C-2, a 1.7.0 slack layer with one loop and four transition pipes, in one GeoPackage written
     as QGIS writes one. The file keeps no count for the pipes (``gpkg_ogr_contents``), as a GeoPackage another
-    program wrote can have: QGIS then counts them in the file each time it is asked."""
+    program wrote can have: QGIS then counts them in the file each time it is asked. ``ids``: the cables' FiberQ
+    IDs."""
     _table(path, "Underground_cables", "LineString", CABLE_FIELDS,
            [(_line(y), {"naziv": naziv, "duzina_m": 100.0, "slack_m": 0.0, "total_len_m": 100.0,
-                        "fiberq_uuid": uuid}) for naziv, uuid, y in (("C-1", "u-c1", 0.0), ("C-2", "u-c2", 100.0))])
+                        "fiberq_uuid": uuid}) for naziv, uuid, y in (("C-1", ids[0], 0.0), ("C-2", ids[1], 100.0))])
     _table(path, "Optical_slack", "Point", OLD_SLACK_FIELDS,
            [(QgsGeometry.fromPointXY(QgsPointXY(0.0, 0.0)), {"tip": "Terminal", "duzina_m": 20.0, "cable_fid": 1,
                                                              "fiberq_uuid": "s-1"})])
@@ -120,13 +122,16 @@ def _columns(path, table):
 
 
 def _open_project(monkeypatch):
-    """What QGIS runs a second after it reads a project (main_plugin.py, ``_run_schema_migrations``)."""
+    """What QGIS runs a second after it reads a project (main_plugin.py, ``_run_schema_migrations``); the plugin it
+    ran on."""
     from support.core_env import CoreIface, wired_plugin
 
     iface = CoreIface(units_per_pixel=1.0)
     # FiberQ reports to QGIS's global iface when it is given none (utils/errors.py), so this one stands in for it.
     monkeypatch.setattr("qgis.utils.iface", iface)
-    wired_plugin(iface)._run_schema_migrations()
+    plugin = wired_plugin(iface)
+    plugin._run_schema_migrations()
+    return plugin
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +203,120 @@ def test_validate_counts_the_features_of_a_table_qgis_no_longer_counts_while_a_l
         layers[0].rollBack()
     assert {name: counts.get(name) for name in ("Underground cables", "Optical slack", "Transition pipes")} == {
         "Underground cables": 2, "Optical slack": 1, "Transition pipes": 4}, counts
+
+
+# ---------------------------------------------------------------------------
+# Counts QGIS read before the open, in this process
+# ---------------------------------------------------------------------------
+
+def _reads_again():
+    from fiberq.core import cable_links
+
+    return cable_links._read_without_locks()
+
+
+#: The open reads the layers of a GeoPackage again only where QGIS reads it without locks; QGIS 3.22 opens it for
+#: writing from the start (the module's docstring), and none of this runs there.
+READS_AGAIN = pytest.mark.skipif(not _reads_again(), reason="QGIS opens a GeoPackage for writing from the start, "
+                                                            "and the open reads no layer again")
+LAYERS = (("Underground_cables", "Underground cables"), ("Optical_slack", "Optical slack"),
+          ("Transition_pipes", "Transition pipes"))
+
+
+def _counted(layers):
+    """Each layer's count, beside the features it reads."""
+    return {layer.name(): (layer.featureCount(), sum(1 for _ in layer.getFeatures())) for layer in layers}
+
+
+def _unable_to_open(err, tables):
+    """GDAL's "unable to open database file" errors in ``err`` that name one of ``tables``: GDAL writes each to
+    stderr, from "ERROR", with the statement it ran and, on the next line, the reason."""
+    return [error.strip() for error in err.split("ERROR")[1:]
+            if "unable to open database file" in error and any(table in error for table in tables)]
+
+
+#: What switches the file to WAL mode after the open read the layers again, and what counts next: Toggle Editing on
+#: and off on the cables, then the layers' counts; the open's own FiberQ ID for a cable that had none, then the
+#: counts; the same toggle, then Validate as the first count; Generate terminal slacks on C-1 right after the open.
+AFTER_THE_OPEN = ("toggle", "backfill", "validate", "generate")
+
+
+@READS_AGAIN
+@pytest.mark.parametrize("after", AFTER_THE_OPEN)
+def test_counts_qgis_read_before_the_open_stay_right_once_the_file_is_in_wal_mode(
+        after, instance, tmp_path, monkeypatch, capfd):
+    """Every layer of the GeoPackage was counted before the open (the legend's feature counts, or FiberQ switched
+    on with the project open after Validate or a tool counted them), and the open read the layers again to give the
+    slack layer the column. Once something switches the file to WAL mode, each layer still counts its features, and
+    GDAL logs no "unable to open database file" for a table the step left alone. Before, on QGIS 3.40, 4.2 and 4.4,
+    the pipes counted -1 and their table was named in that error: the layers read again had forgotten their counts,
+    and could not count again (mutant: no count after the layer is read again)."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+    from support.core_env import CoreIface
+
+    from fiberq.core import validation_manager as vm
+    from fiberq.core.slack_manager import SlackManager
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path, ("u-c1", None) if after == "backfill" else ("u-c1", "u-c2"))
+    layers = [_open(instance, path, table, name) for table, name in LAYERS]
+    before = _counted(layers)
+    assert before == {"Underground cables": (2, 2), "Optical slack": (1, 1), "Transition pipes": (4, 4)}, before
+    _open_project(monkeypatch)
+    assert layers[1].fields().indexOf("cable_uuid") >= 0, "the open added no column"
+    cables = layers[0]
+    if after == "backfill":
+        assert "" not in {str(f["fiberq_uuid"] or "") for f in cables.getFeatures()}, "the open gave C-2 no ID"
+    capfd.readouterr()
+
+    left_alone = ["Optical_slack", "Transition_pipes"]
+    if after in ("toggle", "validate"):
+        assert cables.startEditing()
+        assert cables.rollBack()
+    if after == "validate":
+        assert sum(vm.run_validation(instance).feature_counts.values()) == 7
+    if after == "generate":
+        monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args, **kwargs: None))
+        cables.selectByIds([1])
+        SlackManager(CoreIface()).generate_terminal_slack_for_selected()
+        before["Optical slack"] = (3, 3)
+        left_alone = ["Transition_pipes"]
+    assert _counted(layers) == before
+    err = capfd.readouterr().err
+    assert _unable_to_open(err, left_alone) == [], err
+
+
+@READS_AGAIN
+def test_delete_selected_in_the_slack_layer_s_session_then_discard_leaves_the_other_counts_right(
+        instance, tmp_path, monkeypatch, capfd):
+    """Delete selected on a loop of the slack layer the user is editing, after the open read the layers again: the
+    deletion joins the user's session, and Discard takes it back. The cables and the pipes count their features
+    through both, and GDAL names neither table in an "unable to open database file". Before, on QGIS 3.40, 4.2 and
+    4.4, both were named after the deletion, and the pipes counted -1. The slack layer's own count after Discard is
+    left out: a layer that leaves edit mode forgets its count, and counting it then logs that error after a session
+    with no deletion in it too, with FiberQ 1.7.0 as well."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    layers = [_open(instance, path, table, name) for table, name in LAYERS]
+    cables, slack, pipes = layers
+    assert _counted(layers) == {"Underground cables": (2, 2), "Optical slack": (1, 1), "Transition pipes": (4, 4)}
+    plugin = _open_project(monkeypatch)
+    assert slack.fields().indexOf("cable_uuid") >= 0, "the open added no column"
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args, **kwargs: None))
+    capfd.readouterr()
+
+    assert slack.startEditing()
+    slack.selectByIds([1])
+    plugin.delete_selected()
+    assert (slack.isEditable(), sum(1 for _ in slack.getFeatures())) == (True, 0), "the deletion left the session"
+    assert _counted([cables, pipes]) == {"Underground cables": (2, 2), "Transition pipes": (4, 4)}
+    assert slack.rollBack()
+    assert _counted([cables, pipes]) == {"Underground cables": (2, 2), "Transition pipes": (4, 4)}
+    assert sum(1 for _ in slack.getFeatures()) == 1
+    err = capfd.readouterr().err
+    assert _unable_to_open(err, ["Underground_cables", "Transition_pipes"]) == [], err
 
 
 # ---------------------------------------------------------------------------
