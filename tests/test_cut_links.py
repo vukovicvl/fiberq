@@ -2248,8 +2248,8 @@ except ImportError:     # a tree without the pass after the save: nothing moves,
 
 PATH = os.path.join(os.getcwd(), "network.gpkg")
 X, Y = 2437000.0, 5365000.0
-STATE = {"in_save": 0, "started_in_save": 0, "looks_in_save": 0}
-PASSES, ORDER, FOREIGN, WARNINGS = [], [], [], []
+STATE = {"in_save": 0, "started_in_save": 0, "looks_in_save": 0, "in_pass": 0, "in_cut": 0, "in_recut": 0}
+PASSES, ORDER, FOREIGN, WARNINGS, OVERLAPS = [], [], [], [], []
 CABLE_FIELDS, SLACK_FIELDS, BREAK_FIELDS, POLE_FIELDS = @@FIELDS@@
 
 
@@ -2371,7 +2371,11 @@ if cut_links is not None:
         closed = sorted(key for key, window in windows().items() if window == CLOSED_TRANSACTION)
         PASSES.append({"in_save": STATE["in_save"], "closed": closed, "entries": kwargs.get("entries", True)})
         ORDER.append("pass")
-        return _move_links(*args, **kwargs)
+        STATE["in_pass"] += 1
+        try:
+            return _move_links(*args, **kwargs)
+        finally:
+            STATE["in_pass"] -= 1
 
     setattr(cut_links, _ENTRY, counted)
     _detach = cut_links.PendingCuts.detach
@@ -2427,6 +2431,33 @@ def started(*_a):
 for layer in LAYERS.values():
     layer.editingStarted.connect(started)
 
+def overlapping(key, layer):
+    """While the step ``CFG["overlap"][key]`` runs ("cut" or "pass"), each read of ``layer`` gets a second read of
+    the same layer after its first row, read to its end before the first goes on: what QGIS's map render, the
+    preview of the map's surroundings or a snapping index does in a thread of its own while FiberQ reads the layer,
+    here in the order that fails."""
+    real = QgsVectorLayer.getFeatures
+
+    def getFeatures(*args):
+        step = CFG["overlap"][key]
+        if not STATE["in_" + step]:
+            return real(layer, *args)
+
+        def rows():
+            for number, feature in enumerate(real(layer, *args)):
+                yield feature
+                if number == 0:
+                    OVERLAPS.append([key, step])
+                    for _other in real(layer):
+                        pass
+        return rows()
+
+    layer.getFeatures = getFeatures
+
+
+for key in CFG.get("overlap", {}):
+    overlapping(key, LAYERS[key])
+
 EDIT = ["cable"] + (["slack", "poles"] if CFG.get("edit_others") else [])
 for key in EDIT:
     if not LAYERS[key].isEditable():
@@ -2448,7 +2479,9 @@ def paste(original):
 
 if CFG.get("paste"):
     paste(cables.getFeature(1))
+STATE["in_cut"] += 1
 CUT = tool._split_feature_at_point(cables, cables.getFeature(1), QgsPointXY(X + 160.0, Y))
+STATE["in_cut"] -= 1
 CUT_SAID = {push: [str(call.args[-1]) for call in getattr(plugin.iface.messageBar(), push).call_args_list]
             for push in ("pushSuccess", "pushWarning")}
 NEW = [f["fiberq_uuid"] for f in cables.getFeatures() if f["fiberq_uuid"] != "u-c1"]
@@ -2462,7 +2495,9 @@ if CFG.get("recut"):
         cables.endEditCommand()
     else:
         paste(middle)
+    STATE["in_recut"] += 1
     RECUT = tool._split_feature_at_point(cables, cables.getFeature(middle.id()), QgsPointXY(X + 60.0, Y))
+    STATE["in_recut"] -= 1
 
 
 def part(name):
@@ -2598,7 +2633,7 @@ RESULT = {"cut": CUT, "cut_said": CUT_SAID, "new": NEW, "saved": SAVED, "errors"
           "started_in_save": STATE["started_in_save"], "looks_in_save": STATE["looks_in_save"], "warnings": WARNINGS,
           "pushes": pushes, "editing": EDITING, "starts": STARTS,
           "disk": on_disk(), "cable_layer": cables.id() if not sip.isdeleted(cables) else None, "order": ORDER,
-          "has_pass": cut_links is not None}
+          "has_pass": cut_links is not None, "overlaps": OVERLAPS}
 if CFG.get("recut"):
     from fiberq.core.validation_manager import run_validation
     from fiberq.core.validation_rules import RULES
@@ -2806,6 +2841,34 @@ def test_save_layer_edits_in_an_automatic_group_moves_every_loop_and_break_and_m
     assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx(totals), output
 
 
+@pytest.mark.parametrize("mode, overlap, stop", [
+    ("auto", {"slack": "pass"}, False), ("auto", {"breaks": "pass"}, False), ("auto", {"cable": "pass"}, False),
+    ("auto", {"slack": "cut"}, False), ("auto", {"slack": "cut"}, True),
+    ("disabled", {"slack": "pass"}, False), ("disabled", {"slack": "cut"}, False)], ids=[
+    "automatic group, slack read by the pass", "automatic group, breaks read by the pass",
+    "automatic group, cables read by the pass", "automatic group, slack read by the cut",
+    "automatic group, slack read by the cut, the save stops editing", "transactions off, slack read by the pass",
+    "transactions off, slack read by the cut"])
+def test_a_read_of_the_same_layer_beside_the_cut_and_its_pass_leaves_their_rows_whole(tmp_path, mode, overlap, stop):
+    """In an automatic transaction group (``autoTransaction`` on QGIS 3.22) every read of a GeoPackage table goes
+    through one reader that the transaction's connection shares, and QGIS reads the layers in threads of its own
+    while FiberQ reads them: the render after a save, the preview of the map's surroundings, a snapping index. Here
+    a second read of the same layer starts after the first row of each read that the cut, or the pass after its
+    save, makes of that layer, and runs to its end first: the order that fails. Both loops and the break along the
+    new part still follow it, the break on the part that keeps C-1 is measured again, and the slack totals are 40
+    and 25 m, as with the transactions off. Before, in the automatic group the read ended after its first row: a
+    loop or the break stayed on C-1, or the new part was not found and nothing followed, and the totals were
+    counted from the rows read."""
+    result, output = _drive(tmp_path, mode=mode, stop=stop, then="save", overlap=overlap)
+    assert result["overlaps"], "premise: a read of the layer overlapped another\n" + output
+    assert len(result["passes"]) == 1, output
+    assert _moved(result), output
+    assert result["disk"]["distances"]["b-300"] == pytest.approx(101.970, abs=1e-3), output
+    cables = result["disk"]["cables"]
+    new_uuid = next(uuid for uuid in cables if uuid != "u-c1")
+    assert (cables["u-c1"][1], cables[new_uuid][1]) == pytest.approx((40.0, 25.0)), output
+
+
 @pytest.mark.parametrize("recut", ["typed", "pasted"])
 def test_in_an_automatic_group_a_new_part_cut_again_keeps_the_slack_typed_on_it_and_no_more(tmp_path, recut):
     """In an automatic transaction group (``autoTransaction`` on QGIS 3.22), the new part of the cut at 160, the
@@ -2831,6 +2894,24 @@ def test_in_an_automatic_group_a_new_part_cut_again_keeps_the_slack_typed_on_it_
         assert (totals[first[2]], totals[middle], totals["u-c1"]) == pytest.approx((20.0, 5.0, 40.0)), output
         assert len(pasted) == 1 and pasted[0][2] not in totals and pasted[0][3] == pytest.approx(25.0), output
         assert [fid for fid, _message in result["d4"]] == [pasted[0][0]], output
+
+
+@pytest.mark.parametrize("mode", ["auto", "disabled"])
+def test_a_read_of_the_cable_layer_beside_a_second_cut_before_the_save_leaves_its_rows_whole(tmp_path, mode):
+    """The new part of the cut at 160, 50 m typed as its slack total, is cut again at 60 before the save, as in the
+    test above, while a second read of the cable layer starts after the first row of each read the second cut
+    makes of that layer and runs to its end first. The save keeps 20, 30 and 40 m along the cable, as without that
+    read. Before, in the automatic group the second cut's read of the cable's parts ended after its first row: the
+    part cut again was not found among them and kept the 50 m typed on it, 110 m along the cable in all."""
+    result, output = _drive(tmp_path, mode=mode, recut="typed", overlap={"cable": "recut"})
+    assert result["overlaps"], "premise: a read of the layer overlapped another\n" + output
+    assert result["recut"] is True, output
+    rows = result["disk"]["cable_rows"]
+    middle = result["new"][0]
+    first = next(row for row in rows if row[1] == "C-1" and row[2] not in ("u-c1", middle))
+    totals = {row[2]: row[3] for row in rows if row[1] == "C-1"}
+    assert len(totals) == 3, output
+    assert (totals[first[2]], totals[middle], totals["u-c1"]) == pytest.approx((20.0, 30.0, 40.0)), output
 
 
 @pytest.mark.parametrize("case", list(_BESIDE))

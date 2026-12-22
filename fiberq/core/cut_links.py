@@ -199,6 +199,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP, QTimer
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
+from ..utils import steady_reads
 from ..utils.commit_window import (CLOSED_TRANSACTION, buffered_save_running, commit_window, is_passthrough,
                                    plain_edit_mode, still_saving, uses_buffered_groups)
 from ..utils.compat import geometries_equal
@@ -929,6 +930,7 @@ def move_links(project, cable_layer, family, errors, undo=None, entries=True, cl
     return move_cuts(project, [(cable_layer, family)], errors, undo=undo, entries=entries, clearing=clearing)
 
 
+@steady_reads.steadily
 def move_cuts(project, cuts, errors, undo=None, entries=True, clearing=False) -> dict:
     """Move what names each cut cable of ``cuts``, ``[(cable layer, family)]``, to its parts, once the cuts are
     saved (the module docstring), in one pass.
@@ -1066,7 +1068,7 @@ def _parts(cable_layer, family) -> list:
     expression = "%s IN (%s)" % (QgsExpression.quotedColumnRef(FIBERQ_UUID_FIELD),
                                  ", ".join(QgsExpression.quotedString(value) for value in wanted))
     found = {}
-    for feature in cable_layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression)):
+    for feature in steady_reads.features(cable_layer, QgsFeatureRequest().setFilterExpression(expression)):
         found.setdefault(_text(feature.attribute(index)), []).append(feature)
     root = found.get(family.root, [])
     if len(root) != 1 or root[0].id() < 0:

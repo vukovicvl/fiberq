@@ -146,7 +146,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
-from ..utils import uuid_utils
+from ..utils import steady_reads, uuid_utils
 from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.logger import get_logger
 
@@ -261,15 +261,6 @@ def namesake_names(layers, source_of) -> set:
     return {name for name, held in sources.items() if len(held) > 1}
 
 
-def _in_open_transaction(layer) -> bool:
-    """True for a layer read through OGR, a GeoPackage say, whose edits go straight into a transaction of its
-    data source: an automatic transaction group whose edit session is open."""
-    if layer.providerType() != "ogr":
-        return False
-    provider = layer.dataProvider()
-    return provider is not None and provider.transaction() is not None
-
-
 def _read_holders(layer, index, values):
     """``[(fid, value)]`` of each feature of ``layer`` holding one of ``values``, once each.
 
@@ -285,10 +276,14 @@ def _read_holders(layer, index, values):
     that read finds nothing and takes the IN query's filter off (measured with
     QGIS alone on 3.22, 3.34, 3.40, 3.44, 4.0, 4.2 and 4.4). A layer with no
     geometry can be read in no box (GDAL logs an error), so there it is read
-    whole and its values compared here.
+    whole and its values compared here. Inside a steady block
+    (:mod:`fiberq.utils.steady_reads`) such a layer is read by feature ID
+    instead (:func:`_read_holders_by_id`).
     """
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([index])
-    shared = _in_open_transaction(layer)
+    if steady_reads.steadily_read(layer):
+        return _read_holders_by_id(layer, index, values, request)
+    shared = steady_reads.in_open_transaction(layer)
     if layer.providerType() == "memory":
         whole = len(values) > MEMORY_IN_LIMIT
     else:
@@ -318,6 +313,25 @@ def _read_holders(layer, index, values):
         for _feature in layer.getFeatures(QgsFeatureRequest().setFilterRect(NOWHERE).setNoAttributes()
                                           .setFlags(QgsFeatureRequest.Flag.NoGeometry)):
             pass
+    return found
+
+
+def _read_holders_by_id(layer, index, values, request):
+    """:func:`_read_holders` inside a steady block (:mod:`fiberq.utils.steady_reads`): the column's distinct
+    values first, one query of the provider's own, and only when the layer holds one of ``values``, its features
+    by ID."""
+    held = {str(value) for value in layer.uniqueValues(index) if not uuid_utils.is_blank(value)}
+    if not held & set(values):
+        return []
+    seen = set()
+    found = []
+    for feature in steady_reads.features(layer, request):
+        value = feature.attribute(index)
+        if uuid_utils.is_blank(value) or feature.id() in seen:
+            continue
+        if str(value) in values:
+            seen.add(feature.id())
+            found.append((feature.id(), str(value)))
     return found
 
 

@@ -126,6 +126,7 @@ from ..core.cut_links import nearest_part
 from ..core.identity_sync import describe_holders
 from ..core.route_ends import feature_label
 from ..i18n import safe_format
+from ..utils import steady_reads
 from ..utils.logger import get_logger
 from ..utils.measure import ground_length
 from ..utils.units import format_length
@@ -381,6 +382,7 @@ class InfrastructureCutTool(QgsMapTool):
         self._split_feature_at_point(layer, feat, cp)
 
     # ------------- The cut -------------
+    @steady_reads.steadily
     def _split_feature_at_point(self, layer: QgsVectorLayer, feat: QgsFeature, cut_pt: QgsPointXY) -> bool:
         """Cut ``feat`` of ``layer`` in two at the point of it nearest ``cut_pt``: True when it was cut.
 
@@ -742,16 +744,16 @@ class InfrastructureCutTool(QgsMapTool):
         values = [family.root] + family.members
         expression = "%s IN (%s)" % (QgsExpression.quotedColumnRef(FIBERQ_UUID_FIELD),
                                      ", ".join(QgsExpression.quotedString(value) for value in values))
-        features = {}
-        for feature in layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression)):
-            features.setdefault(str(feature[FIBERQ_UUID_FIELD]), []).append(feature)
-        held = {value: len(found) for value, found in features.items()}
+        found = {}
+        for feature in steady_reads.features(layer, QgsFeatureRequest().setFilterExpression(expression)):
+            found.setdefault(str(feature[FIBERQ_UUID_FIELD]), []).append(feature)
+        held = {value: len(holding) for value, holding in found.items()}
         copies = [QgsGeometry(feature.geometry()) for value in family.members if held.get(value, 0) > 1
-                  for feature in features[value]]
+                  for feature in found[value]]
         if held.get(family.root) != 1:
             return [], held, copies
-        return [features[family.root][0]] + [features[value][0] for value in family.members
-                                             if held.get(value) == 1], held, copies
+        return [found[family.root][0]] + [found[value][0] for value in family.members
+                                          if held.get(value) == 1], held, copies
 
     def _queue(self, project, layer, current, keep, new, plan, remainder, as_typed=False) -> bool:
         """Queue the cut with the plugin's :class:`~fiberq.core.cut_links.PendingCuts` when something names the

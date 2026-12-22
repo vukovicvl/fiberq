@@ -152,7 +152,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
-from ..utils import uuid_utils
+from ..utils import steady_reads, uuid_utils
 from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.compat import FieldType, new_field
 from ..utils.errors import OperationErrors, add_columns, check_commit
@@ -1161,7 +1161,7 @@ def rows_of_cable(link_layer, cable_layer, cable_feature, request=None):
     if QgsExpression(expression).isValid():
         query.setFilterExpression(expression)
     holders = None
-    for feature in link_layer.getFeatures(query):
+    for feature in steady_reads.features(link_layer, query):
         row_uuid = _text(feature[fields.uuid]) if fields.uuid else ""
         pair = (feature[fields.layer_id], feature[fields.fid]) if fields.layer_id else (None, None)
         names_it = _names(IdentityHolder(cable_id, cable_layer.name(), cable_fid), *pair)
