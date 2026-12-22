@@ -1257,6 +1257,31 @@ def test_a_geopackage_another_program_has_locked_does_not_hold_up_the_open(insta
     assert "cable_uuid" in _columns(a, "Optical_slack") and "cable_uuid" in _columns(a, "Fiber_break")
 
 
+def test_the_open_asks_a_geopackage_in_wal_mode_once(instance, tmp_path, monkeypatch):
+    """A GeoPackage in WAL mode, whose slack and fibre break tables each one layer reads, gets the column through the
+    provider: the open asks the file once, for its lock, opens no other SQLite connection to it, and gives both
+    layers the column, with nothing in the log (mutant: each table's columns read before the provider's add). In the
+    parent the open read each table's columns on a connection of its own: three connections."""
+    from fiberq.core import cable_links
+
+    a = str(tmp_path / "a.gpkg")
+    _cables(instance, a)
+    _table(a, "Optical_slack", "Point", OLD_SLACK_FIELDS, [])
+    _table(a, "Fiber_break", "Point", OLD_BREAK_FIELDS, [])
+    with contextlib.closing(sqlite3.connect(a, isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    layers = [_open(instance, a, "Optical_slack", "Optical slack"), _open(instance, a, "Fiber_break", "Fiber break")]
+    asked = []
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch, _warnings("fiberq.core.cable_links", "fiberq.utils.errors") as lines:
+        patch.setattr(sqlite3, "connect", lambda *args, **kwargs: asked.append(args[0]) or connect(*args, **kwargs))
+        added = cable_links.ensure_link_fields(instance)
+    assert len(asked) == 1, asked
+    assert added == 2 and not [line for line in lines if "cable_uuid" in line], lines
+    assert all(layer.fields().indexOf("cable_uuid") >= 0 for layer in layers)
+    assert "cable_uuid" in _columns(a, "Optical_slack") and "cable_uuid" in _columns(a, "Fiber_break")
+
+
 def test_a_geopackage_refused_for_another_reason_than_a_lock_gets_the_column_as_before(
         instance, tmp_path, monkeypatch):
     """SQLite refuses the open's question for another reason than a lock, as for a read-only file ("attempt to

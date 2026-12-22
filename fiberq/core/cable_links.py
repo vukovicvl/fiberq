@@ -529,6 +529,15 @@ def _has_column(path, table) -> bool:
     return CABLE_UUID_FIELD.lower() in {str(row[1]).lower() for row in columns}
 
 
+def _read_by_another(layer, path, table) -> bool:
+    """True when another valid OGR layer of ``layer``'s project reads the table ``table`` of the GeoPackage ``path``
+    (:func:`_table_of`; names compared as SQLite compares them), as QGIS's Copy Layer and Paste Layer/Group leave
+    one: only then can the table have the column, given through that layer, while ``layer`` lacks it."""
+    folded = sqlite_fold(table)
+    return any(other.id() != layer.id() and sqlite_fold(_table_of(other)) == folded
+               for other in _file_layers(_project_of(layer), os.path.realpath(path)))
+
+
 def _read_again(layers) -> None:
     """Read each of ``layers`` again (QgsVectorLayer.reload), keeping its selection, which QGIS clears when it reads
     a layer again: a column added changes no feature number. The edit buffer and the undo stack of a layer being
@@ -623,9 +632,10 @@ def _add_link_column(layer, provider, path, errors, changed) -> bool:
     if _rollback_journal(path) and _read_without_locks() and _add_column_apart(layer, path, changed):
         return True
     table = _table_of(layer)
-    if table and _has_column(path, table):
+    if table and _read_by_another(layer, path, table) and _has_column(path, table):
         # Another layer of the same table, read before this one, gave the table the column: the provider would
-        # refuse it a second time ("already exists"), so the layer is read again instead. Not on a QGIS that opens
+        # refuse it a second time ("already exists"), so the layer is read again instead. A table no other layer
+        # reads is not asked: the open opens no connection to the file beyond its lock's. Not on a QGIS that opens
         # the file for writing from the start: a layer read again there left the rollback of an automatic
         # transaction group, set before the open or after it, unable to take back a cable and its loop (measured
         # on 3.22.16). The layer has the column from the next open.
