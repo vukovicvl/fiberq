@@ -660,6 +660,77 @@ def test_delete_selected_in_an_open_session_leaves_the_total_to_the_save(hooked,
 
 
 # ---------------------------------------------------------------------------
+# One slack table read by two layers
+# ---------------------------------------------------------------------------
+
+def _paste_layer(project, layer):
+    """QGIS's Copy Layer then Paste Layer/Group of ``layer``, as QGIS makes them (a layer definition written, then read
+    into the project): a second layer of the same name reading the same table."""
+    from qgis.core import QgsLayerDefinition, QgsReadWriteContext
+    from qgis.PyQt.QtXml import QDomDocument
+
+    before = set(project.mapLayers())
+    document = QDomDocument("qgis-layer-definition")
+    context = QgsReadWriteContext()
+    context.setPathResolver(project.pathResolver())
+    written = QgsLayerDefinition.exportLayerDefinition(
+        document, [project.layerTreeRoot().findLayer(layer.id())], context)
+    assert written[0] if isinstance(written, tuple) else written
+    read = QgsLayerDefinition.loadLayerDefinition(document, project, project.layerTreeRoot(), context)
+    assert read[0] if isinstance(read, tuple) else read
+    (pasted,) = [project.mapLayer(layer_id) for layer_id in set(project.mapLayers()) - before]
+    assert (pasted.name(), pasted.source()) == (layer.name(), layer.source())
+    return pasted
+
+
+def _d4(project):
+    """Validate's rule D4: ``[(cable, message)]``."""
+    from fiberq.core import validation_manager as vm
+    from fiberq.core import validation_rules as vr
+
+    result = vm.run_validation(project, rules=[rule for rule in vr.RULES if rule.id == "D4"])
+    assert not result.rule_errors, result.rule_errors
+    return [(issue.feature_id, issue.message) for issue in result.issues]
+
+
+#: FiberQ's slack commands, and QGIS's own delete saved, with the slack table read by a second layer:
+#: ``(command, the layer the loop is picked in)``.
+TWICE = [("Delete selected", "the first"), ("Delete selected", "the pasted"), ("QGIS's delete", "the first"),
+         ("QGIS's delete", "the pasted"), ("Place slack", ""), ("Generate", "")]
+
+
+@pytest.mark.parametrize("command, picked", TWICE, ids=["-".join(filter(None, case)) for case in TWICE])
+def test_a_slack_layer_pasted_into_the_project_again_counts_each_loop_once(
+        instance, hooked, network, command, picked):
+    """The slack layer copied and pasted with QGIS's Copy Layer and Paste Layer/Group: two layers named Optical slacks
+    read the one table, and each command counts each loop once. Delete selected of the 30 m loop and QGIS's delete
+    of it saved leave C-1 40 m, 160.52 m, whichever of the two layers it was picked in; Place slack of 20 m on C-1
+    leaves 90 m, 210.52 m; Generate terminal slacks on both cables 110 m, 230.52 m and 40 m, 82.84 m; and
+    Validate's D4 finds the totals right. Before, every loop counted once for each layer: the commands left C-1
+    80 m, 180 m and 220 m."""
+    pasted = _paste_layer(instance, network.slacks)
+    layer = pasted if picked == "the pasted" else network.slacks
+
+    if command == "Delete selected":
+        layer.selectByIds([network.loop("s-30")])
+        hooked.delete_selected()
+    elif command == "QGIS's delete":
+        assert layer.startEditing()
+        _delete(layer, network.loop("s-30"))
+        _save(layer)
+    elif command == "Place slack":
+        _place_slack(hooked, network, "C-1")
+    else:
+        network.cables.selectAll()
+        hooked.slack_manager.generate_terminal_slack_for_selected()
+
+    expected = {"Place slack": (90.0, 0.0), "Generate": (110.0, 40.0)}.get(command, (40.0, 0.0))
+    assert network.on_disk("C-1") == _figures((expected[0], C1 + expected[0]))
+    assert network.on_disk("C-2") == _figures((expected[1], C2 + expected[1]))
+    assert _d4(instance) == []
+
+
+# ---------------------------------------------------------------------------
 # Save all
 # ---------------------------------------------------------------------------
 

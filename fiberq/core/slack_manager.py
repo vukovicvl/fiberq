@@ -35,8 +35,8 @@ from ..i18n import safe_format
 # write to the modern name on such a layer raises KeyError rather than missing
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
-from .cable_links import (CableIndex, link_fields, mark_link_column, rows_of_cable, slack_layers_of, slack_target,
-                          slack_total_field, write_link)
+from .cable_links import (CableIndex, link_fields, mark_link_column, rows_of_cable, same_table, slack_layers_of,
+                          slack_target, slack_total_field, write_link)
 from .cut_links import note_fiberq_total
 from .layer_manager import find_slack_layer
 from .link_sync import fiberq_retotals, note_retotalled
@@ -300,8 +300,9 @@ class SlackManager:
         The loops counted are those in the cable's slack layers, S(cable)
         (:func:`fiberq.core.cable_links.slack_layers_of`), found without
         creating a layer: with none, the total is refused. ``excluding`` are
-        fids of the layer Generate wrote its loops on this cable into
-        (:func:`fiberq.core.cable_links.slack_target`).
+        fids of the table Generate wrote its loops on this cable into
+        (:func:`fiberq.core.cable_links.slack_target`), left out of whichever
+        layer reads that table.
         """
         project = QgsProject.instance()
         cable_layer = project.mapLayer(cable_layer_id)
@@ -333,8 +334,7 @@ class SlackManager:
         # this cable is done: closing it does not re-total it again.
         note_retotalled(cable_layer.id(), cable_f.id(), self._cable_uuid(cable_f))
         written = slack_target(project, cable_layer) if excluding else None
-        slack = self._slack_total(slack_layers, cable_layer, cable_f, errors,
-                                  excluding, written.id() if written is not None else None)
+        slack = self._slack_total(slack_layers, cable_layer, cable_f, errors, excluding, written)
 
         fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
@@ -515,7 +515,7 @@ class SlackManager:
                 return False
         return True
 
-    def _slack_total(self, slack_layers, cable_layer, cable_f, errors, excluding=(), excluding_layer_id=None) -> float:
+    def _slack_total(self, slack_layers, cable_layer, cable_f, errors, excluding=(), excluding_layer=None) -> float:
         """Sum the slack lengths of the loops that name one cable, over its slack layers.
 
         Each layer is read once, filtered to the rows holding the cable's
@@ -523,12 +523,13 @@ class SlackManager:
         checked again in Python (:func:`fiberq.core.cable_links.rows_of_cable`),
         because the expression is built from field names that may be the
         pre-1.0 ones and a near-miss there must not quietly widen the sum.
-        ``excluding`` are fids of the layer ``excluding_layer_id``.
+        ``excluding`` are fids of the table of the layer ``excluding_layer``,
+        in whichever layer reads it.
         """
         slack = 0.0
         for slack_layer in slack_layers:
             length_field = fm.actual_field(slack_layer.fields().names(), "duzina_m")
-            left_out = excluding if slack_layer.id() == excluding_layer_id else ()
+            left_out = excluding if excluding_layer is not None and same_table(slack_layer, excluding_layer) else ()
             request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
             for feat in rows_of_cable(slack_layer, cable_layer, cable_f, request):
                 if feat.id() in left_out:

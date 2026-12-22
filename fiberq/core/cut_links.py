@@ -209,7 +209,7 @@ from ..utils.uuid_utils import FIBERQ_UUID_FIELD, is_blank
 from . import interchange_fields as fm
 from . import link_entries
 from .cable_links import (link_fields, link_layers, link_uuid, near_link_layers, rows_of_cable, slack_layers_of,
-                          slack_total_field)
+                          slack_total_field, table_of)
 from .identity_sync import LOG_TAG, data_source_key, holders_of, log_saved_without_id
 from .link_sync import fiberq_retotals, note_retotalled
 from .undo_manager import _STILL_SAVING_MS
@@ -1224,14 +1224,15 @@ def _left_elsewhere(project, cable_layer, near, root, family):
     """Log the rows naming the root in each slack or fibre break layer the move leaves out although no layer of its
     FiberQ name is stored where the cable layer is: one of several data sources' layers of that name that the
     tools do not write to (:func:`~fiberq.core.cable_links.near_link_layers`). A copy of a layer the cable layer's
-    data source holds is left out without a word."""
+    data source holds, and a layer reading the table of a layer the move takes, are left out without a word."""
     own = data_source_key(cable_layer)
     chosen = {layer.id() for layer in near}
+    tables = {table_of(layer) for layer in near}
     layers = link_layers(project)
     here = {canonical_layer_name(layer.name()) for layer in layers if data_source_key(layer) == own}
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
     for layer in layers:
-        if layer.id() in chosen or canonical_layer_name(layer.name()) in here:
+        if layer.id() in chosen or table_of(layer) in tables or canonical_layer_name(layer.name()) in here:
             continue
         count = sum(1 for _row in rows_of_cable(layer, cable_layer, root, request))
         if count:

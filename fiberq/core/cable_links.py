@@ -146,8 +146,8 @@ from collections import Counter, namedtuple
 from contextlib import closing, contextmanager
 from urllib.parse import quote
 
-from qgis.core import (Qgis, QgsDataProvider, QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry,
-                       QgsVectorLayer, QgsWkbTypes)
+from qgis.core import (Qgis, QgsDataProvider, QgsDataSourceUri, QgsExpression, QgsFeatureRequest, QgsProject,
+                       QgsProviderRegistry, QgsVectorLayer, QgsWkbTypes)
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
@@ -942,13 +942,22 @@ def slack_layers_of(project, cable_layer) -> list:
     is stored there too, when no other data source holds a layer of its FiberQ
     name, or when the cable layer's data source holds no slack layer: then it
     is the layer every slack total read before 1.8.0. A copy of the slack layer
-    in another data source, such as the Preview Map's, is left out. Each layer
-    once; every row of each counts. The slack tools write a new loop into one
-    of them (:func:`slack_target`).
+    in another data source, such as the Preview Map's, is left out. Each table
+    once (:func:`one_per_table`): a second layer reading the same table, as
+    QGIS's Copy Layer and Paste Layer/Group leave one, is left out; every row
+    of each layer kept counts. The slack tools write a new loop into one of
+    them, or into a layer reading the same table (:func:`slack_target`).
     """
+    links = link_layers(project)
+    return one_per_table(project, _slack_layers(project, cable_layer, links), links)
+
+
+def _slack_layers(project, cable_layer, links=None) -> list:
+    """:func:`slack_layers_of` with every layer that reads one of its tables; ``links`` = :func:`link_layers`."""
     from .layer_manager import find_slack_layer
 
-    slack = [layer for layer in link_layers(project) if canonical_layer_name(layer.name()) == SLACK_LAYER_NAME]
+    slack = [layer for layer in (link_layers(project) if links is None else links)
+             if canonical_layer_name(layer.name()) == SLACK_LAYER_NAME]
     source = data_source_key(cable_layer)
     chosen = [layer for layer in slack if data_source_key(layer) == source]
     pick = find_slack_layer(project)
@@ -959,10 +968,87 @@ def slack_layers_of(project, cable_layer) -> list:
     return chosen
 
 
+def table_of(layer) -> tuple:
+    """The table ``layer`` reads its rows from: its data source (:func:`data_source_key`) and the table's name
+    there, folded as SQLite folds it in a file. A memory layer, or a layer whose table cannot be told, reads a
+    table of its own."""
+    if layer.providerType() == "memory":
+        return ("layer", layer.id())
+    table = QgsProviderRegistry.instance().decodeUri(layer.providerType(), layer.source()).get("layerName")
+    if not table and layer.providerType() == "ogr" and layer.dataProvider() is not None:
+        # A source that names its table by its number ('|layerid=7') or names none, such as a shapefile: the
+        # provider lists the one table it reads, as for the column a project open adds (:func:`_table_of`).
+        table = _table_of(layer)
+    if not table and layer.providerType() != "ogr":
+        table = QgsDataSourceUri(layer.source()).table()
+    if not table:
+        return ("layer", layer.id())
+    source = data_source_key(layer)
+    return (source, sqlite_fold(table) if source[0] == "file" else str(table))
+
+
+def one_per_table(project, layers, links=None) -> list:
+    """``layers``, each slack or fibre break table once: a layer is replaced by the one that stands for its table.
+
+    Several layers of one FiberQ name can read one table: QGIS's Copy Layer
+    and Paste Layer/Group give a second layer of the same name and source, and a
+    table added again, under the other FiberQ name or through its number
+    ('|layerid=7'), reads the same rows. Their loops are one set of loops.
+    A layer without a filter (subset string) reads every row a filtered one
+    reads, so it stands for them all; filtered layers alone stand for their
+    own filters, a layer for each filter. Among the layers that may stand for
+    a table: one whose edit session holds changes, else one in edit mode,
+    else the layer the slack or fibre break tool writes to, else the first in
+    the project. The project's layers are judged together, so every caller
+    takes the same layer for a table, whichever of them it was given.
+    ``links`` = :func:`link_layers`, when the caller has them.
+    """
+    from .layer_manager import find_break_layer, find_slack_layer
+
+    known = link_layers(project) if links is None else links
+    ids = {layer.id() for layer in known}
+    named = {}
+    for layer in known + [layer for layer in layers if layer.id() not in ids]:
+        named.setdefault(canonical_layer_name(layer.name()), []).append(layer)
+    groups = {}
+    for name, alike in named.items():
+        # A name only one layer holds needs no table told apart.
+        for layer in alike:
+            groups.setdefault((name, table_of(layer) if len(alike) > 1 else None), []).append(layer)
+    standing = {group[0].id(): group[0] for group in groups.values() if len(group) == 1}
+    shared = [group for group in groups.values() if len(group) > 1]
+    tools = set()
+    if shared:
+        tools = {pick.id() for pick in (find_slack_layer(project), find_break_layer(project)) if pick is not None}
+
+    def rank(layer):
+        if layer.isEditable():
+            return 0 if layer.isModified() else 1
+        return 2 if layer.id() in tools else 3
+
+    for group in shared:
+        unfiltered = [layer for layer in group if not layer.subsetString()]
+        for layer in group:
+            peers = unfiltered or [other for other in group if other.subsetString() == layer.subsetString()]
+            standing[layer.id()] = min(peers, key=rank)
+    kept = []
+    for layer in layers:
+        chosen = standing[layer.id()]
+        if all(other.id() != chosen.id() for other in kept):
+            kept.append(chosen)
+    return kept
+
+
+def same_table(layer, other) -> bool:
+    """True when ``layer`` and ``other`` read their rows from one table (:func:`table_of`), whatever their
+    filters."""
+    return table_of(layer) == table_of(other)
+
+
 def slack_target(project, cable_layer):
     """The slack layer a new loop on one of ``cable_layer``'s cables goes into, one of S(cable)
-    (:func:`slack_layers_of`), so that the cable's slack total counts it; None when S(cable) is empty, and the
-    slack tools then make their layer.
+    (:func:`slack_layers_of`) or a layer reading the same table, so that the cable's slack total counts it; None
+    when S(cable) is empty, and the slack tools then make their layer.
 
     The project's first slack layer (:func:`fiberq.core.layer_manager.find_slack_layer`) when it is one of
     them, else the first of them stored where the cable layer is. A copy of the slack layer in another data
@@ -971,7 +1057,7 @@ def slack_target(project, cable_layer):
     """
     from .layer_manager import find_slack_layer
 
-    layers = slack_layers_of(project, cable_layer)
+    layers = _slack_layers(project, cable_layer)
     pick = find_slack_layer(project)
     if pick is not None and pick.id() in {layer.id() for layer in layers}:
         return pick
@@ -989,8 +1075,9 @@ def near_link_layers(project, cable_layer) -> list:
     (:func:`fiberq.core.layer_manager.find_slack_layer`,
     :func:`~fiberq.core.layer_manager.find_break_layer`), as
     :func:`slack_layers_of` takes it, and no other. A copy in another data
-    source, such as the Preview Map's, is left out. Every layer
-    :func:`slack_layers_of` gives is among them.
+    source, such as the Preview Map's, is left out. Each table once
+    (:func:`one_per_table`). Every layer :func:`slack_layers_of` gives is
+    among them.
     """
     from .layer_manager import find_break_layer, find_slack_layer
 
@@ -1006,7 +1093,7 @@ def near_link_layers(project, cable_layer) -> list:
             continue
         near.append(pick)
         held.add(canonical_layer_name(pick.name()))
-    return near
+    return one_per_table(project, near, layers)
 
 
 def slack_total_field(cable_layer) -> str:
@@ -1991,6 +2078,6 @@ __all__ = [
     "cable_layers", "ensure_link_field", "ensure_link_fields", "forget_link_columns", "is_cable_layer",
     "is_fiberq_point_layer", "is_link_layer", "is_slack_layer", "keep_links_across_renumber", "keep_links_in_buffer",
     "link_fields", "link_layers", "link_uuid", "links_a_save_changes", "mark_link_column", "near_link_layers",
-    "owns_link_column", "resolve_links", "rows_of_cable", "same_link", "slack_layers_of", "slack_target",
-    "slack_total_field", "write_link",
+    "one_per_table", "owns_link_column", "resolve_links", "rows_of_cable", "same_link", "same_table",
+    "slack_layers_of", "slack_target", "slack_total_field", "table_of", "write_link",
 ]

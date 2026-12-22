@@ -628,6 +628,109 @@ def test_loops_in_a_slack_layer_of_another_geopackage_are_counted(instance, tmp_
     assert _recompute(cables, 1) == (50.0, [])
 
 
+def _paste_layer(project, layer):
+    """QGIS's Copy Layer then Paste Layer/Group of ``layer``, as QGIS makes them (a layer definition written, then read
+    into the project): a second layer of the same name reading the same table."""
+    from qgis.core import QgsLayerDefinition, QgsReadWriteContext
+    from qgis.PyQt.QtXml import QDomDocument
+
+    before = set(project.mapLayers())
+    document = QDomDocument("qgis-layer-definition")
+    context = QgsReadWriteContext()
+    context.setPathResolver(project.pathResolver())
+    written = QgsLayerDefinition.exportLayerDefinition(
+        document, [project.layerTreeRoot().findLayer(layer.id())], context)
+    assert written[0] if isinstance(written, tuple) else written
+    read = QgsLayerDefinition.loadLayerDefinition(document, project, project.layerTreeRoot(), context)
+    assert read[0] if isinstance(read, tuple) else read
+    (pasted,) = [project.mapLayer(layer_id) for layer_id in set(project.mapLayers()) - before]
+    assert (pasted.name(), pasted.source()) == (layer.name(), layer.source())
+    return pasted
+
+
+def _by_number(path, column):
+    """The source of the table of the GeoPackage at ``path`` that has ``column``, naming the table by its number
+    ('|layerid=N'), as some projects name it."""
+    for number in range(8):
+        layer = QgsVectorLayer("%s|layerid=%d" % (path, number), "numbered", "ogr")
+        if layer.isValid() and layer.fields().indexOf(column) >= 0:
+            return layer.source()
+    raise AssertionError("no table of %s has %s" % (path, column))
+
+
+#: The ways a second layer comes to read the slack table beside the layer "Optical slack".
+READ_TWICE = ["a pasted copy", "the other FiberQ name", "its number", "a filtered copy",
+              "filters sharing no loop"]
+
+
+@pytest.mark.parametrize("way", READ_TWICE)
+def test_a_slack_table_two_layers_read_counts_each_loop_once(instance, tmp_path, way):
+    """C-1's loops of 20 m (Terminal) and 30 m (Mid span) in the slack table of its GeoPackage, read by "Optical
+    slack" and by a second layer: QGIS's Copy Layer and Paste Layer/Group of it; one added under the other FiberQ name,
+    Opticke_rezerve; one naming the table by its number ('|layerid=N'); a pasted copy filtered to the Terminal
+    loops; or, a guard, the two filtered to the Terminal loops and to the others. Validate's D4 finds C-1's
+    stored 50 m right, and with the stored figure set to 0 the slack total writes 50 m again (mutant: the filter
+    left out of what tells two layers' loops apart, which counts one of the guard's layers only). Before, D4
+    wanted 100 m, or 70 m beside the filtered copy."""
+    from fiberq.core import validation_manager as vm
+    from fiberq.core import validation_rules as vr
+
+    a = str(tmp_path / "a.gpkg")
+    _table(a, "Underground_cables", "LineString", CABLE_FIELDS,
+           [(_line(0.0), {"naziv": "C-1", "duzina_m": 100.0, "slack_m": 50.0, "total_len_m": 150.0,
+                          "fiberq_uuid": "u-c1"})])
+    cables = _open(instance, a, "Underground_cables", "Underground cables")
+    loops = [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+             (_point(100.0), dict(_loop(cables.id(), 1, "u-c1", 30.0, "s-2"), tip="Mid span"))]
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS, loops)
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    if way == "the other FiberQ name":
+        _open(instance, a, "Optical_slack", "Opticke_rezerve")
+    elif way == "its number":
+        second = QgsVectorLayer(_by_number(a, "strana"), "Optical slack", "ogr")
+        assert second.isValid() and second.source() != slack.source()
+        instance.addMapLayer(second)
+    else:
+        second = _paste_layer(instance, slack)
+        if way == "a filtered copy":
+            assert second.setSubsetString("\"tip\" = 'Terminal'")
+        elif way == "filters sharing no loop":
+            assert slack.setSubsetString("\"tip\" = 'Terminal'")
+            assert second.setSubsetString("\"tip\" <> 'Terminal'")
+
+    result = vm.run_validation(instance, rules=[rule for rule in vr.RULES if rule.id == "D4"])
+    assert [issue.message for issue in result.issues] == [] and not result.rule_errors
+    assert cables.dataProvider().changeAttributeValues({1: {cables.fields().indexOf("slack_m"): 0.0}})
+    assert _recompute(cables, 1) == (50.0, [])
+
+
+def test_loops_a_total_leaves_out_are_left_out_of_the_layer_that_counts_their_table(instance, tmp_path):
+    """Generate totals a cable as it stood when each of its loops was placed: a loop placed later is left out by its
+    fid in the slack layer Generate wrote to. With a pasted copy of that layer in edit mode, the copy is the layer
+    that counts the table, and the loop is left out there too: C-1 totals 20 m of its 50 m (mutant: left out of the
+    layer Generate wrote to only, which totals 50 m). Before, both layers counted: 70 m."""
+    from support.fake_iface import FakeIface
+
+    from fiberq.core.layer_manager import find_slack_layer
+    from fiberq.core.slack_manager import SlackManager
+    from fiberq.utils.errors import OperationErrors
+
+    a = str(tmp_path / "a.gpkg")
+    cables = _cables(instance, a)
+    _table(a, "Optical_slack", "Point", SLACK_FIELDS,
+           [(_point(0.0), _loop(cables.id(), 1, "u-c1", 20.0, "s-1")),
+            (_point(100.0), _loop(cables.id(), 1, "u-c1", 30.0, "s-2"))])
+    slack = _open(instance, a, "Optical_slack", "Optical slack")
+    second = _paste_layer(instance, slack)
+    written = find_slack_layer(instance)
+    assert next(layer for layer in (slack, second) if layer.id() != written.id()).startEditing()
+    (later,) = [f.id() for f in written.getFeatures() if f["fiberq_uuid"] == "s-2"]
+
+    errors = OperationErrors("Recompute slack", FakeIface())
+    SlackManager(FakeIface()).recompute_slack_for_cable(cables.id(), 1, errors, excluding={later})
+    assert (cables.getFeature(1)["slack_m"], errors.problems) == (20.0, [])
+
+
 #: How a copy of the slack layer in another data source comes first in the project, which lists its layers in the
 #: order of their ids: ``(the name the copy's id is made from, the name the real layer's id is made from)``. The
 #: copy's id made to sort first, or the real layer's id begun as the tutorial project's ids are, which sort after

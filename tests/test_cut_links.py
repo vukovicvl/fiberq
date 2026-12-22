@@ -369,6 +369,52 @@ def test_loops_breaks_relations_and_pass_through_elements_follow_the_parts_once_
         " fibre breaks, relations and pass-through elements follow the two parts."), _said(hooked, "pushSuccess")
 
 
+def _paste_layer(project, layer):
+    """QGIS's Copy Layer then Paste Layer/Group of ``layer``, as QGIS makes them (a layer definition written, then read
+    into the project): a second layer of the same name reading the same table."""
+    from qgis.core import QgsLayerDefinition, QgsReadWriteContext
+    from qgis.PyQt.QtXml import QDomDocument
+
+    before = set(project.mapLayers())
+    document = QDomDocument("qgis-layer-definition")
+    context = QgsReadWriteContext()
+    context.setPathResolver(project.pathResolver())
+    written = QgsLayerDefinition.exportLayerDefinition(
+        document, [project.layerTreeRoot().findLayer(layer.id())], context)
+    assert written[0] if isinstance(written, tuple) else written
+    read = QgsLayerDefinition.loadLayerDefinition(document, project, project.layerTreeRoot(), context)
+    assert read[0] if isinstance(read, tuple) else read
+    (pasted,) = [project.mapLayer(layer_id) for layer_id in set(project.mapLayers()) - before]
+    assert (pasted.name(), pasted.source()) == (layer.name(), layer.source())
+    return pasted
+
+
+def test_slack_and_break_layers_pasted_again_move_and_count_each_row_once(hooked, network, instance):
+    """The slack and fibre break layers copied and pasted with QGIS's Copy Layer and Paste Layer/Group, so that a second
+    layer of each reads its table. The cut at 160, saved, moves each loop and break as with one layer of each, in
+    one session per table, and each part's slack total is its own loops: 25 m on the new part, 40 m on the part
+    that keeps C-1. Validate finds nothing for B1, B2, B3 or D4. Before, each loop counted once for each layer:
+    the new part's total was 50 m and the other part's 80 m."""
+    _paste_layer(instance, network.slack)
+    _paste_layer(instance, network.breaks)
+    tool = _tool(hooked)
+    assert _cut(tool, network.cables, CUT)
+    sessions = _sessions_of(*[layer for layer in instance.mapLayers().values()
+                              if layer.name() in ("Optical slack", "Fiber break")])
+    _save(network.cables)
+    _settle()
+
+    new_uuid, new_fid = network.new_part()
+    root, new = network.link(1, "u-c1"), network.link(new_fid, new_uuid)
+    assert network.loops() == {"s-0": new, "s-100": new, "s-250": root, "s-400": root}
+    breaks = network.breaks_saved()
+    assert {key: row[:2] for key, row in breaks.items()} == {"b-50": (new_fid, new_uuid), "b-300": (1, "u-c1")}
+    parts = network.parts()
+    assert (parts["u-c1"][1], parts[new_uuid][1]) == (pytest.approx(40.0), pytest.approx(25.0))
+    assert sessions == {"Optical slack": 1, "Fiber break": 1}, sessions
+    assert _findings(instance, "B1", "B2", "B3", "D4") == []
+
+
 def test_nothing_moves_before_the_save_and_a_discarded_cut_leaves_nothing_queued(hooked, network):
     """Until the save, QGIS's Undo or a discard can still take the cut back: with the event loop turned, every loop,
     break, relation member and pass-through record still names C-1. Discarding the edits takes the cut back, and
@@ -1659,6 +1705,35 @@ def test_with_no_link_layer_beside_the_cable_layer_only_the_tools_layers_change_
                 assert {key: row[1] for key, row in after[table].items()} == moved[table], (name, table)
             else:
                 assert after[table] == before[name][table], (name, table)
+    left = [line for line in lines if "still name the part that kept it" in line]
+    assert len(left) == 2 and all(" 4 slack loop(s) or fibre break(s) " in line or " 2 slack loop(s) or fibre "
+                                  "break(s) " in line for line in left), lines
+
+
+def test_pasted_copies_of_the_tools_layers_are_not_logged_as_left_out(hooked, instance, tmp_path):
+    """C-1 in a GeoPackage of its own, its loops and breaks in two others, and the slack and fibre break layers the
+    tools write to copied and pasted with QGIS's Copy Layer and Paste Layer/Group: the copies read the tables the move
+    changes, so the log counts the rows of the other GeoPackage's two layers only. Before, it counted the copies'
+    rows as left out too: four lines."""
+    from fiberq.core.layer_manager import find_slack_layer
+
+    path = str(tmp_path / "cables.gpkg")
+    c1 = _line(0.0, 200.0, 400.0)
+    _table(path, "Underground_cables", "LineString", CABLE_FIELDS, [
+        (c1, {"naziv": "C-1", "od": "P-1", "do": "P-2", "duzina_m": _metres(c1, instance), "slack_m": 65.0,
+              "total_len_m": _metres(c1, instance) + 65.0, "fiberq_uuid": "u-c1"})])
+    cables = _open(instance, path, "Underground_cables", "Underground cables")
+    for name in ("links-a.gpkg", "links-b.gpkg"):
+        _links_file(instance, str(tmp_path / name), cables)
+    points = [layer for layer in instance.mapLayers().values()
+              if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry]
+    _paste_layer(instance, find_slack_layer(instance))
+    _paste_layer(instance, next(layer for layer in points if layer.name() in ("Prekid vlakna", "Fiber break")))
+    with _warnings_of_the_pass() as lines:
+        assert _cut(_tool(hooked), cables, CUT)
+        _save(cables)
+        _settle()
+
     left = [line for line in lines if "still name the part that kept it" in line]
     assert len(left) == 2 and all(" 4 slack loop(s) or fibre break(s) " in line or " 2 slack loop(s) or fibre "
                                   "break(s) " in line for line in left), lines

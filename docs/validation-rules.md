@@ -327,6 +327,9 @@ has just written is one D4 reads as right. They are the loops in the slack layer
 stored with the cable layer (in the same GeoPackage, say) and in the layer the
 slack tools place loops in; a copy of the slack layer in another data source,
 such as the Preview Map's, is not counted beside the one stored with the cables.
+A second layer reading the same table, such as the copy QGIS's Copy Layer and
+Paste Layer/Group make of the slack layer, adds none of its loops again; when
+every layer reading the table is filtered, the loops of each filter count once.
 Each loop counts toward the cable its Cable FiberQ UUID names, or, when it has
 none, the cable its `cable_layer_id` + `cable_fid` name. Every loop counts, two
 that share a FiberQ ID after a copy and paste included. For example: "slack_m (0)
