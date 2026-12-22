@@ -16,12 +16,13 @@ The transaction groups run in a child process each, as in tests/test_cable_links
 and the plugin started as QGIS starts it are kept out of the test process, and a crash takes the child alone.
 """
 import contextlib
+import logging
 import os
 import sqlite3
 
 import pytest
 from qgis.core import (QgsCoordinateTransformContext, QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
-                       QgsVectorFileWriter, QgsVectorLayer)
+                       QgsProviderRegistry, QgsVectorFileWriter, QgsVectorLayer)
 
 from support.child import run_driver
 
@@ -170,7 +171,7 @@ def test_a_qgis_that_reads_with_locks_gets_the_column_through_the_provider(insta
     apart = []
     monkeypatch.setattr(cable_links, "_rollback_journal", lambda _path: True)
     monkeypatch.setattr(cable_links, "_read_without_locks", lambda: False)
-    monkeypatch.setattr(cable_links, "_add_column_apart", lambda layer, _path: apart.append(layer.name()) or False)
+    monkeypatch.setattr(cable_links, "_add_column_apart", lambda layer, *_args: apart.append(layer.name()) or False)
 
     _open_project(monkeypatch)
     assert apart == [], "the column went through an SQLite connection of FiberQ's own"
@@ -197,6 +198,176 @@ def test_validate_counts_the_features_of_a_table_qgis_no_longer_counts_while_a_l
         layers[0].rollBack()
     assert {name: counts.get(name) for name in ("Underground cables", "Optical slack", "Transition pipes")} == {
         "Underground cables": 2, "Optical slack": 1, "Transition pipes": 4}, counts
+
+
+# ---------------------------------------------------------------------------
+# The rest of the session after the open, in this process
+# ---------------------------------------------------------------------------
+
+def _journal(path):
+    """Bytes 18 and 19 of the file's header: 1 and 1 in a rollback journal mode, 2 and 2 in WAL mode."""
+    with open(path, "rb") as handle:
+        return tuple(handle.read(20)[18:20])
+
+
+class _Lines(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _warnings():
+    """The WARNING lines the column add's loggers write inside the block (FiberQ's loggers keep their lines to
+    themselves: utils/logger.py)."""
+    handler = _Lines()
+    loggers = [logging.getLogger(name) for name in ("fiberq.core.cable_links", "fiberq.utils.errors")]
+    for logger in loggers:
+        logger.addHandler(handler)
+    try:
+        yield handler.lines
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
+
+
+#: QGIS's own edit sessions that write nothing: Toggle Editing on and off, Add Feature then Discard, and Save
+#: Layer Edits with nothing to save.
+SESSIONS = ("toggle", "discard", "save")
+
+
+@pytest.mark.parametrize("session", SESSIONS)
+def test_an_edit_session_that_writes_nothing_after_the_open_leaves_another_layer_as_it_was(
+        session, instance, tmp_path, monkeypatch, capfd):
+    """After the open gave the slack layer the column, QGIS's own edit session on the cables, one that writes
+    nothing, leaves them as they were: they count their 2 features, read back their names and FiberQ IDs, and GDAL
+    reads their table. Before, on QGIS 3.40, 4.2 and 4.4, they counted -1 and read every value as NULL ("unable to
+    open database file" on their table's definition), so that Save all layers and the interchange bundle wrote
+    NULLs and Delete selected could not write a cable's slack total. The pipes' count is not asserted: the file
+    keeps none for them, and QGIS counts them -1 after such a session in FiberQ 1.7.0 too."""
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    cables = _open(instance, path, "Underground_cables", "Underground cables")
+    slack = _open(instance, path, "Optical_slack", "Optical slack")
+    _open(instance, path, "Transition_pipes", "Transition pipes")
+    _open_project(monkeypatch)
+    assert slack.fields().indexOf("cable_uuid") >= 0, "the open added no column"
+    capfd.readouterr()
+
+    assert cables.startEditing()
+    if session == "discard":
+        assert cables.addFeature(_feature(cables, _line(200.0), naziv="C-3", fiberq_uuid="u-c3"))
+    if session == "save":
+        assert cables.commitChanges(), cables.commitErrors()
+    else:
+        assert cables.rollBack()
+
+    assert {"naziv", "fiberq_uuid"} <= set(cables.fields().names()), cables.fields().names()
+    read = sorted((str(feature["naziv"]), str(feature["fiberq_uuid"])) for feature in cables.getFeatures())
+    assert (cables.featureCount(), read) == (2, [("C-1", "u-c1"), ("C-2", "u-c2")])
+    assert "table_xinfo('Underground_cables')" not in capfd.readouterr().err
+
+
+def test_a_slack_table_the_project_holds_twice_gets_the_column_once(instance, tmp_path, monkeypatch, capfd):
+    """The slack layer pasted into the project a second time (QGIS's Copy Layer and Paste Layer give a layer of the
+    same name on the same table): the open adds the column once, both layers have it (on QGIS 3.22 the second from
+    the next open), nothing is logged, the file keeps its journal mode and every layer counts its features. Before,
+    the second add went on to the provider, which refused it with a warning in the log ("already exists" on QGIS
+    4.2 and 4.4, "duplicate column name" on 3.22 and 3.40) and, on 4.2 and 4.4, switched the file to WAL mode and
+    left the pipes counting -1."""
+    from fiberq.core import cable_links
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    _open(instance, path, "Underground_cables", "Underground cables")
+    slacks = [_open(instance, path, "Optical_slack", "Optical slack") for _ in range(2)]
+    pipes = _open(instance, path, "Transition_pipes", "Transition pipes")
+    journal = _journal(path)
+    capfd.readouterr()
+
+    with _warnings() as lines:
+        _open_project(monkeypatch)
+    assert lines == []
+    # The open goes through the project's layers in the order of their ids.
+    expected = [True, cable_links._read_without_locks()]
+    assert [slack.fields().indexOf("cable_uuid") >= 0 for slack in sorted(slacks, key=lambda lyr: lyr.id())] == expected
+    assert _columns(path, "Optical_slack").count("cable_uuid") == 1
+    assert _journal(path) == journal
+    assert pipes.featureCount() == 4
+    err = capfd.readouterr().err
+    assert not [t for t in ("unable to open database", "already exists", "duplicate column") if t in err], err
+
+
+def test_a_qgis_that_reads_with_locks_reads_no_layer_again_for_a_table_another_layer_gave_the_column(
+        instance, tmp_path, monkeypatch):
+    """Where QGIS opens a GeoPackage for writing from the start (QGIS 3.22), the slack layer the project holds twice
+    gets the column once, through the provider, and the second layer of the table is not read again: it has the
+    column from the next open, and nothing is logged. Read again there, a layer left the rollback of an automatic
+    transaction group unable to take back a cable and its loop (the group tests below). Mutants: the second layer
+    read again on every QGIS, or unless the project is in transaction groups at the open."""
+    from fiberq.core import cable_links
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    slacks = [_open(instance, path, "Optical_slack", "Optical slack") for _ in range(2)]
+    read = []
+    monkeypatch.setattr(cable_links, "_read_without_locks", lambda: False)
+    monkeypatch.setattr(cable_links, "_read_again", lambda layers: read.extend(lyr.id() for lyr in layers),
+                        raising=False)
+
+    with _warnings() as lines:
+        _open_project(monkeypatch)
+    assert (read, lines) == ([], [])
+    assert _columns(path, "Optical_slack").count("cable_uuid") == 1
+    first, second = sorted(slacks, key=lambda lyr: lyr.id())
+    assert (first.fields().indexOf("cable_uuid") >= 0, second.fields().indexOf("cable_uuid") >= 0) == (True, False)
+
+
+def test_a_slack_source_that_names_its_table_by_its_index_gets_the_column_apart(
+        instance, tmp_path, monkeypatch, capfd):
+    """A slack layer whose source names its table by its index ('<file>|layerid=N') gets the column as one that
+    names it by its name does: the file keeps its journal mode and every layer counts its features. Before, the
+    add went through the provider, which switched the file to WAL mode (QGIS 3.40, 4.2 and 4.4) and left the
+    pipes counting -1 (4.2 and 4.4)."""
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    _open(instance, path, "Underground_cables", "Underground cables")
+    index = [detail.layerNumber() for detail in QgsProviderRegistry.instance().querySublayers(path)
+             if detail.name() == "Optical_slack"]
+    slack = QgsVectorLayer("%s|layerid=%d" % (path, index[0]), "Optical slack", "ogr")
+    assert slack.isValid()
+    instance.addMapLayer(slack)
+    pipes = _open(instance, path, "Transition_pipes", "Transition pipes")
+    journal = _journal(path)
+    capfd.readouterr()
+
+    _open_project(monkeypatch)
+    assert "cable_uuid" in _columns(path, "Optical_slack"), "the open added no column"
+    assert slack.fields().indexOf("cable_uuid") >= 0
+    assert _journal(path) == journal
+    assert pipes.featureCount() == 4
+    assert "unable to open database file" not in capfd.readouterr().err
+
+
+def test_the_open_keeps_the_selection_of_each_layer_it_reads_again(instance, tmp_path, monkeypatch):
+    """The open reads the layers of the GeoPackage again once it gave the slack layer the column, and each keeps
+    what the user selected, as when nothing is added (a selection made before the open: the plugin enabled with
+    the project open, or a click within the second before the open). Before, the slack layer's selection was
+    cleared (QGIS 3.40, 4.2 and 4.4)."""
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    cables = _open(instance, path, "Underground_cables", "Underground cables")
+    slack = _open(instance, path, "Optical_slack", "Optical slack")
+    _open(instance, path, "Transition_pipes", "Transition pipes")
+    cables.selectByIds([2])
+    slack.selectByIds([1])
+
+    _open_project(monkeypatch)
+    assert slack.fields().indexOf("cable_uuid") >= 0, "the open added no column"
+    assert (sorted(cables.selectedFeatureIds()), sorted(slack.selectedFeatureIds())) == ([2], [1])
 
 
 # ---------------------------------------------------------------------------
@@ -229,18 +400,25 @@ for _kind in ("critical", "warning", "information", "question"):
 from support.fake_iface import FakeIface
 from fiberq.main_plugin import FiberQPlugin
 
-MODE, ENDING, WAL = @@CASE@@
+MODE, ENDING, WAL, TWIN = @@CASE@@
 PATH = os.path.join(os.getcwd(), "network.gpkg")
 RESULT = {}
 
 project = QgsProject.instance()
 project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+
+
+def automatic_groups():
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+    else:
+        project.setAutoTransaction(True)
+
+
 if MODE == "buffered":
     project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
-elif hasattr(project, "setTransactionMode"):
-    project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
-else:
-    project.setAutoTransaction(True)
+elif MODE == "auto":
+    automatic_groups()
 
 
 def feature(layer, geometry, **attrs):
@@ -290,6 +468,15 @@ for name, title in (("Underground_cables", "Underground cables"), ("Optical_slac
     project.addMapLayer(layer)
     layers.append(layer)
 cables, slack = layers
+if TWIN:
+    # The slack layer pasted into the project a second time, as QGIS's Copy Layer and Paste Layer give it: a layer
+    # of the same name on the same table, with an id of its own. The open goes through the project's layers in the
+    # order of their ids: TWIN says whether the copy's comes first. QGIS's session below edits the slack layer.
+    twin = QgsVectorLayer(slack.source(), "A copy" if TWIN == "first" else "Z copy", "ogr")
+    assert twin.isValid()
+    twin.setName(slack.name())
+    project.addMapLayer(twin)
+    assert (twin.id() < slack.id()) == (TWIN == "first"), (twin.id(), slack.id())
 
 # The plugin as QGIS starts it, then what QGIS runs from a timer a second after it reads a project.
 OPEN_PROJECT = FiberQPlugin._run_schema_migrations
@@ -297,6 +484,9 @@ FiberQPlugin._run_schema_migrations = lambda self: None
 plugin = FiberQPlugin(FakeIface())
 plugin.initGui()
 OPEN_PROJECT(plugin)
+if MODE == "after":
+    # Automatic transaction groups switched on after the open (Project Properties, Data Sources).
+    automatic_groups()
 RESULT["column"] = slack.fields().indexOf("cable_uuid") >= 0
 if MODE == "buffered":
     # QGIS saves a buffered group's layers parents first, by the project's relations, and otherwise in an order
@@ -337,10 +527,11 @@ os._exit(0)
 '''
 
 
-def _run(tmp_path, mode, ending, wal):
+def _run(tmp_path, mode, ending, wal, twin=""):
     """Run one case in a child: its result and output, once it exited 0 and printed DONE after unload()."""
-    script = tmp_path / ("column_%s_%s%s.py" % (mode, ending, "_wal" if wal else ""))
-    script.write_text(DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CASE@@", repr((mode, ending, wal)))
+    script = tmp_path / ("column_%s_%s%s%s.py" % (mode, ending, "_wal" if wal else "", twin and "_" + twin))
+    script.write_text(DRIVER.replace("@@REPO@@", repr(REPO_ROOT))
+                      .replace("@@CASE@@", repr((mode, ending, wal, twin)))
                       .replace("@@CABLE_FIELDS@@", repr(CABLE_FIELDS))
                       .replace("@@OLD_SLACK_FIELDS@@", repr(OLD_SLACK_FIELDS)), encoding="utf-8")
     code, result, output = run_driver(tmp_path, script)
@@ -379,3 +570,24 @@ def test_a_transaction_group_saves_or_takes_back_a_loop_added_after_the_open(mod
     assert result["still editing"] == [False, False], output
     expected = {"cables": 2, "slack": 1} if ending == "save" else {"cables": 1, "slack": 0}
     assert result["rows"] == expected, output
+
+
+#: When the project's automatic transaction groups start, before the open ("auto") or after it ("after"), and
+#: whether the id of the slack layer's copy comes before the slack layer's or after it.
+TWINS = [("auto", "first"), ("after", "last")]
+
+
+@pytest.mark.parametrize("mode, twin", TWINS, ids=["groups-before-copy-first", "groups-after-copy-last"])
+def test_a_transaction_group_takes_back_a_loop_on_a_slack_table_the_project_holds_twice(mode, twin, tmp_path):
+    """The slack layer pasted into the project a second time, the project in automatic transaction groups from
+    before the open or from after it: after the open, QGIS adds an unsaved cable and a loop on the slack layer, and
+    the group's rollback leaves the file with the rows it had. Whether the group takes the loop is not asserted: on a
+    table the project holds twice it refuses it at times ("database is locked"), in FiberQ 1.7.0 too. Mutants, on
+    QGIS 3.22.16: the second layer of the table read again there too, which left the cable in the file after the
+    rollback, and the loop as well with the copy's id last; read again unless the project was in transaction groups
+    at the open, which failed the groups switched on after it."""
+    result, output = _run(tmp_path, mode, "rollback", False, twin)
+    assert result["cable added"], output
+    assert result["ended"], output
+    assert result["still editing"] == [False, False], output
+    assert result["rows"] == {"cables": 1, "slack": 0}, output

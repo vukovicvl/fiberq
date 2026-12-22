@@ -146,8 +146,8 @@ from collections import Counter, namedtuple
 from contextlib import closing, contextmanager
 from urllib.parse import quote
 
-from qgis.core import (Qgis, QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry, QgsVectorLayer,
-                       QgsWkbTypes)
+from qgis.core import (Qgis, QgsDataProvider, QgsExpression, QgsFeatureRequest, QgsProject, QgsProviderRegistry,
+                       QgsVectorLayer, QgsWkbTypes)
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
@@ -507,25 +507,91 @@ def _rollback_journal(path) -> bool:
     return header[:16] == b"SQLite format 3\x00" and header[18:19] == b"\x01"
 
 
-def _add_column_apart(layer, path) -> bool:
-    """Add the ``cable_uuid`` column to the GeoPackage table ``layer`` reads, through an SQLite connection of this
-    function's own, closed before it returns, and read the layer again so that it has the column. False when the
-    layer's source names no table, or SQLite refuses: the caller then asks the provider, which says why."""
+def _table_of(layer) -> str:
+    """The GeoPackage table ``layer`` reads: the one its source names, else, for a source that names it by its
+    index ('<file>|layerid=N') or names none, the one table its provider lists; '' when it lists more."""
     table = QgsProviderRegistry.instance().decodeUri("ogr", layer.source()).get("layerName") or ""
+    if table:
+        return table
+    tables = layer.dataProvider().subLayers()
+    parts = tables[0].split(QgsDataProvider.SUBLAYER_SEPARATOR) if len(tables) == 1 else []
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _has_column(path, table) -> bool:
+    """True when the table ``table`` of the SQLite file ``path`` has the ``cable_uuid`` column on disk (SQLite
+    compares column names without case), read through a connection that writes nothing."""
+    try:
+        with closing(sqlite3.connect("file:%s?mode=ro" % quote(os.path.realpath(path)), uri=True)) as db:
+            columns = db.execute('PRAGMA table_info("%s")' % table.replace('"', '""')).fetchall()
+    except sqlite3.Error:
+        return False
+    return CABLE_UUID_FIELD.lower() in {str(row[1]).lower() for row in columns}
+
+
+def _read_again(layers) -> None:
+    """Read each of ``layers`` again (QgsVectorLayer.reload), keeping its selection, which QGIS clears when it reads
+    a layer again: a column added changes no feature number. The edit buffer and the undo stack of a layer being
+    edited are QGIS's own, and stay."""
+    for layer in layers:
+        selected = layer.selectedFeatureIds()
+        layer.reload()
+        if selected:
+            layer.selectByIds(selected)
+
+
+def _file_layers(project, real) -> list:
+    """The valid OGR layers of ``project`` that read the file whose real path is ``real``."""
+    found = []
+    for layer in project.mapLayers().values():
+        if isinstance(layer, QgsVectorLayer) and layer.providerType() == "ogr" and layer.isValid():
+            source = _source_file(layer)
+            if source and os.path.realpath(source) == real:
+                found.append(layer)
+    return found
+
+
+def _read_files_again(project, changed) -> None:
+    """Read again every layer of ``project`` on a GeoPackage the open changed through a connection of its own
+    (``changed``: the file's real path, and the ids of the layers read since its last change).
+
+    QGIS keeps the read-only connection it opened on a file for every layer that reads the file, and opens another
+    one, for the layers read from then on, once the file has changed. A layer that ends an edit session takes the
+    newer connection. In a file the session left in WAL mode, that connection could not read the table of a layer
+    it had not read before the change: the layer counted -1 features and read every value as NULL ("unable to open
+    database file" in GDAL's log), and Save all and the interchange bundle wrote those NULLs. Read again, every
+    layer of the file reads it through the newer connection, as in the next session."""
+    for real, done in changed.items():
+        _read_again([layer for layer in _file_layers(project, real) if layer.id() not in done])
+
+
+def _add_column_apart(layer, path, changed) -> bool:
+    """Add the ``cable_uuid`` column to the GeoPackage table ``layer`` reads, through an SQLite connection of this
+    function's own, closed before it returns, unless the table has it already (another layer of the same table, read
+    before this one, gave it), and read the layer again so that it has the column. ``changed`` notes the file and
+    the layers read since its last change, for :func:`_read_files_again`. False when the layer's source names no
+    table, or SQLite refuses: the caller then asks the provider, which says why."""
+    table = _table_of(layer)
     if not table:
         return False
+    real = os.path.realpath(path)
+    quoted = table.replace('"', '""')
     try:
-        with closing(sqlite3.connect("file:%s?mode=rw" % quote(os.path.realpath(path)), uri=True, timeout=0,
+        with closing(sqlite3.connect("file:%s?mode=rw" % quote(real), uri=True, timeout=0,
                                      isolation_level=None)) as db:
-            db.execute('ALTER TABLE "%s" ADD COLUMN "%s" TEXT' % (table.replace('"', '""'), CABLE_UUID_FIELD))
+            columns = {str(row[1]).lower() for row in db.execute('PRAGMA table_info("%s")' % quoted)}
+            if CABLE_UUID_FIELD.lower() not in columns:
+                db.execute('ALTER TABLE "%s" ADD COLUMN "%s" TEXT' % (quoted, CABLE_UUID_FIELD))
+                changed[real] = set()
     except sqlite3.Error:
         # A read-only file, say: the provider is asked next, and reports the refusal as it always has.
         return False
-    layer.reload()
+    _read_again([layer])
+    changed.setdefault(real, set()).add(layer.id())
     return True
 
 
-def _add_link_column(layer, provider, path, errors) -> bool:
+def _add_link_column(layer, provider, path, errors, changed) -> bool:
     """Add the ``cable_uuid`` column to the data source of ``layer``, leaving the rest of the session as it was.
 
     QGIS 3.24 and later read the layers of a GeoPackage nobody edits through one connection, opened read-only and
@@ -539,18 +605,33 @@ def _add_link_column(layer, provider, path, errors) -> bool:
 
     So a GeoPackage QGIS reads that way (:func:`_read_without_locks`), in a rollback journal mode, gets the
     column through an SQLite connection of its own (:func:`_add_column_apart`), with the statement GDAL runs for
-    it, and keeps its journal mode. Any other GeoPackage, and one SQLite refuses the column, gets it through the
-    provider inside an update mode of its own, left at once, so that no connection stays open: a file in WAL
-    mode, which QGIS reads with locks, and every GeoPackage of a QGIS that opens it for writing from the start,
-    as 3.22 does, where the layer read again would leave its transaction group (measured on 3.22.16, the file in
-    either journal mode). Any other data source, a layer set read-only and a data source that takes no new
-    columns go to :func:`add_columns` as before.
+    it, and keeps its journal mode; every layer of the file is then read again (:func:`_read_files_again`). Any
+    other GeoPackage, and one SQLite refuses the column, gets it through the provider inside an update mode of
+    its own, left at once, so that no connection stays open: a file in WAL mode, which QGIS reads with locks, and
+    every GeoPackage of a QGIS that opens it for writing from the start, as 3.22 does, where the column added
+    through a connection of FiberQ's own left the group's rollback unable to take back a cable (measured on
+    3.22.16, the file in a rollback journal mode). A layer whose table already has the column, given through
+    another layer of the same table, is read again instead, except on such a QGIS, where it has the column from the
+    next open: a layer read again there left the rollback of an automatic transaction group, set before the open
+    or after it, unable to take back a cable and its loop. Any other data source, a layer set read-only and a data
+    source that takes no new columns go to :func:`add_columns` as before.
     """
     field = new_field(CABLE_UUID_FIELD, FieldType.String)
     takes_columns = bool(provider.capabilities() & provider.Capability.AddAttributes)
     if provider.storageType() != "GPKG" or layer.readOnly() or not takes_columns:
         return add_columns(layer, [field], errors)
-    if _rollback_journal(path) and _read_without_locks() and _add_column_apart(layer, path):
+    if _rollback_journal(path) and _read_without_locks() and _add_column_apart(layer, path, changed):
+        return True
+    table = _table_of(layer)
+    if table and _has_column(path, table):
+        # Another layer of the same table, read before this one, gave the table the column: the provider would
+        # refuse it a second time ("already exists"), so the layer is read again instead. Not on a QGIS that opens
+        # the file for writing from the start: a layer read again there left the rollback of an automatic
+        # transaction group, set before the open or after it, unable to take back a cable and its loop (measured
+        # on 3.22.16). The layer has the column from the next open.
+        if not _read_without_locks():
+            return False
+        _read_again([layer])
         return True
     entered = provider.enterUpdateMode()
     try:
@@ -560,7 +641,7 @@ def _add_link_column(layer, provider, path, errors) -> bool:
             provider.leaveUpdateMode()
 
 
-def ensure_link_field(layer, asked=None) -> bool:
+def ensure_link_field(layer, asked=None, changed=None) -> bool:
     """True when ``layer`` has FiberQ's ``cable_uuid`` column, added here when it can be.
 
     Only on a memory layer or a file layer, one OGR reads from a file or a
@@ -575,11 +656,20 @@ def ensure_link_field(layer, asked=None) -> bool:
     another program has locked (:func:`_file_locked`; ``asked`` keeps the
     answer for each file across the layers of one open). Each other
     refusal is one WARNING in the log, never a message: the layer keeps
-    naming its cables by the pair alone. A column of that name the user made
-    (:func:`owns_link_column`) is left as it is, with no alias.
+    naming its cables by the pair alone. On a QGIS that opens a GeoPackage
+    for writing from the start (3.22), a layer whose table another layer
+    gave the column has it from the next open, and nothing is logged
+    (:func:`_add_link_column`). A column of that name the user made
+    (:func:`owns_link_column`) is left as it is, with no alias. A file the
+    column changed has its other layers read again (:func:`_read_files_again`):
+    here, or by the caller that passes ``changed`` and reads them once for
+    all its layers.
     """
     if not isinstance(layer, QgsVectorLayer):
         return False
+    alone = changed is None
+    if alone:
+        changed = {}
     try:
         provider = layer.dataProvider()
         if provider is None:
@@ -597,7 +687,7 @@ def ensure_link_field(layer, asked=None) -> bool:
                                f"{CABLE_UUID_FIELD} column is added when the project is next opened")
                 return False
             log_only = OperationErrors(f"Adding the {CABLE_UUID_FIELD} column")
-            if not _add_link_column(layer, provider, path, log_only):
+            if not _add_link_column(layer, provider, path, log_only, changed):
                 return False
             if provider.fields().indexOf(CABLE_UUID_FIELD) < 0:
                 logger.warning(f"'{layer.name()}' did not keep its new {CABLE_UUID_FIELD} column")
@@ -612,16 +702,21 @@ def ensure_link_field(layer, asked=None) -> bool:
         # A layer whose C++ object is already gone.
         logger.warning(f"could not check the {CABLE_UUID_FIELD} column: {exc}")
         return False
+    finally:
+        if alone and changed:
+            _read_files_again(_project_of(layer), changed)
     return True
 
 
 def ensure_link_fields(project) -> int:
     """:func:`ensure_link_field` for every slack and fibre break layer of ``project``; how many have FiberQ's
-    column. Run at each project open, so whose column each layer has is judged again first, and whether a file is
-    locked is asked once."""
+    column. Run at each project open, so whose column each layer has is judged again first, whether a file is
+    locked is asked once, and the layers of a file the column changed are read again once, after the last."""
     forget_link_columns(opened=True)
-    asked = {}
-    return sum(1 for layer in link_layers(project) if ensure_link_field(layer, asked))
+    asked, changed = {}, {}
+    added = sum(1 for layer in link_layers(project) if ensure_link_field(layer, asked, changed))
+    _read_files_again(project, changed)
+    return added
 
 
 # --- which cable a row names -----------------------------------------------
