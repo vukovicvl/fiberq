@@ -475,8 +475,21 @@ def _check_near_miss(ctx):
 # ---------------------------------------------------------------------------
 
 def _check_orphan_elements(ctx):
-    """A node that sits near no cable and no route is probably stranded."""
+    """A node that sits near no cable and no route is probably stranded.
+
+    In an automatic transaction group whose edit session is open, the nodes
+    are read by feature ID (:mod:`fiberq.utils.steady_reads`): there every
+    read of a table shares one reader with QGIS's own reads of it, the map
+    render's among them, and a plain read of the poles gave a pole twice
+    and left others out. A node read so whose FiberQ ID came blank is read
+    again, on its own, for its finding: a read of the table that asks for
+    fewer columns and starts meanwhile blanks the columns of the rows read
+    after it.
+    """
     from qgis.core import QgsGeometry
+
+    from ..utils import steady_reads
+    from ..utils.uuid_utils import FIBERQ_UUID_FIELD, is_blank
 
     tol = ctx.config.tol
     linears = ctx.layers_for(*_LINEAR_LAYERS)
@@ -484,7 +497,10 @@ def _check_orphan_elements(ctx):
         return  # nothing to be connected to; not a finding
 
     for layer in ctx.layers_for(*_NODE_LAYERS):
-        for feat in layer.getFeatures():
+        with steady_reads.steady():
+            nodes = steady_reads.features(layer)
+            by_id = steady_reads.steadily_read(layer)
+        for feat in nodes:
             point = _first_point(feat.geometry())
             if point is None:
                 continue  # geometry health is E2's concern
@@ -504,6 +520,10 @@ def _check_orphan_elements(ctx):
                     break
             if attached:
                 continue
+            fiberq_uuid = _uuid_of(feat)
+            uuid_index = feat.fields().indexOf(FIBERQ_UUID_FIELD)
+            if by_id and uuid_index >= 0 and is_blank(feat.attribute(uuid_index)):
+                fiberq_uuid = _uuid_of(layer.getFeature(feat.id()))
             src = QT_TRANSLATE_NOOP(
                 'ValidationRules', "Element is not on or near any cable or route (tolerance {tol})")
             yield ValidationIssue(
@@ -511,7 +531,7 @@ def _check_orphan_elements(ctx):
                 message=_safe_format(
                     QCoreApplication.translate('ValidationRules', src), src, tol=_fmt(tol)),
                 layer_name=layer.name(), layer_id=layer.id(),
-                feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
+                feature_id=feat.id(), fiberq_uuid=fiberq_uuid,
                 where=(point.x(), point.y()),
                 details={"tolerance": tol},
             )
