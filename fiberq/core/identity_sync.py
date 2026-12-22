@@ -141,7 +141,7 @@ from collections import OrderedDict, namedtuple
 from typing import Dict, List, Optional
 
 from qgis.core import (Qgis, QgsDataSourceUri, QgsExpression, QgsFeatureRequest, QgsMessageLog,
-                       QgsProviderRegistry, QgsVectorLayer)
+                       QgsProviderRegistry, QgsRectangle, QgsVectorLayer)
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
@@ -170,6 +170,9 @@ MEMORY_IN_LIMIT = 16
 
 #: Values per IN query on the other providers.
 IN_CHUNK = 500
+
+#: A box far from any data: a read of it finds no feature and ends at once.
+NOWHERE = QgsRectangle(-1.0e12, -1.0e12, -1.0e12 + 1.0, -1.0e12 + 1.0)
 
 #: One feature that holds an ID: its layer's id and name, and its feature id.
 IdentityHolder = namedtuple("IdentityHolder", "layer_id layer_name fid")
@@ -268,18 +271,28 @@ def _in_open_transaction(layer) -> bool:
 
 
 def _read_holders(layer, index, values):
-    """``(fid, value)`` of each feature of ``layer`` holding one of ``values``, once each.
+    """``[(fid, value)]`` of each feature of ``layer`` holding one of ``values``, once each.
 
-    Such a layer in an open transaction is read whole, its values compared here: there an IN query left the
-    layer counting only the rows it matched (measured on QGIS 3.22, 3.40 and 4.4: ``featureCount()`` 1 for 3
-    cables, until the group was saved or rolled back, and on 3.22 after the rollback too; and 1 for 2 cables
-    after Delete selected of a slack loop).
+    In an open transaction (an automatic transaction group whose edit session
+    is open) a layer read through OGR keeps the filter of its last read on its
+    attributes and counts its features under it: after an IN query it counted
+    only the rows the query matched (``featureCount()`` 1 for 3 cables on QGIS
+    3.22, 3.40 and 4.4 until the group was saved or rolled back, and on 3.22
+    after the rollback too; 1 for 2 cables after Delete selected of a slack
+    loop), and a delete in the session did not put it right. So there, once
+    the IN query is read and before any row is handed on, the layer is read
+    once more with no filter on its attributes, in a box no feature lies in:
+    that read finds nothing and takes the IN query's filter off (measured with
+    QGIS alone on 3.22, 3.34, 3.40, 3.44, 4.0, 4.2 and 4.4). A layer with no
+    geometry can be read in no box (GDAL logs an error), so there it is read
+    whole and its values compared here.
     """
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([index])
+    shared = _in_open_transaction(layer)
     if layer.providerType() == "memory":
         whole = len(values) > MEMORY_IN_LIMIT
     else:
-        whole = _in_open_transaction(layer)
+        whole = shared and not layer.isSpatial()
     if whole:
         requests = [request]
     else:
@@ -290,6 +303,7 @@ def _read_holders(layer, index, values):
             requests.append(QgsFeatureRequest(request).setFilterExpression(
                 "%s IN (%s)" % (QgsExpression.quotedColumnRef(UUID_FIELD), quoted)))
     seen = set()
+    found = []
     for chunk in requests:
         for feature in layer.getFeatures(chunk):
             value = feature.attribute(index)
@@ -299,7 +313,12 @@ def _read_holders(layer, index, values):
                 # Once: on QGIS 3.22 a layer whose automatic group was rolled
                 # back lists an add from its file and from its buffer alike.
                 seen.add(feature.id())
-                yield feature.id(), str(value)
+                found.append((feature.id(), str(value)))
+    if shared and not whole:
+        for _feature in layer.getFeatures(QgsFeatureRequest().setFilterRect(NOWHERE).setNoAttributes()
+                                          .setFlags(QgsFeatureRequest.Flag.NoGeometry)):
+            pass
+    return found
 
 
 def holders_of(project, uuids, first_layer=None, layers=None, stop=None) -> Dict[str, List[IdentityHolder]]:
@@ -312,7 +331,9 @@ def holders_of(project, uuids, first_layer=None, layers=None, stop=None) -> Dict
     value: it is not looked for in the layers after. Blank values are left out;
     a layer without the ``fiberq_uuid`` column holds nothing. One IN query per
     layer (in chunks of 500 values), or on the memory provider, above 16 values,
-    and through OGR in an open transaction, one read of the column.
+    one read of the column; through OGR in an open transaction, the IN query and
+    one read that finds nothing, or a read of the column on a layer with no
+    geometry (:func:`_read_holders`).
     """
     wanted = {str(value) for value in uuids if not uuid_utils.is_blank(value)}
     found = {value: [] for value in wanted}
