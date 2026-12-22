@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 145 test files and 3,769 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 146 test files and 3,775 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -20,7 +20,7 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
 | Fast | `pure` | the python image, with no QGIS | the 45 test files that import with no QGIS, GDAL or Qt: 660 of their tests run, and the 493 that do not stop on QGIS or GDAL are its pure items (492 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,769 tests on each leg | 19 to 44 minutes per leg, two legs at a time |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,775 tests on each leg | 19 to 44 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 23 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -664,7 +664,7 @@ root nor lrelease, and the same files are picked, so the other two columns follo
 | | Python image, uid 1000 (host mode) | Python image, root (GitLab, in place) | A machine with QGIS, GDAL and lrelease (in place) |
 |---|--:|--:|--:|
 | test files picked | 45 | 45 | 45 |
-| test files left out | 99 | 99 | 99 |
+| test files left out | 101 | 101 | 101 |
 | tests collected | 741 | 741 | 741 |
 | tests deselected (a pytest-qgis fixture) | 81 | 81 | 81 |
 | tests run | 660 | 660 | 660 |

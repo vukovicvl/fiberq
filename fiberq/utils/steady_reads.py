@@ -22,7 +22,11 @@ features of the request's filter are picked here (its expression, evaluated by
 QGIS, and its rectangle), and the features are read by ID, in the order of
 their IDs. That reads every feature of the layer: it costs more than a filtered
 read, so it is kept to the steps that change features according to what they
-read. Any other read, and any read outside such a block, is the layer's own.
+read, and to reads of a whole table. Any other read, and any read outside such
+a block, is the layer's own. A read by feature ID keeps its rows, but a row it
+gives after a read of the same table that asks for fewer columns has started --
+a render of a simple style, a snapping index -- can come with its attributes
+blank: a reader that needs one reads such a row again, on its own.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later

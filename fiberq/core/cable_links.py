@@ -813,11 +813,45 @@ def _by_pair(project, layer_id, fid, known=None) -> Resolution:
     return Resolution(OK, holder, (holder,))
 
 
+#: How many times :func:`_read_blanks_again` reads the cables that came without a FiberQ ID again, at most.
+_READS_AGAIN = 3
+
+
+def _read_blanks_again(layer, index, values):
+    """Read again, each on its own, the cables of ``values`` (``{fid: FiberQ ID}``, read by feature ID in an open
+    transaction) that came without a FiberQ ID, while the provider holds an ID none of the cables gave.
+
+    A read of the same table that asks for fewer columns -- the map render's, a snapping index's -- and that starts
+    while the cables are read by feature ID blanks the columns of the cables read after it: their feature IDs come,
+    their FiberQ IDs do not. The provider's distinct values of the column, one query no other read disturbs, tell
+    whether an ID was lost; a cable read on its own asks for its column again.
+    """
+    blank = [fid for fid, value in values.items() if not value]
+    if not blank:
+        return
+    held = {_text(value) for value in layer.uniqueValues(index)} - {""}
+    for _attempt in range(_READS_AGAIN):
+        if not blank or held <= set(values.values()):
+            return
+        for fid in blank:
+            request = QgsFeatureRequest(fid).setFlags(QgsFeatureRequest.Flag.NoGeometry)
+            request.setSubsetOfAttributes([index])
+            for feature in layer.getFeatures(request):
+                if index < feature.attributeCount():
+                    values[fid] = _text(feature.attribute(index))
+        blank = [fid for fid in blank if not values[fid]]
+
+
 class CableIndex:
     """Every cable of the project by its FiberQ ID, from one read of each cable layer, for readers of many rows.
 
     The cable layers are read through their edit buffers, without geometry:
     a feature deleted in an open session holds nothing, one added there does.
+    In an automatic transaction group whose edit session is open they are
+    read by feature ID (:mod:`fiberq.utils.steady_reads`): the map render
+    that follows a change of the selection, the one Generate terminal slacks
+    starts from, reads the same tables while the index is built, and a plain
+    read then lost most of the cables (measured on a city-sized project).
     """
 
     def __init__(self, project=None):
@@ -827,20 +861,29 @@ class CableIndex:
         self._uuids = {}
         self._fids = {}
         self._duplicates = None
-        for layer in self._rules.layers:
-            index = layer.fields().indexOf(UUID_FIELD)
-            request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
-            request.setSubsetOfAttributes([index] if index >= 0 else [])
-            fids = self._fids[layer.id()] = set()
-            for feature in layer.getFeatures(request):
-                fid = feature.id()
-                if fid in fids:
-                    continue        # QGIS 3.22 lists a rolled-back add of an automatic group twice
-                fids.add(fid)
-                value = _text(feature.attribute(index)) if 0 <= index < feature.attributeCount() else ""
-                if value:
-                    self._uuids[(layer.id(), fid)] = value
-                    self._holders.setdefault(value, []).append(IdentityHolder(layer.id(), layer.name(), fid))
+        with steady_reads.steady():
+            for layer in self._rules.layers:
+                self._read(layer)
+
+    def _read(self, layer):
+        """Add the cables of ``layer`` to the index: one read of its FiberQ ID column."""
+        index = layer.fields().indexOf(UUID_FIELD)
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes([index] if index >= 0 else [])
+        fids = self._fids[layer.id()] = set()
+        values = {}
+        for feature in steady_reads.features(layer, request):
+            fid = feature.id()
+            if fid in fids:
+                continue        # QGIS 3.22 lists a rolled-back add of an automatic group twice
+            fids.add(fid)
+            values[fid] = _text(feature.attribute(index)) if 0 <= index < feature.attributeCount() else ""
+        if index >= 0 and steady_reads.steadily_read(layer):
+            _read_blanks_again(layer, index, values)
+        for fid, value in values.items():
+            if value:
+                self._uuids[(layer.id(), fid)] = value
+                self._holders.setdefault(value, []).append(IdentityHolder(layer.id(), layer.name(), fid))
 
     @property
     def rules(self):

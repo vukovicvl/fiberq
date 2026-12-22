@@ -17,6 +17,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QObject, QT_TRANSLATE_NOOP, Qt, p
 from qgis.core import QgsEditorWidgetSetup, QgsExpression, QgsFeatureRequest, QgsVectorLayer
 
 # Phase 5.2: Logging
+from . import steady_reads
 from .errors import OperationErrors, check_commit
 from .logger import get_logger
 logger = get_logger(__name__)
@@ -369,7 +370,7 @@ def apply_cable_field_aliases(layer: QgsVectorLayer, migrate_values: bool = True
         _migrate_cable_type_values(layer)
 
 
-def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
+def _migrate_cable_type_values(layer: QgsVectorLayer, passes: int = 3) -> None:
     """
     Migrate old Serbian cable type values to English.
 
@@ -389,20 +390,40 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
     be asked for the old values directly, only those rows are read
     (``_old_cable_types_can_be_queried``).
 
+    In an automatic transaction group whose edit session is open the rows
+    are read by feature ID, and read again, ``passes`` reads at most, while
+    an old value is left: a read of the table that asks for fewer columns
+    and starts meanwhile, the map render's, blanks the columns of the rows
+    read after it, which then keep their old value.
+
     Args:
         layer: Cable layer to migrate
+        passes: Reads at most, in an open automatic transaction group
     """
     try:
         tip_idx = layer.fields().indexOf("tip")
         if tip_idx < 0:
             return
 
+        steady = False
         prefiltered = _old_cable_types_can_be_queried(layer)
         if prefiltered:
             # Flags first: setFlags() replaces them all, SubsetOfAttributes too.
             rows = layer.getFeatures(QgsFeatureRequest().setFlags(
                 QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx]).setFilterExpression(
                 f"{QgsExpression.quotedColumnRef('tip')} IN ('opticki', 'bakarnI')"))
+        elif steady_reads.in_open_transaction(layer):
+            # An automatic transaction group whose edit session is open: the
+            # map render after the change this restyle follows reads the same
+            # table through the reader a plain read shares, and the read lost
+            # rows (measured on a city-sized project). The provider's distinct
+            # values first, one query, and only where an old value is held,
+            # the rows by feature ID, in the order of their IDs as before.
+            held = {str(value) for value in layer.uniqueValues(tip_idx) if value is not None}
+            if not held & {"opticki", "bakarnI"}:
+                return
+            steady = True
+            rows = _types_read_by_id(layer, tip_idx)
         else:
             rows = layer.getFeatures()
 
@@ -419,6 +440,8 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
             if new_val:
                 todo.append((feature.id(), new_val))
         if not todo:
+            if steady and passes > 1:
+                _migrate_cable_type_values(layer, passes - 1)
             return
         if prefiltered:
             # The provider's own order is fid order, the order the whole read
@@ -449,9 +472,34 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
             src = QT_TRANSLATE_NOOP('FiberQErrors', "Cable types")
             with OperationErrors(QCoreApplication.translate('FiberQErrors', src)) as errors:
                 check_commit(layer, errors)
+        elif steady and not refused and passes > 1:
+            _migrate_cable_type_values(layer, passes - 1)
 
     except Exception as e:
         logger.warning(f"Could not migrate the cable types in '{layer.name()}': {e}")
+
+
+def _types_read_by_id(layer: QgsVectorLayer, tip_idx: int) -> list:
+    """Every row of ``layer``, an open automatic transaction group's, with
+    its type, read by feature ID (:mod:`fiberq.utils.steady_reads`) in the
+    order of their IDs; a row that came without a type is read again, on
+    its own.
+
+    A read of the table that asks for fewer columns and starts meanwhile --
+    the map render's, a snapping index's -- blanks the columns of the rows
+    read after it; a row read on its own asks for its column again.
+    """
+    # Flags first: setFlags() replaces them all, SubsetOfAttributes too.
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx])
+    with steady_reads.steady():
+        rows = list(steady_reads.features(layer, request))
+    for number, feature in enumerate(rows):
+        value = feature.attribute(tip_idx)
+        if value is None or (hasattr(value, "isNull") and value.isNull()):
+            for again in layer.getFeatures(QgsFeatureRequest(feature.id()).setFlags(
+                    QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx])):
+                rows[number] = again
+    return rows
 
 
 def _old_cable_types_can_be_queried(layer: QgsVectorLayer) -> bool:
