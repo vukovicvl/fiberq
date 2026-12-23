@@ -507,6 +507,24 @@ def _rollback_journal(path) -> bool:
     return header[:16] == b"SQLite format 3\x00" and header[18:19] == b"\x01"
 
 
+#: Why the open adds no ``cable_uuid`` column to a GeoPackage SQLite could not write (:func:`_sqlite_can_write`).
+_READ_ONLY_FILE = QT_TRANSLATE_NOOP('FiberQErrors', "the GeoPackage is read-only")
+
+
+def _sqlite_can_write(path) -> bool:
+    """False when SQLite could not write the GeoPackage ``path``: this user cannot write the file, or cannot write
+    its folder, where a write in a rollback journal mode creates its journal, unless the file is in WAL mode and its
+    -wal and -shm files are there and writable, which SQLite then writes through. Asked of the file system
+    (``os.access``), without a connection. On Windows, where it reads only a file's read-only flag, a folder counts
+    as writable."""
+    real = os.path.realpath(path)
+    if not os.access(real, os.W_OK):
+        return False
+    if os.access(os.path.dirname(real) or os.curdir, os.W_OK):
+        return True
+    return not _rollback_journal(real) and all(os.access(real + suffix, os.W_OK) for suffix in ("-wal", "-shm"))
+
+
 def _table_of(layer) -> str:
     """The GeoPackage table ``layer`` reads: the one its source names, else, for a source that names it by its
     index ('<file>|layerid=N') or names none, the one table its provider lists; '' when it lists more."""
@@ -627,12 +645,19 @@ def _add_link_column(layer, provider, path, errors, changed) -> bool:
     another layer of the same table, is read again instead, except on such a QGIS, where it has the column from the
     next open: a layer read again there left the rollback of an automatic transaction group, set before the open
     or after it, unable to take back a cable and its loop. Any other data source, a layer set read-only and a data
-    source that takes no new columns go to :func:`add_columns` as before.
+    source that takes no new columns go to :func:`add_columns` as before. A GeoPackage that SQLite could not write
+    (:func:`_sqlite_can_write`) gets no column and one warning that says it is read-only, without asking the
+    provider, whose refusal printed a GDAL error line at every open.
     """
     field = new_field(CABLE_UUID_FIELD, FieldType.String)
     takes_columns = bool(provider.capabilities() & provider.Capability.AddAttributes)
     if provider.storageType() != "GPKG" or layer.readOnly() or not takes_columns:
         return add_columns(layer, [field], errors)
+    if path and not _sqlite_can_write(path):
+        # SQLite and the provider would both refuse the column, and the provider's refusal prints a GDAL error line
+        # at every open.
+        errors.add(layer.name(), QCoreApplication.translate('FiberQErrors', _READ_ONLY_FILE))
+        return False
     if _rollback_journal(path) and _read_without_locks() and _add_column_apart(layer, path, changed):
         return True
     table = _table_of(layer)

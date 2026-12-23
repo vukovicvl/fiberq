@@ -489,6 +489,99 @@ def test_the_open_keeps_the_selection_of_each_layer_it_reads_again(instance, tmp
     assert (sorted(cables.selectedFeatureIds()), sorted(slack.selectedFeatureIds())) == ([2], [1])
 
 
+def _access(**answers):
+    """``os.access`` as it answers, except for writing to the real paths given: ``answers`` maps each path to the
+    answer, as a file or folder this user may or may not write. The cases below set the permissions up so, without
+    changing one: the test containers run as root, which may write anything."""
+    real_access = os.access
+    given = {os.path.realpath(path): answer for path, answer in answers.values()}
+
+    def access(path, mode, *args, **kwargs):
+        real = os.path.realpath(path)
+        if mode & os.W_OK and real in given:
+            return given[real]
+        return real_access(path, mode, *args, **kwargs)
+    return access
+
+
+@pytest.mark.parametrize("where", ["file", "folder"])
+def test_a_geopackage_sqlite_could_not_write_gets_no_column_and_one_warning_that_says_it_is_read_only(
+        where, instance, tmp_path, monkeypatch, capfd):
+    """The GeoPackage, or its folder with no -wal and -shm files beside the file that they may write, is one this
+    user may not write, so SQLite could not write the file: the open asks neither SQLite nor the provider for the
+    column, one warning in the log says the GeoPackage is read-only, GDAL prints nothing, the file keeps its journal
+    mode and every layer counts its features. Before, the provider's refusal printed "attempt to write a readonly
+    database" at every open, and the warning gave the provider's reason."""
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    layers = [_open(instance, path, "Underground_cables", "Underground cables"),
+              _open(instance, path, "Optical_slack", "Optical slack"),
+              _open(instance, path, "Transition_pipes", "Transition pipes")]
+    journal = _journal(path)
+    if where == "file":
+        monkeypatch.setattr(os, "access", _access(file=(path, False)))
+    else:
+        monkeypatch.setattr(os, "access", _access(folder=(str(tmp_path), False), wal=(path + "-wal", False),
+                                                  shm=(path + "-shm", False)))
+    capfd.readouterr()
+
+    with _warnings() as lines:
+        _open_project(monkeypatch)
+    assert "cable_uuid" not in _columns(path, "Optical_slack"), "the open asked for the column"
+    assert lines == ["Adding the cable_uuid column: Optical slack: the GeoPackage is read-only"], lines
+    err = capfd.readouterr().err
+    assert "readonly database" not in err and "ADD COLUMN" not in err, err
+    assert _journal(path) == journal
+    assert [layer.featureCount() for layer in layers] == [2, 1, 4]
+
+
+def test_a_geopackage_in_wal_mode_whose_folder_sqlite_could_not_write_gets_the_column(
+        instance, tmp_path, monkeypatch):
+    """A GeoPackage in WAL mode, in a folder this user may not write, whose -wal and -shm files they may write:
+    SQLite writes through those files, and the open adds the column as before, with nothing in the log."""
+    from fiberq.core import cable_links
+
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    slack = _open(instance, path, "Optical_slack", "Optical slack")
+    # The file in WAL mode, given here: QGIS can set a GeoPackage it reads back to a rollback journal mode where
+    # the folder lets it (QGIS 4.4 does).
+    monkeypatch.setattr(cable_links, "_rollback_journal", lambda _path: False)
+    monkeypatch.setattr(os, "access", _access(folder=(str(tmp_path), False), wal=(path + "-wal", True),
+                                              shm=(path + "-shm", True)))
+
+    with _warnings() as lines:
+        _open_project(monkeypatch)
+    assert lines == []
+    assert "cable_uuid" in _columns(path, "Optical_slack"), "the open added no column"
+    assert slack.fields().indexOf("cable_uuid") >= 0
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root may write a read-only file: the CI containers run as root")
+def test_a_read_only_geopackage_gets_no_column_and_gdal_prints_nothing(instance, tmp_path, monkeypatch, capfd):
+    """The GeoPackage made read-only (mode 444): the open adds no column, one warning in the log says the
+    GeoPackage is read-only, GDAL prints nothing and every layer counts its features. Before, GDAL printed
+    "attempt to write a readonly database" at every open."""
+    path = str(tmp_path / "network.gpkg")
+    _network(path)
+    layers = [_open(instance, path, "Underground_cables", "Underground cables"),
+              _open(instance, path, "Optical_slack", "Optical slack"),
+              _open(instance, path, "Transition_pipes", "Transition pipes")]
+    os.chmod(path, 0o444)
+    try:
+        capfd.readouterr()
+        with _warnings() as lines:
+            _open_project(monkeypatch)
+        err = capfd.readouterr().err
+    finally:
+        os.chmod(path, 0o644)
+    assert "cable_uuid" not in _columns(path, "Optical_slack")
+    assert lines == ["Adding the cable_uuid column: Optical slack: the GeoPackage is read-only"], lines
+    assert "readonly database" not in err, err
+    assert [layer.featureCount() for layer in layers] == [2, 1, 4]
+
+
 # ---------------------------------------------------------------------------
 # Transaction groups, in a child process
 # ---------------------------------------------------------------------------

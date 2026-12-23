@@ -437,6 +437,11 @@
 <context>
     <name>FiberQErrors</name>
     <message>
+        <location filename="../core/cable_links.py" line="511"/>
+        <source>the GeoPackage is read-only</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <location filename="../utils/errors.py" line="177"/>
         <source>{problem} (+{count} more). See Log Messages &gt; FiberQ for the details.</source>
         <translation type="unfinished"></translation>

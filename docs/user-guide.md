@@ -610,7 +610,9 @@ From FiberQ 1.8.0:
   and fibre break layers kept in a GeoPackage or another file, or in temporary layers; a layer that
   is being edited, or whose GeoPackage another program has locked, then gets it at the next open.
   A layer in a database such as PostgreSQL, or one that cannot be changed, keeps naming its cable by
-  the cable's layer and feature number only, as in 1.7.0.
+  the cable's layer and feature number only, as in 1.7.0. For a GeoPackage that cannot be written,
+  such as a read-only file, the **Log Messages** panel, tab **FiberQ**, says that the GeoPackage is
+  read-only each time the project is opened.
 - A column named `cable_uuid` that a slack or fibre break layer already has is FiberQ's Cable FiberQ
   UUID when FiberQ made it, or when it is a text column that is empty or holds the FiberQ ID of a
   cable in the project. Any other, such as a column of your own made before 1.8.0, stays as it is:
