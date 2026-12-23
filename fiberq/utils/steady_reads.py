@@ -30,11 +30,13 @@ blank: a reader that needs one reads such a row again, on its own.
 
 A read of a whole table costs much more by feature ID than with the layer's own
 read on QGIS 3.22. :func:`every_feature` reads such a table with the layer's
-own read first, and by feature ID only when that read went wrong: the feature
-IDs it gave are then not those the provider holds. The layer's own read is read
-to its end before anything else reads the table: a read by feature ID that
-starts while a plain read of the same table is still open makes that read give
-its first row again and again.
+own read first, and when that read went wrong -- the feature IDs it gave are
+then not those the provider holds -- with the layer's own read once more: the
+read of the table that moved the first, a map render's say, has often ended by
+then. Only when the second read went wrong too is the table read by feature
+ID. Each of the layer's own reads is read to its end before anything else
+reads the table: a read by feature ID that starts while a plain read of the
+same table is still open makes that read give its first row again and again.
 
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -59,6 +61,10 @@ _BY_ID = (QgsFeatureRequest(1).filterType(), QgsFeatureRequest().setFilterFids([
 
 #: The filter type of a request without a filter, whatever the QGIS version.
 _NO_FILTER = QgsFeatureRequest().filterType()
+
+#: How many times :func:`every_feature` reads a table with the layer's own read, at most, before it reads the
+#: table by feature ID.
+_OWN_READS = 2
 
 
 @contextmanager
@@ -126,7 +132,12 @@ def features(layer, request=None):
     request = QgsFeatureRequest(request) if request is not None else QgsFeatureRequest()
     if request.filterType() in _BY_ID or not steadily_read(layer):
         return layer.getFeatures(request)
-    ids = feature_ids(layer)
+    return _read_by_id(layer, request, feature_ids(layer))
+
+
+def _read_by_id(layer, request, ids) -> list:
+    """The features among ``ids``, feature IDs of ``layer``, that ``request`` gives, read by feature ID as
+    :func:`features` reads them. ``request`` asks for no feature IDs of its own."""
     expression = request.filterExpression()
     rect = request.filterRect()
     rect = None if rect is None or rect.isNull() else rect
@@ -157,8 +168,10 @@ def every_feature(layer, request=None):
 
     Steadily, the layer's own read comes first, read to its end. When the feature IDs it gave are those of
     :func:`feature_ids`, its features are kept, a feature it gave twice as it came first; when they are not -- a
-    read of the same table cut it short or moved it -- the features are read by feature ID (:func:`features`). A
-    request with a filter, a rectangle or a limit is read by :func:`features` at once.
+    read of the same table cut it short or moved it -- the layer's own read runs once more, and is kept on the
+    same terms. Only when that read went wrong too are the features read by feature ID, as :func:`features` reads
+    them. The provider is asked for the feature IDs once, whichever read is kept. A request with a filter, a
+    rectangle or a limit is read by :func:`features` at once.
     """
     request = QgsFeatureRequest(request) if request is not None else QgsFeatureRequest()
     if not steadily_read(layer):
@@ -166,10 +179,14 @@ def every_feature(layer, request=None):
     rect = request.filterRect()
     if request.filterType() != _NO_FILTER or not (rect is None or rect.isNull()) or request.limit() >= 0:
         return features(layer, request)
-    plain = _once(layer.getFeatures(QgsFeatureRequest(request)))
-    if [feature.id() for feature in plain] == feature_ids(layer):
-        return plain
-    return _once(features(layer, request))
+    ids = None
+    for _read in range(_OWN_READS):
+        plain = _once(layer.getFeatures(QgsFeatureRequest(request)))
+        if ids is None:
+            ids = feature_ids(layer)
+        if [feature.id() for feature in plain] == ids:
+            return plain
+    return _once(_read_by_id(layer, request, ids))
 
 
 def _once(rows) -> list:

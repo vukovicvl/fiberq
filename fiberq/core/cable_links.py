@@ -876,8 +876,9 @@ class CableIndex:
     render that follows a change of the selection, the one Generate terminal
     slacks starts from, reads the same tables while the index is built, and a
     plain read then lost most of the cables (measured on a city-sized
-    project): there each layer is read plainly, and read again by feature ID
-    when the plain read did not give every feature ID the provider holds
+    project): there each layer is read plainly, and when that read did not
+    give every feature ID the provider holds, plainly once more, and by
+    feature ID when the second read did not either
     (:func:`fiberq.utils.steady_reads.every_feature`).
     """
 

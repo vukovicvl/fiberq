@@ -480,12 +480,13 @@ def _check_orphan_elements(ctx):
     In an automatic transaction group whose edit session is open, every
     read of a table shares one reader with QGIS's own reads of it, the map
     render's among them, and a plain read of the poles gave a pole twice
-    and left others out: there each node layer is read plainly, and read
-    again by feature ID when the plain read did not give every feature ID
-    the provider holds (:func:`fiberq.utils.steady_reads.every_feature`). A
-    node read so whose FiberQ ID came blank is read again, on its own, for
-    its finding: a read of the table that asks for fewer columns and starts
-    meanwhile blanks the columns of the rows read after it.
+    and left others out: there each node layer is read plainly, and when
+    that read did not give every feature ID the provider holds, plainly once
+    more, and by feature ID when the second read did not either
+    (:func:`fiberq.utils.steady_reads.every_feature`). A node read so whose
+    FiberQ ID came blank is read again, on its own, for its finding: a read
+    of the table that asks for fewer columns and starts meanwhile blanks the
+    columns of the rows read after it.
     """
     from qgis.core import QgsGeometry
 

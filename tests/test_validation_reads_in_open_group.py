@@ -12,11 +12,13 @@ as a render of a simple style or a snapping index asks, which in such a group al
 read by feature ID gives after it. With the transactions off and in a buffered group every read has a reader of its
 own: the same cases report every stranded pole there, as they did before.
 
-A read by feature ID costs much more than the layer's own read on QGIS 3.22, so A3 takes the layer's own read first
-and reads by feature ID only when it went wrong (``steady_reads.every_feature``). The last cases note every read of
-the poles: with nothing else reading them, and when the layer's own read gives a stranded pole twice but every pole,
-A3 does not read them by feature ID and reports that pole once; when the read gives a pole twice and leaves a
-stranded one out, as a read moved by another read of the table does, A3 reads the poles by feature ID and still
+A read by feature ID costs much more than the layer's own read on QGIS 3.22, so A3 takes the layer's own read first,
+once more when it went wrong, and reads by feature ID only when the second went wrong too
+(``steady_reads.every_feature``). The last cases note every read of the poles: with nothing else reading them, and
+when the layer's own read gives a stranded pole twice but every pole, A3 does not read them by feature ID and reports
+that pole once; when A3's first read gives a pole twice and leaves a stranded one out, as a read moved by another
+read of the table does, and the second gives every pole, as when that other read has ended, A3 does not read them by
+feature ID either; when every read of the layer's own goes wrong so, A3 reads the poles by feature ID; each time it
 reports each stranded pole once.
 """
 import os
@@ -119,12 +121,15 @@ def forced(layer):
 
 BY_ID = (QgsFeatureRequest(1).filterType(), QgsFeatureRequest().setFilterFids([1]).filterType())
 READS = []
+STAGE = ["setup"]
+SHORTENED = []
 
 
 def recorded(layer):
     """Each read of ``layer`` noted, by feature ID or not. The layer's own read gives its last row once more at its
     end in "auto_repeat", and gives its first row twice and leaves its last out in "auto_repeat_short": what a read
-    that another read of the table moved gives."""
+    that another read of the table moved gives. In "auto_short_once" only the first of the layer's own reads after
+    the setup goes wrong so, as when the read that moved it has ended before the next."""
     def getFeatures(*args):
         request = args[0] if args else None
         by_id = isinstance(request, int) or (isinstance(request, QgsFeatureRequest) and request.filterType() in BY_ID)
@@ -134,22 +139,27 @@ def recorded(layer):
             rows = rows + rows[-1:]
         elif rows and not by_id and MODE == "auto_repeat_short":
             rows = rows[:1] + rows[:-1]
+        elif rows and not by_id and MODE == "auto_short_once" and STAGE[0] != "setup" and not SHORTENED:
+            SHORTENED.append(layer.name())
+            rows = rows[:1] + rows[:-1]
         return iter(rows)
     return getFeatures
 
 
 RESULT = {"mode": MODE}
-if MODE in ("auto_quiet", "auto_repeat", "auto_repeat_short"):
+if MODE in ("auto_quiet", "auto_repeat", "auto_repeat_short", "auto_short_once"):
     pole_layer.getFeatures = recorded(pole_layer)
 else:
     # The premise: a plain read of the whole table goes wrong under the forced order (in an automatic group).
     pole_layer.getFeatures = forced(pole_layer)
 RESULT["plain"] = [f.id() for f in pole_layer.getFeatures()]
 del READS[:]
+STAGE[0] = "a3"
 rules = [rule for rule in validation_rules.RULES if rule.id == "A3"]
 result = validation_manager.run_validation(project, rules=rules)
 del pole_layer.getFeatures
 RESULT["reads"] = READS
+RESULT["shortened"] = SHORTENED
 RESULT["errors"] = list(result.rule_errors)
 RESULT["a3"] = sorted([issue.fiberq_uuid, issue.feature_id] for issue in result.issues if issue.rule_id == "A3")
 RESULT["overlaps"] = len(OVERLAPS)
@@ -200,13 +210,29 @@ def test_in_an_automatic_group_a3_keeps_a_plain_read_that_gives_every_pole(tmp_p
 
 
 def test_in_an_automatic_group_a3_reads_the_poles_by_feature_id_when_the_plain_read_leaves_one_out(tmp_path):
-    """The layer's own read gives the first pole twice and leaves the last, a stranded one, out: A3 sees that the
-    feature IDs it gave are not the table's, reads the poles by feature ID, and reports each stranded pole once."""
+    """The layer's own read gives the first pole twice and leaves the last, a stranded one, out, each time it reads
+    the poles: A3 sees that the feature IDs it gave are not the table's, twice, reads the poles by feature ID, and
+    reports each stranded pole once."""
     result, output = _run(tmp_path, "auto_repeat_short")
     assert result["plain"] == [1] + list(range(1, N)), "premise: the read gives a pole twice and leaves one out\n" + output
     assert result["errors"] == [], output
     assert result["a3"] == STRANDED, "A3 misses stranded poles or reports one twice\n" + output
     assert "id" in result["reads"], "A3 kept a read that left a pole out\n" + output
+
+
+def test_in_an_automatic_group_a3_reads_the_poles_plainly_again_when_the_plain_read_goes_wrong_once(tmp_path):
+    """A3's first read of the poles gives the first pole twice and leaves the last, a stranded one, out, and the
+    next gives every pole, as when the read of the table that moved the first has ended: A3 reads the poles with the
+    layer's own read once more, keeps that read, reports each stranded pole once and does not read the poles by
+    feature ID."""
+    result, output = _run(tmp_path, "auto_short_once")
+    assert result["plain"] == list(range(1, N + 1)) and result["shortened"] == ["Poles"], \
+        "premise: A3's first read of the poles goes wrong\n" + output
+    assert result["errors"] == [], output
+    assert result["a3"] == STRANDED, "A3 misses stranded poles or reports one twice\n" + output
+    again = "A3 read the poles by feature ID where a second plain read gives every pole\n"
+    assert "id" not in result["reads"], again + output
+    assert result["reads"] == ["own", "own"], output
 
 
 @pytest.mark.parametrize("mode", ["disabled", "buffered"])

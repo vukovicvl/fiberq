@@ -18,10 +18,13 @@ the rows a read by feature ID gives after it. With the transactions off and in a
 reader of its own: the same cases give every cable there, as they did before.
 
 A read by feature ID costs much more than the layer's own read on QGIS 3.22, so both reads take the layer's own read
-first and read by feature ID only when it went wrong (``steady_reads.every_feature``). The last cases note every
-read of the cable tables: with nothing else reading them, and when the layer's own read gives a cable twice but every
-cable, neither read reads by feature ID; when it gives a cable twice and leaves another out, as a read moved by
-another read of the table does, both read by feature ID and still keep every cable.
+first, once more when it went wrong, and read by feature ID only when the second went wrong too
+(``steady_reads.every_feature``). The last cases note every read of the cable tables: with nothing else reading
+them, and when the layer's own read gives a cable twice but every cable, neither read reads by feature ID; when the
+first read of a table gives a cable twice and leaves another out, as a read moved by another read of the table does,
+and the second gives every cable, as when that other read has ended, neither reads by feature ID either; when every
+read of the layer's own goes wrong so, both read by feature ID and still keep every cable. Either way each asks the
+provider for a table's feature IDs once.
 """
 import os
 
@@ -119,12 +122,16 @@ def forced(layer):
 BY_ID = (QgsFeatureRequest(1).filterType(), QgsFeatureRequest().setFilterFids([1]).filterType())
 READS = []
 STAGE = ["setup"]
+SHORTENED = []
+ASKED = []
+real_unique = QgsVectorLayer.uniqueValues
 
 
 def recorded(layer):
     """Each read of ``layer`` noted, by feature ID or not. The layer's own read gives its last row once more at its
     end in "auto_repeat", and gives its first row twice and leaves its last out in "auto_repeat_short": what a read
-    that another read of the table moved gives."""
+    that another read of the table moved gives. In "auto_short_once" only the first of the layer's own reads in each
+    stage after the setup goes wrong so, as when the read that moved it has ended before the next."""
     def getFeatures(*args):
         request = args[0] if args else None
         by_id = isinstance(request, int) or (isinstance(request, QgsFeatureRequest) and request.filterType() in BY_ID)
@@ -134,14 +141,29 @@ def recorded(layer):
             rows = rows + rows[-1:]
         elif rows and not by_id and MODE == "auto_repeat_short":
             rows = rows[:1] + rows[:-1]
+        elif rows and not by_id and MODE == "auto_short_once" and STAGE[0] != "setup" and \
+                [STAGE[0], layer.name()] not in SHORTENED:
+            SHORTENED.append([STAGE[0], layer.name()])
+            rows = rows[:1] + rows[:-1]
         return iter(rows)
     return getFeatures
 
 
+def asked(layer):
+    """Each query of the distinct values of a column of ``layer`` noted, with the column's name."""
+    def uniqueValues(*args):
+        ASKED.append([STAGE[0], layer.name(), layer.fields().at(args[0]).name()])
+        return real_unique(layer, *args)
+    return uniqueValues
+
+
 RESULT = {"mode": MODE}
-if MODE in ("auto_quiet", "auto_repeat", "auto_repeat_short"):
+RECORDED = ("auto_quiet", "auto_repeat", "auto_repeat_short", "auto_short_once")
+if MODE in RECORDED:
     aerial.getFeatures = recorded(aerial)
     ug.getFeatures = recorded(ug)
+    aerial.uniqueValues = asked(aerial)
+    ug.uniqueValues = asked(ug)
 else:
     # The premise: a plain read of the whole table loses rows under the forced order (in an automatic group).
     aerial.getFeatures = forced(aerial)
@@ -163,7 +185,12 @@ field_aliases._migrate_cable_type_values(aerial)
 STAGE[0] = "after"
 del aerial.getFeatures
 del ug.getFeatures
+if MODE in RECORDED:
+    del aerial.uniqueValues
+    del ug.uniqueValues
 RESULT["reads"] = READS
+RESULT["shortened"] = SHORTENED
+RESULT["asked"] = ASKED
 RESULT["tips"] = sorted({str(f["tip"]) for f in aerial.getFeatures()})
 RESULT["optical"] = sum(1 for f in aerial.getFeatures() if f["tip"] == "Optical")
 RESULT["overlaps"] = len(OVERLAPS)
@@ -232,9 +259,28 @@ def test_in_an_automatic_group_a_plain_read_that_gives_every_cable_is_kept(tmp_p
         "the migration read by feature ID after a read that gave every cable\n" + output
 
 
+def _own(result, stage):
+    """``{layer name: the layer's own reads of it}`` in ``stage``."""
+    found = {}
+    for read in result["reads"]:
+        if read[0] == stage and read[2] == "own":
+            found[read[1]] = found.get(read[1], 0) + 1
+    return found
+
+
+def _asked_ids(result, stage):
+    """``{layer name: queries of the distinct values of its key column}`` in ``stage``."""
+    found = {}
+    for query in result["asked"]:
+        if query[0] == stage and query[2] == "fid":
+            found[query[1]] = found.get(query[1], 0) + 1
+    return found
+
+
 def test_in_an_automatic_group_a_plain_read_that_leaves_a_cable_out_is_read_again_by_feature_id(tmp_path):
-    """The layer's own read gives the first cable twice and leaves the last out: the index and the migration see
-    that the feature IDs it gave are not the table's, read the table by feature ID, and keep every cable."""
+    """The layer's own read gives the first cable twice and leaves the last out, each time it reads a table: the
+    index and the migration see that the feature IDs it gave are not the table's, twice, read the table by feature
+    ID, and keep every cable; each asks the provider for a table's feature IDs once."""
     result, output = _run(tmp_path, "auto_repeat_short")
     assert result["plain"] == N and len(set(result["plain_ids"])) == N - 1, \
         "premise: the read gives a cable twice and leaves one out\n" + output
@@ -243,6 +289,38 @@ def test_in_an_automatic_group_a_plain_read_that_leaves_a_cable_out_is_read_agai
     assert result["tips"] == ["Optical"] and result["optical"] == N, "the migration misses rows\n" + output
     assert _by_id(result, "index"), "the index kept a read that left a cable out\n" + output
     assert _by_id(result, "migration"), "the migration kept a read that left a cable out\n" + output
+    assert _own(result, "index") == {"Aerial cables": 2, "Underground cables": 2}, \
+        "the index did not read each table plainly twice before it read it by feature ID\n" + output
+    assert _own(result, "migration") == {"Aerial cables": 2}, \
+        "the migration did not read the table plainly twice before it read it by feature ID\n" + output
+    assert _asked_ids(result, "index") == {"Aerial cables": 1, "Underground cables": 1}, \
+        "the index asked the provider for a table's feature IDs more than once\n" + output
+    assert _asked_ids(result, "migration") == {"Aerial cables": 1}, \
+        "the migration asked the provider for the table's feature IDs more than once\n" + output
+
+
+def test_in_an_automatic_group_a_plain_read_that_goes_wrong_once_is_read_plainly_again(tmp_path):
+    """The first of the layer's own reads of each table gives the first cable twice and leaves the last out, and
+    the next gives every cable, as when the read of the table that moved the first has ended: the index and the
+    migration read each table with the layer's own read once more, keep that read and do not read by feature ID;
+    each asks the provider for a table's feature IDs once."""
+    result, output = _run(tmp_path, "auto_short_once")
+    assert result["shortened"] == [["index", "Aerial cables"], ["index", "Underground cables"],
+                                   ["migration", "Aerial cables"]], \
+        "premise: the first read of each table goes wrong\n" + output
+    assert result["indexed"] == ALL, "the index misses cables\n" + output
+    assert result["held_last"] == 1 and result["storable"] is True, "the index holds a cable twice\n" + output
+    assert result["tips"] == ["Optical"] and result["optical"] == N, "the migration misses rows\n" + output
+    assert _by_id(result, "index") == [], \
+        "the index read by feature ID where a second plain read gives every cable\n" + output
+    assert _by_id(result, "migration") == [], \
+        "the migration read by feature ID where a second plain read gives every cable\n" + output
+    assert _own(result, "index") == {"Aerial cables": 2, "Underground cables": 2}, output
+    assert _own(result, "migration") == {"Aerial cables": 2}, output
+    assert _asked_ids(result, "index") == {"Aerial cables": 1, "Underground cables": 1}, \
+        "the index asked the provider for a table's feature IDs more than once\n" + output
+    assert _asked_ids(result, "migration") == {"Aerial cables": 1}, \
+        "the migration asked the provider for the table's feature IDs more than once\n" + output
 
 
 @pytest.mark.parametrize("mode", ["disabled", "buffered"])

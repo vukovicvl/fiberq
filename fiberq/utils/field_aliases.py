@@ -391,12 +391,13 @@ def _migrate_cable_type_values(layer: QgsVectorLayer, passes: int = 3) -> None:
     (``_old_cable_types_can_be_queried``).
 
     In an automatic transaction group whose edit session is open the rows
-    are read with the layer's own read, and by feature ID when that read did
-    not give every row (:func:`fiberq.utils.steady_reads.every_feature`),
-    and read again, ``passes`` reads at most, while an old value is left: a
-    read of the table that asks for fewer columns and starts meanwhile, the
-    map render's, blanks the columns of the rows read after it, which then
-    keep their old value.
+    are read with the layer's own read, once more when that read did not
+    give every row, and by feature ID when the second read did not either
+    (:func:`fiberq.utils.steady_reads.every_feature`), and read again,
+    ``passes`` reads at most, while an old value is left: a read of the
+    table that asks for fewer columns and starts meanwhile, the map
+    render's, blanks the columns of the rows read after it, which then keep
+    their old value.
 
     Args:
         layer: Cable layer to migrate
@@ -420,8 +421,8 @@ def _migrate_cable_type_values(layer: QgsVectorLayer, passes: int = 3) -> None:
             # table through the reader a plain read shares, and the read lost
             # rows (measured on a city-sized project). The provider's distinct
             # values first, one query, and only where an old value is held,
-            # the rows, read by feature ID when the layer's own read did not
-            # give them all, in the order of their IDs as before.
+            # the rows, read by feature ID when two of the layer's own reads
+            # did not give them all, in the order of their IDs as before.
             held = {str(value) for value in layer.uniqueValues(tip_idx) if value is not None}
             if not held & {"opticki", "bakarnI"}:
                 return
@@ -485,7 +486,7 @@ def _migrate_cable_type_values(layer: QgsVectorLayer, passes: int = 3) -> None:
 def _types_read_steadily(layer: QgsVectorLayer, tip_idx: int) -> list:
     """Every row of ``layer``, an open automatic transaction group's, with
     its type, in the order of their IDs: the layer's own read, or a read by
-    feature ID when that read did not give every row
+    feature ID when two of the layer's own reads did not give every row
     (:func:`fiberq.utils.steady_reads.every_feature`); a row that came
     without a type is read again, on its own.
 
