@@ -1,99 +1,147 @@
+<div align="center">
+
+<!-- Replace the path below with the actual repository logo path. -->
+<img src="assets/fiberq-logo.png" alt="FiberQ logo" width="150" />
+
 # FiberQ
 
-Open-source QGIS plugin for fiber optic network design (FTTH / GPON / FTTx).
+**Free and open-source QGIS plugin for fiber optic network design.**
 
-**Latest release: v1.7.0.** Added on GitHub as a new release.
+Design, document and validate FTTH, GPON and FTTx networks directly in QGIS.<br>
+Built for telecommunications engineers, network planners and GIS professionals.
 
-v1.7.0 — WP5 · Automated tests and CI
+[![Python](https://img.shields.io/badge/written%20in-Python-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![QGIS](https://img.shields.io/badge/platform-QGIS-589632?logo=qgis&logoColor=white)](https://qgis.org/)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-555555)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/vukovicvl/fiberq?label=release)](https://github.com/vukovicvl/fiberq/releases)
+[![Tests](https://img.shields.io/badge/tests-2%2C554-238636)](docs/testing.md)
+[![Coverage](https://img.shields.io/badge/core%20coverage-76.9%25-238636)](docs/testing.md)
+[![NLnet](https://img.shields.io/badge/funded%20by-NLnet%20NGI0-555555)](https://www.fiberq.net/nlnetfiberq/)
 
-Before each release, FiberQ's whole test suite now runs on five QGIS versions,
-from 3.22 LTR to 4.2, in the official Linux images, and the plugin is installed
-from a zip and used in the real QGIS desktop on 3.40 and 4.2. The pipeline that
-does it is plain scripts in `ci/`, which anyone with git and docker or podman
-can run, with or without a forge; they are tested on Linux x86-64 with Docker.
+[![Website](https://img.shields.io/badge/EXPLORE-WEBSITE-333333?style=for-the-badge&logo=googlechrome&logoColor=white)](https://www.fiberq.net/)
+[![Download](https://img.shields.io/badge/DOWNLOAD-LATEST%20RELEASE-238636?style=for-the-badge&logo=github&logoColor=white)](https://github.com/vukovicvl/fiberq/releases/latest)
+[![Documentation](https://img.shields.io/badge/READ-THE%20DOCS-555555?style=for-the-badge&logo=readthedocs&logoColor=white)](https://www.fiberq.net/documentation/)
+[![Sponsor](https://img.shields.io/badge/SUPPORT-FIBERQ-333333?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/vukovicvl)
 
-    2,554 tests on each of QGIS 3.22, 3.40, 3.44, 4.0 and 4.2
-    The real QGIS desktop on 3.40 and 4.2: install from a zip, a short workflow, a reload
-    WP5's new tests raise the statement coverage of the core logic from 71.8% to 76.9%
-    The tests that need no QGIS or GDAL run on their own, in a plain Python image, in under a minute
-    GitHub runs it on every push: three QGIS versions, and all five on release branches and tags
-    GitLab runs part of it for main, release branches and tags
+**Windows · Linux · macOS | QGIS desktop**
 
-Guides: [running the pipeline](ci/README.md) · [the release process](RELEASE.md) ·
-[what the tests cover](docs/testing.md) · [reporting a security problem](SECURITY.md)
+<!-- Replace the path below with an actual FiberQ application screenshot. -->
+<img src="assets/fiberq-preview.png" alt="FiberQ network design in QGIS" width="100%" />
 
-Earlier: [performance on large projects](docs/performance.md) ·
-[the 1.6.0 re-check, replayed in QGIS](docs/qa/1.6.0/) ·
-[moving a design between tools](docs/interchange-guide.md) ·
-[the specification](docs/interchange-format.md) ·
-[field mapping](docs/interchange-mapping.md) ·
-[validating a design](docs/validation-guide.md) ·
-[rule reference](docs/validation-rules.md) ·
-[demo project](docs/samples/) · [project versioning](docs/project-versioning-guide.md)
+</div>
 
-You can auto-update in QGIS, or download the folder manually from the GitHub release.
+## Overview
 
-Download User Guide:
-https://www.fiberq.net/documentation/
+FiberQ brings fiber optic network design into the QGIS environment, combining geospatial workflows with tools for telecommunications infrastructure planning, documentation, validation and data interchange.
 
-For the full feature list and install instructions, see [fiberq/README.md](fiberq/README.md).
+For the complete feature list and installation instructions, see the [plugin README](fiberq/README.md).
+
+## Latest release — v1.7.0
+
+**WP5 · Automated tests and continuous integration**
+
+FiberQ's full test suite now runs across five QGIS versions before each release, using official Linux images. Installation from a ZIP package and a short workflow are also tested in the real QGIS desktop.
+
+| Quality metric | v1.7.0 |
+| :--- | :--- |
+| Automated tests | 2,554 per QGIS version |
+| QGIS test matrix | 3.22 · 3.40 · 3.44 · 4.0 · 4.2 |
+| Real desktop testing | QGIS 3.40 and 4.2 |
+| Core statement coverage | 76.9% (previously 71.8%) |
+| Standalone Python tests | Under one minute, without QGIS or GDAL |
+| Reproducible CI | Git + Docker or Podman |
+
+Desktop testing includes installation from a ZIP, a short workflow and a reload. The pipeline consists of plain scripts in `ci/` and can be run independently of any Git hosting platform. It is tested on Linux x86-64 with Docker.
+
+[View latest release →](https://github.com/vukovicvl/fiberq/releases/latest)
+
+## Installation
+
+Install or automatically update FiberQ through the QGIS Plugin Manager, or download the release package from GitHub for manual installation.
+
+- [QGIS Plugin Manager and manual installation instructions](fiberq/README.md)
+- [GitHub releases](https://github.com/vukovicvl/fiberq/releases)
+- [User guides and quickstart documentation](https://www.fiberq.net/documentation/)
+
+## Documentation
+
+| Topic | Resource |
+| :--- | :--- |
+| Getting started | [User guides and quickstart](https://www.fiberq.net/documentation/) |
+| Demo projects | [Sample data](docs/samples/) |
+| Performance | [Working with large projects](docs/performance.md) |
+| Quality assurance | [v1.6.0 re-check, replayed in QGIS](docs/qa/1.6.0/) |
+| Data interchange | [Interchange guide](docs/interchange-guide.md) · [Specification](docs/interchange-format.md) · [Field mapping](docs/interchange-mapping.md) |
+| Network validation | [Validation guide](docs/validation-guide.md) · [Rule reference](docs/validation-rules.md) |
+| Project versioning | [Versioning guide](docs/project-versioning-guide.md) |
+| Translation | [Translation guide](docs/TRANSLATING.md) |
 
 ## Tests and releases
 
-Every push to GitHub runs FiberQ's checks and tests, on three QGIS versions (all five for release
-branches and tags), and GitLab runs part of them for `main`, release branches and tags. Anyone can run
-the same pipeline without a forge, with git and docker or podman (it is tested on Linux x86-64 with
-Docker): [ci/README.md](ci/README.md) explains how, and lists
-[where to see the runs](ci/README.md#where-to-see-the-runs). The release process is in
-[RELEASE.md](RELEASE.md). [docs/testing.md](docs/testing.md) says what the tests cover and how to run
-each tier.
+FiberQ uses a reproducible testing pipeline that can run locally or on a continuous integration platform.
 
-## Community & Feedback
+| Environment | Execution |
+| :--- | :--- |
+| GitHub | Three QGIS versions on every push; all five on release branches and tags |
+| GitLab | Partial pipeline on `main`, release branches and tags |
+| Local | Git and Docker or Podman, without requiring a forge |
+| QGIS desktop | ZIP installation, workflow and reload on QGIS 3.40 and 4.2 |
 
-- 💡 **Feature requests & voting (Discussions → Ideas):** https://github.com/vukovicvl/fiberq/discussions/categories/ideas
-- 🐛 **Bug reports (GitHub Issues):** https://github.com/vukovicvl/fiberq/issues
-- 🔒 **Security problems:** report them privately by e-mail, as [SECURITY.md](SECURITY.md) says, not in
-  an issue
-- 📊 **Polls (priorities & decisions):** https://github.com/vukovicvl/fiberq/discussions/categories/polls
-- 🌍 **Translate FiberQ into your language:** [docs/TRANSLATING.md](docs/TRANSLATING.md)
-  — a step-by-step guide that assumes no programming, Git or terminal
-  experience. Partial translations are welcome: every string you finish ships,
-  and anything you leave stays in English. Open a
-  [translation issue](https://github.com/vukovicvl/fiberq/issues/new?template=translation.yml)
-  to claim a language.
+The standalone tests that require neither QGIS nor GDAL run in a plain Python image in under one minute.
 
-## Support FiberQ
+[Running the pipeline](ci/README.md) · [CI results](ci/README.md#where-to-see-the-runs) · [Release process](RELEASE.md) · [Test coverage and tiers](docs/testing.md)
 
-FiberQ is open source (GPL-3.0) and developed with support from the **NLnet NGI0
-Commons Fund**. Sponsorship keeps it maintained and moving beyond that grant —
-independent of any single funder.
+## Community and contributions
 
-- ❤️ **Sponsor development (GitHub Sponsors):** https://github.com/sponsors/vukovicvl
-- 🌐 **Other ways to give (one-off / card):** https://www.fiberq.net/donate/
+| Get involved | Link |
+| :--- | :--- |
+| Feature requests and voting | [GitHub Discussions — Ideas](https://github.com/vukovicvl/fiberq/discussions/categories/ideas) |
+| Bug reports | [GitHub Issues](https://github.com/vukovicvl/fiberq/issues) |
+| Polls and priorities | [Community polls](https://github.com/vukovicvl/fiberq/discussions/categories/polls) |
+| Security vulnerabilities | [Private reporting instructions](SECURITY.md) |
+| Translate FiberQ | [Translation guide](docs/TRANSLATING.md) · [Claim a language](https://github.com/vukovicvl/fiberq/issues/new?template=translation.yml) |
 
-## Use of Generative AI
+Translation contributions require no programming, Git or terminal experience. Partial translations are welcome: every completed string ships, while untranslated strings remain in English.
 
-Parts of FiberQ are developed with the help of generative AI tools (Anthropic's
-Claude) — for example code, tests, refactoring, and documentation. All AI-assisted
-changes are reviewed and tested by the maintainer before release, and AI-assisted
-commits carry an `Assisted-by:` trailer. FiberQ remains human-authored and
-human-reviewed software, released under GPL-3.0-or-later.
+Please report security vulnerabilities privately by email, following [SECURITY.md](SECURITY.md), rather than opening a public issue.
+
+## Funding and support
+
+FiberQ is open-source software developed with support from the **NLnet NGI0 Commons Fund**. Sponsorship helps maintain and develop FiberQ beyond the grant, independently of any single funder.
+
+<div align="center">
+
+[![GitHub Sponsors](https://img.shields.io/badge/SPONSOR-GITHUB%20SPONSORS-333333?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/vukovicvl)
+[![Donate](https://img.shields.io/badge/SUPPORT-ONE--TIME%20DONATION-555555?style=for-the-badge)](https://www.fiberq.net/donate/)
+[![NLnet](https://img.shields.io/badge/PROJECT-NLnet%20FUNDING-555555?style=for-the-badge)](https://www.fiberq.net/nlnetfiberq/)
+
+</div>
+
+## Use of generative AI
+
+Parts of FiberQ are developed with assistance from generative AI tools (Anthropic's Claude), including code, tests, refactoring and documentation.
+
+All AI-assisted changes are reviewed and tested by the maintainer before release. AI-assisted commits carry an `Assisted-by:` trailer. FiberQ remains human-authored and human-reviewed software, released under GPL-3.0-or-later.
 
 ## License
 
-Unless a file says otherwise, the FiberQ plugin and the rest of this repository are
-licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). These files are licensed
-differently:
+Unless a file states otherwise, the FiberQ plugin and the rest of this repository are licensed under [GPL-3.0-or-later](LICENSE).
 
-- The user guide, the quickstart, the tutorial and their pictures (`docs/user-guide.md`,
-  `docs/quickstart.md`, `docs/tutorial.md`, `docs/images/`):
-  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) or, at your option, GPL-3.0-or-later.
-- The tutorial dataset (`docs/tutorial-data/`):
-  [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) or, at your option,
-  GPL-3.0-or-later.
-- The interchange format specification and its field mapping
-  (`docs/interchange-format.md`, `docs/interchange-mapping.md`):
-  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+| Material | License |
+| :--- | :--- |
+| Plugin and repository | GPL-3.0-or-later |
+| User guide, quickstart, tutorial and pictures (`docs/user-guide.md`, `docs/quickstart.md`, `docs/tutorial.md`, `docs/images/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) or GPL-3.0-or-later, at your option |
+| Tutorial dataset (`docs/tutorial-data/`) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) or GPL-3.0-or-later, at your option |
+| Interchange specification and field mapping (`docs/interchange-format.md`, `docs/interchange-mapping.md`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
-Parts of the QGIS interface shown in pictures keep their own licences. The FiberQ and
-QGIS names and logos are not covered by these licences.
+Parts of the QGIS interface shown in pictures retain their own licenses. The FiberQ and QGIS names and logos are not covered by these licenses.
+
+---
+
+<div align="center">
+
+**FiberQ — Open-source fiber optic network design in QGIS.**
+
+[Website](https://www.fiberq.net/) · [Documentation](https://www.fiberq.net/documentation/) · [Releases](https://github.com/vukovicvl/fiberq/releases) · [Community](https://github.com/vukovicvl/fiberq/discussions) · [Sponsor](https://github.com/sponsors/vukovicvl)
+
+</div>
