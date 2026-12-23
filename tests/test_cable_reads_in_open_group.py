@@ -16,6 +16,12 @@ after the first row of every read of it, the order that fails: a read of every c
 attributes, as a render of a simple style or a snapping index asks, which in such a group also blanks the columns of
 the rows a read by feature ID gives after it. With the transactions off and in a buffered group every read has a
 reader of its own: the same cases give every cable there, as they did before.
+
+A read by feature ID costs much more than the layer's own read on QGIS 3.22, so both reads take the layer's own read
+first and read by feature ID only when it went wrong (``steady_reads.every_feature``). The last cases note every
+read of the cable tables: with nothing else reading them, and when the layer's own read gives a cable twice but every
+cable, neither read reads by feature ID; when it gives a cable twice and leaves another out, as a read moved by
+another read of the table does, both read by feature ID and still keep every cable.
 """
 import os
 
@@ -110,22 +116,54 @@ def forced(layer):
     return getFeatures
 
 
-RESULT = {"mode": MODE}
-# The premise: a plain read of the whole table loses rows under the forced order (in an automatic group).
-aerial.getFeatures = forced(aerial)
-ug.getFeatures = forced(ug)
-RESULT["plain"] = len(list(aerial.getFeatures()))
+BY_ID = (QgsFeatureRequest(1).filterType(), QgsFeatureRequest().setFilterFids([1]).filterType())
+READS = []
+STAGE = ["setup"]
 
+
+def recorded(layer):
+    """Each read of ``layer`` noted, by feature ID or not. The layer's own read gives its last row once more at its
+    end in "auto_repeat", and gives its first row twice and leaves its last out in "auto_repeat_short": what a read
+    that another read of the table moved gives."""
+    def getFeatures(*args):
+        request = args[0] if args else None
+        by_id = isinstance(request, int) or (isinstance(request, QgsFeatureRequest) and request.filterType() in BY_ID)
+        READS.append([STAGE[0], layer.name(), "id" if by_id else "own"])
+        rows = list(real(layer, *args))
+        if rows and not by_id and MODE == "auto_repeat":
+            rows = rows + rows[-1:]
+        elif rows and not by_id and MODE == "auto_repeat_short":
+            rows = rows[:1] + rows[:-1]
+        return iter(rows)
+    return getFeatures
+
+
+RESULT = {"mode": MODE}
+if MODE in ("auto_quiet", "auto_repeat", "auto_repeat_short"):
+    aerial.getFeatures = recorded(aerial)
+    ug.getFeatures = recorded(ug)
+else:
+    # The premise: a plain read of the whole table loses rows under the forced order (in an automatic group).
+    aerial.getFeatures = forced(aerial)
+    ug.getFeatures = forced(ug)
+RESULT["plain_ids"] = [feature.id() for feature in aerial.getFeatures()]
+RESULT["plain"] = len(RESULT["plain_ids"])
+
+STAGE[0] = "index"
 index = CableIndex(project)
 RESULT["indexed"] = sorted(value for value in ["a%d" % i for i in range(N)] + ["u%d" % i for i in range(N)]
                            if index.holders(value))
 # A loop Generate writes at an end of the last aerial cable stores the cable's FiberQ ID only when the index
 # vouches for it (cable_links.link_uuid through CableIndex.storable).
 RESULT["storable"] = bool(index.storable("a%d" % (N - 1), aerial.id(), N))
+RESULT["held_last"] = len(index.holders("a%d" % (N - 1)))
 
+STAGE[0] = "migration"
 field_aliases._migrate_cable_type_values(aerial)
+STAGE[0] = "after"
 del aerial.getFeatures
 del ug.getFeatures
+RESULT["reads"] = READS
 RESULT["tips"] = sorted({str(f["tip"]) for f in aerial.getFeatures()})
 RESULT["optical"] = sum(1 for f in aerial.getFeatures() if f["tip"] == "Optical")
 RESULT["overlaps"] = len(OVERLAPS)
@@ -172,6 +210,39 @@ def test_in_an_automatic_group_the_type_migration_changes_every_old_value(tmp_pa
     assert result["overlaps"], "premise: the reads were overlapped\n" + output
     assert result["plain"] < N, "premise: the plain read loses cables\n" + output
     assert result["tips"] == ["Optical"] and result["optical"] == N, "the migration misses rows\n" + output
+
+
+def _by_id(result, stage):
+    return [read for read in result["reads"] if read[0] == stage and read[2] == "id"]
+
+
+@pytest.mark.parametrize("mode", [pytest.param("auto_quiet", id="nothing-else-reads"),
+                                  pytest.param("auto_repeat", id="a-cable-given-twice")])
+def test_in_an_automatic_group_a_plain_read_that_gives_every_cable_is_kept(tmp_path, mode):
+    """In an automatic transaction group whose session is open, the index and the migration read each cable table
+    with the layer's own read; when it gives every cable, also with one of them twice, that read is kept, each
+    cable once, and neither reads by feature ID."""
+    result, output = _run(tmp_path, mode)
+    assert result["plain"] == (N + 1 if mode == "auto_repeat" else N), "premise: the read as asked\n" + output
+    assert result["indexed"] == ALL, "the index misses cables\n" + output
+    assert result["held_last"] == 1 and result["storable"] is True, "the index holds a cable twice\n" + output
+    assert result["tips"] == ["Optical"] and result["optical"] == N, "the migration misses rows\n" + output
+    assert _by_id(result, "index") == [], "the index read by feature ID after a read that gave every cable\n" + output
+    assert _by_id(result, "migration") == [], \
+        "the migration read by feature ID after a read that gave every cable\n" + output
+
+
+def test_in_an_automatic_group_a_plain_read_that_leaves_a_cable_out_is_read_again_by_feature_id(tmp_path):
+    """The layer's own read gives the first cable twice and leaves the last out: the index and the migration see
+    that the feature IDs it gave are not the table's, read the table by feature ID, and keep every cable."""
+    result, output = _run(tmp_path, "auto_repeat_short")
+    assert result["plain"] == N and len(set(result["plain_ids"])) == N - 1, \
+        "premise: the read gives a cable twice and leaves one out\n" + output
+    assert result["indexed"] == ALL, "the index misses cables\n" + output
+    assert result["held_last"] == 1 and result["storable"] is True, output
+    assert result["tips"] == ["Optical"] and result["optical"] == N, "the migration misses rows\n" + output
+    assert _by_id(result, "index"), "the index kept a read that left a cable out\n" + output
+    assert _by_id(result, "migration"), "the migration kept a read that left a cable out\n" + output
 
 
 @pytest.mark.parametrize("mode", ["disabled", "buffered"])

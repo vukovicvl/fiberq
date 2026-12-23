@@ -477,14 +477,15 @@ def _check_near_miss(ctx):
 def _check_orphan_elements(ctx):
     """A node that sits near no cable and no route is probably stranded.
 
-    In an automatic transaction group whose edit session is open, the nodes
-    are read by feature ID (:mod:`fiberq.utils.steady_reads`): there every
+    In an automatic transaction group whose edit session is open, every
     read of a table shares one reader with QGIS's own reads of it, the map
     render's among them, and a plain read of the poles gave a pole twice
-    and left others out. A node read so whose FiberQ ID came blank is read
-    again, on its own, for its finding: a read of the table that asks for
-    fewer columns and starts meanwhile blanks the columns of the rows read
-    after it.
+    and left others out: there each node layer is read plainly, and read
+    again by feature ID when the plain read did not give every feature ID
+    the provider holds (:func:`fiberq.utils.steady_reads.every_feature`). A
+    node read so whose FiberQ ID came blank is read again, on its own, for
+    its finding: a read of the table that asks for fewer columns and starts
+    meanwhile blanks the columns of the rows read after it.
     """
     from qgis.core import QgsGeometry
 
@@ -498,8 +499,8 @@ def _check_orphan_elements(ctx):
 
     for layer in ctx.layers_for(*_NODE_LAYERS):
         with steady_reads.steady():
-            nodes = steady_reads.features(layer)
-            by_id = steady_reads.steadily_read(layer)
+            nodes = steady_reads.every_feature(layer)
+            steady = steady_reads.steadily_read(layer)
         for feat in nodes:
             point = _first_point(feat.geometry())
             if point is None:
@@ -522,7 +523,7 @@ def _check_orphan_elements(ctx):
                 continue
             fiberq_uuid = _uuid_of(feat)
             uuid_index = feat.fields().indexOf(FIBERQ_UUID_FIELD)
-            if by_id and uuid_index >= 0 and is_blank(feat.attribute(uuid_index)):
+            if steady and uuid_index >= 0 and is_blank(feat.attribute(uuid_index)):
                 fiberq_uuid = _uuid_of(layer.getFeature(feat.id()))
             src = QT_TRANSLATE_NOOP(
                 'ValidationRules', "Element is not on or near any cable or route (tolerance {tol})")

@@ -28,6 +28,14 @@ gives after a read of the same table that asks for fewer columns has started --
 a render of a simple style, a snapping index -- can come with its attributes
 blank: a reader that needs one reads such a row again, on its own.
 
+A read of a whole table costs much more by feature ID than with the layer's own
+read on QGIS 3.22. :func:`every_feature` reads such a table with the layer's
+own read first, and by feature ID only when that read went wrong: the feature
+IDs it gave are then not those the provider holds. The layer's own read is read
+to its end before anything else reads the table: a read by feature ID that
+starts while a plain read of the same table is still open makes that read give
+its first row again and again.
+
 Copyright (C) Vladimir Vukovic
 SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -48,6 +56,9 @@ _OPEN = [0]
 
 #: The filter types of a request by feature ID, read as QGIS numbers them, whatever its version.
 _BY_ID = (QgsFeatureRequest(1).filterType(), QgsFeatureRequest().setFilterFids([1]).filterType())
+
+#: The filter type of a request without a filter, whatever the QGIS version.
+_NO_FILTER = QgsFeatureRequest().filterType()
 
 
 @contextmanager
@@ -138,6 +149,35 @@ def features(layer, request=None):
         else:
             read.setSubsetOfAttributes(sorted(names), layer.fields())
     return sorted(layer.getFeatures(read), key=lambda feature: feature.id())
+
+
+def every_feature(layer, request=None):
+    """Every feature of ``layer`` with what ``request`` asks of each (its flags and columns), as a list of each
+    feature once when it is read steadily (:func:`steadily_read`), else the layer's own iterator.
+
+    Steadily, the layer's own read comes first, read to its end. When the feature IDs it gave are those of
+    :func:`feature_ids`, its features are kept, a feature it gave twice as it came first; when they are not -- a
+    read of the same table cut it short or moved it -- the features are read by feature ID (:func:`features`). A
+    request with a filter, a rectangle or a limit is read by :func:`features` at once.
+    """
+    request = QgsFeatureRequest(request) if request is not None else QgsFeatureRequest()
+    if not steadily_read(layer):
+        return layer.getFeatures(request)
+    rect = request.filterRect()
+    if request.filterType() != _NO_FILTER or not (rect is None or rect.isNull()) or request.limit() >= 0:
+        return features(layer, request)
+    plain = _once(layer.getFeatures(QgsFeatureRequest(request)))
+    if [feature.id() for feature in plain] == feature_ids(layer):
+        return plain
+    return _once(features(layer, request))
+
+
+def _once(rows) -> list:
+    """``rows``, read to their end, each feature ID once, in the order of their IDs."""
+    kept = {}
+    for feature in rows:
+        kept.setdefault(feature.id(), feature)
+    return [kept[fid] for fid in sorted(kept)]
 
 
 def _matching(layer, request, ids, expression, rect) -> list:

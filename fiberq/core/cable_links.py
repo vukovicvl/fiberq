@@ -818,13 +818,13 @@ _READS_AGAIN = 3
 
 
 def _read_blanks_again(layer, index, values):
-    """Read again, each on its own, the cables of ``values`` (``{fid: FiberQ ID}``, read by feature ID in an open
-    transaction) that came without a FiberQ ID, while the provider holds an ID none of the cables gave.
+    """Read again, each on its own, the cables of ``values`` (``{fid: FiberQ ID}``, read in an open transaction)
+    that came without a FiberQ ID, while the provider holds an ID none of the cables gave.
 
     A read of the same table that asks for fewer columns -- the map render's, a snapping index's -- and that starts
-    while the cables are read by feature ID blanks the columns of the cables read after it: their feature IDs come,
-    their FiberQ IDs do not. The provider's distinct values of the column, one query no other read disturbs, tell
-    whether an ID was lost; a cable read on its own asks for its column again.
+    while the cables are read blanks the columns of the cables read after it: their feature IDs come, their FiberQ
+    IDs do not. The provider's distinct values of the column, one query no other read disturbs, tell whether an ID
+    was lost; a cable read on its own asks for its column again.
     """
     blank = [fid for fid, value in values.items() if not value]
     if not blank:
@@ -847,11 +847,13 @@ class CableIndex:
 
     The cable layers are read through their edit buffers, without geometry:
     a feature deleted in an open session holds nothing, one added there does.
-    In an automatic transaction group whose edit session is open they are
-    read by feature ID (:mod:`fiberq.utils.steady_reads`): the map render
-    that follows a change of the selection, the one Generate terminal slacks
-    starts from, reads the same tables while the index is built, and a plain
-    read then lost most of the cables (measured on a city-sized project).
+    In an automatic transaction group whose edit session is open the map
+    render that follows a change of the selection, the one Generate terminal
+    slacks starts from, reads the same tables while the index is built, and a
+    plain read then lost most of the cables (measured on a city-sized
+    project): there each layer is read plainly, and read again by feature ID
+    when the plain read did not give every feature ID the provider holds
+    (:func:`fiberq.utils.steady_reads.every_feature`).
     """
 
     def __init__(self, project=None):
@@ -872,7 +874,7 @@ class CableIndex:
         request.setSubsetOfAttributes([index] if index >= 0 else [])
         fids = self._fids[layer.id()] = set()
         values = {}
-        for feature in steady_reads.features(layer, request):
+        for feature in steady_reads.every_feature(layer, request):
             fid = feature.id()
             if fid in fids:
                 continue        # QGIS 3.22 lists a rolled-back add of an automatic group twice
