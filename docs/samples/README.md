@@ -18,13 +18,13 @@ generated — see [Regenerating](#regenerating).
 
 1. Open `demo_project.qgz` in QGIS with the FiberQ plugin installed.
 2. **Plugins → FiberQ → Validate project**.
-3. You should see **4 errors, 9 warnings and 1 info** — matching
+3. You should see **4 errors, 10 warnings and 1 info** — matching
    [`demo-validation.html`](demo-validation.html).
 4. Double-click any row to jump to it on the map.
 5. **Export report…** to write your own copy.
 
 Then try **Plugins → FiberQ → Recalculate lengths…** and validate again: the D3
-finding disappears and the warning count drops to 8.
+finding disappears and the warning count drops to 9.
 
 ## The example bundle
 
@@ -70,7 +70,7 @@ really uses, and it is where the length rules have something to say.
 
 ## The planted faults
 
-Twelve of the fourteen rules fire, each from exactly one planted fault. Nothing
+Thirteen of the fifteen rules fire, each from exactly one planted fault. Nothing
 else fires — that is asserted by `tests/test_sample_report.py`, so a rule that
 starts reporting something new here fails the build rather than quietly changing
 the published sample.
@@ -88,6 +88,7 @@ the published sample.
 | **D1** | Warning | `UC-2` is in state `Someday`, which is not a permitted value. |
 | **D2** | Warning | `AC-2` claims 9999 fibres. |
 | **D3** | Warning | Route `R-3` stores 210 m against a real ground length of ~145 m. |
+| **D4** | Warning | Underground cable `UC-1` stores a slack of 0 m while its slack loops `SL-1` and `SL-3` add up to 30 m. |
 | **A2** | Info | Aerial cable `AC-3` starts 7 map units (about 5 m on the ground) from the third pole: outside the 5-unit tolerance (about 3.6 m here), close enough that it was plainly meant to connect. A2 refines A1 rather than replacing it, so that endpoint appears in both. |
 
 **Two rules are not demonstrated here, and cannot be.** Each needs the project
@@ -122,6 +123,17 @@ bundles. The report's run timestamp is fixed rather than taken from the clock, s
 regenerated report differs only where the rules differ and the diff stays
 reviewable. (A bundle records the real time it was written, so `produced_at` moves
 on every regeneration — that field is provenance, not content.)
+
+A report also names the plugin version that wrote it. At a version bump,
+
+```sh
+python docs/samples/generate.py --reports-only
+```
+
+writes the three reports again from the committed project and leaves the
+GeoPackage, the project and the bundles as they are. From FiberQ 1.8.0
+`tests/test_sample_report.py` fails when the plugin's version is a release's (one
+without a `-`) and the committed report names another.
 
 **Re-run it whenever the rules or the format change.** `tests/test_sample_report.py`
 fails if the committed report no longer matches a fresh run, and

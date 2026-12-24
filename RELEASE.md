@@ -74,7 +74,10 @@ again; the others are yours.
 1. **Version, changelog and the checker pin.** On a release branch, `release/v<version>`, bump
    `version=` and `__version__`, write the `changelog=` entry, with the lines of a work-package
    deliverable kept apart from the other fixes, and update the release lines of the root `README.md`
-   and of `fiberq/README.md`. Then move the checker pin: `sh ci/pull.sh --bump checker`. If it prints a
+   and of `fiberq/README.md`. Write the sample reports again for the new version, where QGIS runs:
+   `python docs/samples/generate.py --reports-only` writes the three `docs/samples/demo-validation`
+   files from the committed demo project, and `tests/test_sample_report.py` fails while they name
+   another version. Then move the checker pin: `sh ci/pull.sh --bump checker`. If it prints a
    new digest (not `(unchanged)`), replace the checker line of `ci/legs` with the line it prints, in a
    commit of its own. The other pins move only on purpose ("Moving a pin", below).
 
@@ -93,7 +96,7 @@ again; the others are yours.
    It runs pure, lint, qt6, floor, package, the five test legs, the app smoke on QGIS 3.40 and 4.2 and
    the release check, and fails on any failure or skip. It refuses a dirty working tree or a shallow clone,
    and then runs nothing. It ends with `run-all.sh: PASS`; its record is `ci-results/<run>/summary.md` and
-   `record.txt` (about 68 minutes on one Linux machine with two legs at a time). The package stage copies
+   `record.txt` (about 106 minutes on one Linux machine with two legs at a time). The package stage copies
    the zip, its `.sha256` and its `.contents.tsv` into `dist/`. If `dist/` already holds another build of
    this version, the run fails: move those files aside by hand (nothing in the pipeline overwrites or
    deletes them) and run it again.

@@ -58,7 +58,11 @@ each layer, in this order:
    and the layer's line in the "FiberQ UUID" log tab says how many. A new
    feature whose edit-buffer copy has no slot for the column, because the column
    reached the data source during the session, is saved without one, and
-   another line there says so: the project-open backfill gives it one.
+   another line there says so (:func:`log_saved_without_id`): the project-open
+   backfill gives it one. That line leaves out such a feature when a Cut
+   infrastructure cut gave it an ID that the plugin's queue of cut cables
+   writes after the save, which says then what became of it
+   (:func:`fiberq.core.cut_links.given_after_save`).
 
 **Who is the original.** A saved feature is named the original of the ID it
 holds, against any new feature but two: a new feature brought back (step 4) is
@@ -137,12 +141,12 @@ from collections import OrderedDict, namedtuple
 from typing import Dict, List, Optional
 
 from qgis.core import (Qgis, QgsDataSourceUri, QgsExpression, QgsFeatureRequest, QgsMessageLog,
-                       QgsProviderRegistry, QgsVectorLayer)
+                       QgsProviderRegistry, QgsRectangle, QgsVectorLayer)
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
-from ..utils import uuid_utils
+from ..utils import steady_reads, uuid_utils
 from ..utils.commit_window import is_passthrough, uses_buffered_groups
 from ..utils.logger import get_logger
 
@@ -167,6 +171,9 @@ MEMORY_IN_LIMIT = 16
 #: Values per IN query on the other providers.
 IN_CHUNK = 500
 
+#: A box far from any data: a read of it finds no feature and ends at once.
+NOWHERE = QgsRectangle(-1.0e12, -1.0e12, -1.0e12 + 1.0, -1.0e12 + 1.0)
+
 #: One feature that holds an ID: its layer's id and name, and its feature id.
 IdentityHolder = namedtuple("IdentityHolder", "layer_id layer_name fid")
 
@@ -181,6 +188,14 @@ def _seniority(fid):
     Only an order: no rule of the sweep decides by it.
     """
     return (0, fid) if fid >= 0 else (1, -fid)
+
+
+def log_saved_without_id(layer_name, count):
+    """Say in the "FiberQ UUID" log tab that ``count`` new features of the layer ``layer_name`` are saved without a
+    FiberQ ID, their edit-buffer copies having no slot for the column (step 6 of the module docstring)."""
+    QgsMessageLog.logMessage(
+        f"{layer_name}: {count} feature(s) added before the FiberQ ID column existed are saved without one; they get "
+        f"it when the project is next opened.", LOG_TAG, Qgis.MessageLevel.Info)
 
 
 def _no_slot(feature, index):
@@ -232,10 +247,48 @@ def data_source_key(layer) -> tuple:
     return (provider, source)
 
 
+def namesake_names(layers, source_of) -> set:
+    """The FiberQ names that layers of more than one data source hold, among ``layers``.
+
+    ``source_of(layer)`` tells the data sources apart (:func:`data_source_key`).
+    A layer whose name is one of them is a namesake: the Preview Map sends a
+    copy of the layers kept in a database into the project under the same
+    names, and such a copy holds every ID of the layer it copies.
+    """
+    sources = {}
+    for layer in layers:
+        sources.setdefault(canonical_layer_name(layer.name()), set()).add(source_of(layer))
+    return {name for name, held in sources.items() if len(held) > 1}
+
+
 def _read_holders(layer, index, values):
-    """``(fid, value)`` of each feature of ``layer`` holding one of ``values``, once each."""
+    """``[(fid, value)]`` of each feature of ``layer`` holding one of ``values``, once each.
+
+    In an open transaction (an automatic transaction group whose edit session
+    is open) a layer read through OGR keeps the filter of its last read on its
+    attributes and counts its features under it: after an IN query it counted
+    only the rows the query matched (``featureCount()`` 1 for 3 cables on QGIS
+    3.22, 3.40 and 4.4 until the group was saved or rolled back, and on 3.22
+    after the rollback too; 1 for 2 cables after Delete selected of a slack
+    loop), and a delete in the session did not put it right. So there, once
+    the IN query is read and before any row is handed on, the layer is read
+    once more with no filter on its attributes, in a box no feature lies in:
+    that read finds nothing and takes the IN query's filter off (measured with
+    QGIS alone on 3.22, 3.34, 3.40, 3.44, 4.0, 4.2 and 4.4). A layer with no
+    geometry can be read in no box (GDAL logs an error), so there it is read
+    whole and its values compared here. Inside a steady block
+    (:mod:`fiberq.utils.steady_reads`) such a layer is read by feature ID
+    instead (:func:`_read_holders_by_id`).
+    """
     request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([index])
-    if layer.providerType() == "memory" and len(values) > MEMORY_IN_LIMIT:
+    if steady_reads.steadily_read(layer):
+        return _read_holders_by_id(layer, index, values, request)
+    shared = steady_reads.in_open_transaction(layer)
+    if layer.providerType() == "memory":
+        whole = len(values) > MEMORY_IN_LIMIT
+    else:
+        whole = shared and not layer.isSpatial()
+    if whole:
         requests = [request]
     else:
         ordered = sorted(values)
@@ -245,6 +298,7 @@ def _read_holders(layer, index, values):
             requests.append(QgsFeatureRequest(request).setFilterExpression(
                 "%s IN (%s)" % (QgsExpression.quotedColumnRef(UUID_FIELD), quoted)))
     seen = set()
+    found = []
     for chunk in requests:
         for feature in layer.getFeatures(chunk):
             value = feature.attribute(index)
@@ -254,7 +308,31 @@ def _read_holders(layer, index, values):
                 # Once: on QGIS 3.22 a layer whose automatic group was rolled
                 # back lists an add from its file and from its buffer alike.
                 seen.add(feature.id())
-                yield feature.id(), str(value)
+                found.append((feature.id(), str(value)))
+    if shared and not whole:
+        for _feature in layer.getFeatures(QgsFeatureRequest().setFilterRect(NOWHERE).setNoAttributes()
+                                          .setFlags(QgsFeatureRequest.Flag.NoGeometry)):
+            pass
+    return found
+
+
+def _read_holders_by_id(layer, index, values, request):
+    """:func:`_read_holders` inside a steady block (:mod:`fiberq.utils.steady_reads`): the column's distinct
+    values first, one query of the provider's own, and only when the layer holds one of ``values``, its features
+    by ID."""
+    held = {str(value) for value in layer.uniqueValues(index) if not uuid_utils.is_blank(value)}
+    if not held & set(values):
+        return []
+    seen = set()
+    found = []
+    for feature in steady_reads.features(layer, request):
+        value = feature.attribute(index)
+        if uuid_utils.is_blank(value) or feature.id() in seen:
+            continue
+        if str(value) in values:
+            seen.add(feature.id())
+            found.append((feature.id(), str(value)))
+    return found
 
 
 def holders_of(project, uuids, first_layer=None, layers=None, stop=None) -> Dict[str, List[IdentityHolder]]:
@@ -267,7 +345,9 @@ def holders_of(project, uuids, first_layer=None, layers=None, stop=None) -> Dict
     value: it is not looked for in the layers after. Blank values are left out;
     a layer without the ``fiberq_uuid`` column holds nothing. One IN query per
     layer (in chunks of 500 values), or on the memory provider, above 16 values,
-    one read of the column.
+    one read of the column; through OGR in an open transaction, the IN query and
+    one read that finds nothing, or a read of the column on a layer with no
+    geometry (:func:`_read_holders`).
     """
     wanted = {str(value) for value in uuids if not uuid_utils.is_blank(value)}
     found = {value: [] for value in wanted}
@@ -376,10 +456,7 @@ class _Save:
     def is_copy(self, layer) -> bool:
         """True when ``layer``'s FiberQ name is held by layers of more than one data source of the project."""
         if self._namesakes is None:
-            sources = {}
-            for other in self.followed():
-                sources.setdefault(canonical_layer_name(other.name()), set()).add(self.source(other))
-            self._namesakes = {name for name, held in sources.items() if len(held) > 1}
+            self._namesakes = namesake_names(self.followed(), self.source)
         return canonical_layer_name(layer.name()) in self._namesakes
 
     def maps(self, layer):
@@ -786,9 +863,12 @@ class IdentitySync:
             # nothing, and its fid may come back on the next new feature.
             self._settle(layer, {fid for fid in adds if fid in values})
         if short:
-            QgsMessageLog.logMessage(
-                f"{layer.name()}: {len(short)} feature(s) added before the FiberQ ID column existed are saved "
-                f"without one; they get it when the project is next opened.", LOG_TAG, Qgis.MessageLevel.Info)
+            # The part a cut kept of such a line gets the ID the cut gave it after the save, and the Cut's queue
+            # says then what became of it. Imported here: cut_links imports this module.
+            from .cut_links import given_after_save
+            short = short - given_after_save(layer, short)
+        if short:
+            log_saved_without_id(layer.name(), len(short))
         if written:
             QgsMessageLog.logMessage(
                 f"{layer.name()}: gave {written} feature(s) their own FiberQ ID (copies or split parts of "
@@ -955,6 +1035,27 @@ class IdentitySync:
         if sources:
             _capped(self._gone, value, tuple)
             self._gone[value] = sources
+
+    def settled(self, layer, fid) -> bool:
+        """True when a save of ``layer``'s open edit session in an automatic transaction group stored its add
+        ``fid``: the session's edit buffer still lists the add, but the feature is a saved one (:meth:`_settle`)."""
+        return is_passthrough(layer) and fid in self._settled.get(layer.id(), ())
+
+    def leaves_open(self, value) -> bool:
+        """True when what the sweep keeps of earlier saves can leave ``value`` on a new feature beside a saved one.
+
+        An earlier save left the value on new features beside one another with
+        no original named (``_left_layers``), or a feature a FiberQ move of it
+        deleted holds it again, the feature brought back (the sources
+        :meth:`_restored` reads, each read once). A saved feature holding the
+        value is then not always named its original at the next save. A value
+        the sweep keeps nothing of, and no move waits on, costs no read.
+        """
+        value = str(value)
+        if value in self._left_layers:
+            return True
+        sources = tuple(uuid_utils.deleted_sources(value)) + self._gone.get(value, ())
+        return any(self._source_holds(value, source) for source in dict.fromkeys(tuple(s) for s in sources))
 
     def _restored(self, value, save):
         """The feature a FiberQ move of ``value`` deleted that holds it again, as ``(layer id, fid)``, or None.

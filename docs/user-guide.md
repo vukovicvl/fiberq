@@ -14,7 +14,7 @@ Some topics have their own guides, which this one links instead of repeating:
 
 - [Project versioning guide](project-versioning-guide.md): how FiberQ upgrades projects made with
   older versions, and the permanent identity every feature gets.
-- [Validation guide](validation-guide.md) and [validation rules](validation-rules.md): the fourteen
+- [Validation guide](validation-guide.md) and [validation rules](validation-rules.md): the fifteen
   checks, the results panel and the report.
 - [Interchange guide](interchange-guide.md): moving a design to another tool and back.
 - [Schema reference](schema.md): every FiberQ layer and field.
@@ -138,6 +138,12 @@ read from its copy, and stores FiberQ's project information in the same file. Th
 After either one, **save the QGIS project** (**Project → Save**): the project file holds the layers'
 new sources. Neither command can be undone.
 
+From FiberQ 1.8.0, both commands keep each slack loop and fibre break naming its cable. Writing a
+temporary layer, or one read from another kind of file, into the GeoPackage can give its features new
+numbers; FiberQ then writes each cable's new layer and feature number into the loops and breaks on it,
+in the same save. The message bar counts the loops and breaks whose cable FiberQ cannot be sure of
+(section 4.9).
+
 Some FiberQ data lives in the QGIS project file itself: colour catalogues, optical relations,
 latent elements, and picture and drawing links. Save the project to keep them. A project saved in
 QGIS 4 should not be saved again in QGIS 3: FiberQ warns that these settings would be lost.
@@ -196,20 +202,40 @@ FiberQ keeps its own history, separate from QGIS's **Edit → Undo**.
   recorded, so nothing was removed: it is gone or was changed outside FiberQ, a save of it failed,
   another feature holds its FiberQ ID, FiberQ saved its layer to a GeoPackage, or the project was
   opened again". The usual causes: the feature was deleted, or its FiberQ UUID changed, outside
-  FiberQ; Add breakpoint, Merge selected routes or Cut infrastructure replaced it with new features;
-  saving it failed; another feature, for example a copy of it, holds its FiberQ UUID; Save all
-  layers to GeoPackage or Auto save to GeoPackage moved its layer into a GeoPackage, which can give
-  the layer's features new numbers; or you opened the project again since, and the layer is not
-  stored in a GeoPackage or SQLite file. If the layer still has unsaved edits, the step stays in
-  FiberQ's history: if you deleted the feature in this editing session, bring it back with QGIS's
-  Undo and press Undo (FiberQ) again. Otherwise the step is dropped.
+  FiberQ; Add breakpoint or Merge selected routes replaced it with new features; saving it failed;
+  another feature, for example a copy of it, holds its FiberQ UUID; Save all layers to GeoPackage
+  or Auto save to GeoPackage moved its layer into a GeoPackage, which can give the layer's features
+  new numbers; or you opened the project again since, and the layer is not stored in a GeoPackage
+  or SQLite file. If the layer still has unsaved edits, the step stays in FiberQ's history: if you
+  deleted the feature in this editing session, bring it back with QGIS's Undo and press Undo
+  (FiberQ) again. Otherwise the step is dropped.
+- From FiberQ 1.8.0, on a layer with no FiberQ UUID column (a shapefile cannot hold one), Undo (FiberQ)
+  removes nothing after a save that may have given the feature FiberQ added another number, and says
+  so: "FiberQ cannot tell which feature in Underground cables it recorded, so nothing was removed: a
+  save since then deleted, added or changed features in that layer, which can give its features new
+  numbers". Such a save deletes a feature stored before it in a shapefile, a GeoJSON file or a CSV
+  file; deletes or changes any feature of a GeoJSON file whose features carry "id" members that are
+  not 0, 1, 2 and so on; adds or deletes features in a FlatGeobuf file, FiberQ's own adds included,
+  or changes their geometry; or saves a feature that FiberQ left in your editing session. FiberQ 1.7.0
+  could remove a different feature there. As above, the step stays in FiberQ's history while the
+  layer has unsaved edits, and is dropped otherwise. After Save Layer Edits, QGIS 3.40 and later can
+  keep the numbers of a shapefile's features until you stop editing the layer, and until QGIS gives
+  them new numbers, Undo (FiberQ) can still remove the feature FiberQ added.
+- From FiberQ 1.8.0, when Cut infrastructure has cut a feature that FiberQ added, Undo (FiberQ)
+  removes neither part and says so: "Cut infrastructure has cut the feature FiberQ recorded in
+  Underground cables in two since, so nothing was removed: take the cut back with QGIS's Undo before
+  you save, or delete both parts yourself". It does so also after you saved the cut and, for a layer
+  stored in a file or a database, after you opened the project again. Once QGIS's Undo has taken the
+  cut back, or you discarded the layer's edits, Undo (FiberQ) removes the whole feature. As above,
+  the step stays in FiberQ's history while the layer has unsaved edits, and is dropped otherwise.
 - FiberQ Undo reverses nothing else, additions included: Delete selected, Merge selected routes,
   Import route from file, Add breakpoint, Change route type, Route correction, Change element type,
   Move elements, Cut infrastructure, Fiber break, Import points, Create Service Area, Digitized
   object, Import interchange bundle…, Relations, List of latent elements, Color catalog, the picture
   and drawing commands, Recalculate lengths… and Save all layers to GeoPackage. Most of them save at
   once. Work carefully with them, or keep a copy of your data.
-- Undoing a slack loop does not update its cable's total length; see section 4.9.
+- Undoing a slack loop does not update its cable's total length; see section 4.9. From FiberQ
+  1.8.0, it does once the removal is saved, except in a project that uses transaction groups.
 
 Both buttons are on the FiberQ Toolbar; Undo (FiberQ) is also the last button of FiberQ Quick. Use
 the buttons: their keys change in a later version.
@@ -487,7 +513,7 @@ to: …". The point and its attributes, identity included, move into the new typ
 
 - The change is saved at once, and FiberQ Undo does not record it. To revert, change the type back.
 - The element's pass-through marks (4.10) and its picture and drawing links (4.13) come loose; set
-  them again.
+  them again. From FiberQ 1.8.0, its pass-through marks follow it into the new type's layer.
 - The tool ends after each change: start it again for the next element. If you change nothing, leave
   it by choosing another map tool, for example Pan; Esc and right-click do not leave it.
 
@@ -574,7 +600,66 @@ per click. **Optical Slack** on FiberQ Quick is the terminal version.
   Labels and the bill of materials use these values.
 - To delete loops, use **Selection → Delete selected**: it updates the cable's totals. Deleting a loop
   or changing its length with QGIS's own tools, or removing it with Undo (FiberQ), leaves the cable's
-  total out of date until you place another loop on that cable.
+  total out of date until you place another loop on that cable. From FiberQ 1.8.0, the totals follow
+  when the slack layer is saved, except in a project that uses transaction groups (below).
+
+From FiberQ 1.8.0:
+
+- A slack loop, like a fibre break, also keeps its cable's FiberQ ID, in the column **Cable FiberQ
+  UUID**, when that ID belongs to that cable alone. Opening a project adds the column to the slack
+  and fibre break layers kept in a GeoPackage or another file, or in temporary layers; a layer that
+  is being edited, or whose GeoPackage another program has locked, then gets it at the next open.
+  A layer in a database such as PostgreSQL, or one that cannot be changed, keeps naming its cable by
+  the cable's layer and feature number only, as in 1.7.0. For a GeoPackage that cannot be written,
+  such as a read-only file, the **Log Messages** panel, tab **FiberQ**, says that the GeoPackage is
+  read-only each time the project is opened.
+- A column named `cable_uuid` that a slack or fibre break layer already has is FiberQ's Cable FiberQ
+  UUID when FiberQ made it, or when it is a text column that is empty or holds the FiberQ ID of a
+  cable in the project. Any other, such as a column of your own made before 1.8.0, stays as it is:
+  FiberQ neither reads nor writes it and gives it no alias, the layer keeps naming its cables by
+  their layer and feature number, as in 1.7.0, and the interchange bundle keeps its values in
+  `fq_extra_json`. The **Log Messages** panel, tab **FiberQ**, says so once each time the project is
+  opened.
+- The cable's slack total, Validate project and the interchange bundle follow that FiberQ ID first.
+  A loop keeps naming its cable when the cable layer is removed and added again, and when the cable
+  was drawn with QGIS's own tools and saved after the loop was placed on it.
+- **Place terminal slack (interactive)**, **Place mid span slack (interactive)** and **Generate
+  terminal slacks at the ends of selected cables** put each loop into a slack layer that its cable's
+  slack total counts: the one stored with the cable layer (in the same GeoPackage, say) when there is
+  one, even when a copy of the slack layer in another data source, such as the Preview Map's, comes
+  first in the project.
+- When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
+  Validate project warns under rule B3, for example "'Optical slacks' feature 7: its cable reference
+  names 'Underground cables' feature 2 and its Cable FiberQ UUID names 'Underground cables' feature
+  1; FiberQ follows the Cable FiberQ UUID".
+- A cable drawn with QGIS's own tools and not saved yet gets its FiberQ ID when you place a loop on
+  it, as an edit of the cable layer. QGIS's **Edit → Undo** on that layer takes the ID back when it
+  reaches that edit, after it has undone the cable's slack and total length, which Place slack
+  writes after it. The cable then gets another FiberQ ID when it is saved, and the loop names a
+  cable that is gone, which Validate project reports under rule B1, as in 1.7.0.
+- **Save all layers to GeoPackage** and **Auto save to GeoPackage** (section 2.2) can give a cable a
+  new feature number. FiberQ then writes the cable's new layer and feature number into its loops and
+  fibre breaks, and its FiberQ ID into an empty Cable FiberQ UUID when that ID belongs to that cable
+  alone. Each of them saves the layers it moves before it moves the first one, so a loop or fibre
+  break that you added or changed with QGIS's own tools, and had not saved, keeps naming the cable
+  its feature number named before the save, and that cable's slack total counts the loop. A slack
+  or fibre break layer that the save itself could not save keeps the old numbers, and the message
+  bar names it. With Auto save, a slack or fibre break layer you are editing at that moment takes
+  the change into your editing session, to be saved with it.
+- When a loop's cable layer and feature number name another cable than its Cable FiberQ UUID does,
+  such a save keeps them naming their own cable, under the number the save gives it, and the
+  message bar counts the loop; Validate project lists it under rule B3. A loop on a cable whose
+  FiberQ ID is empty, or held by another cable of the same layer, keeps its layer and feature
+  number, which may then name another cable, and the message bar counts it too.
+- A cable's slack and total length follow the loops you add, delete, change or move to another
+  cable with QGIS's own tools, and a loop that Undo (FiberQ) removes: FiberQ updates the cable when
+  the slack layer is saved. If you are editing the cable layer at that moment, the new values join
+  your editing session, to be saved with it. **Delete selected** on a slack layer you are editing
+  leaves the update to that save as well, so **Discard** leaves the cable as it was.
+- In a project that uses transaction groups (**Project → Properties… → Data Sources**), none of this
+  applies: Delete selected updates the cable at once, as in 1.7.0, while the loops that QGIS's own
+  tools or Undo (FiberQ) change leave it as it is. Validate project reports a cable whose total no
+  longer matches its loops under rule D4.
 
 ### 4.10 Optical relations and latent elements
 
@@ -609,6 +694,16 @@ only; nothing is drawn on the map.
 - They are tied to the layer and feature number of the cable and of each element, so they come loose
   when an element changes type or when its cable is cut (Cut infrastructure). Check them after such
   changes.
+- From FiberQ 1.8.0, the marks stay on their cable after Save all, a re-added layer and Change
+  element type, and a relation keeps its cables after Save all and a re-added layer. For a re-added
+  layer, save the project once with FiberQ 1.8.0 before you remove the layer: the marks and the
+  relations then keep the FiberQ ID of each cable and element they name, when that ID belongs to it
+  alone.
+- From FiberQ 1.8.0, the marks of a cable you delete are not given to the cable that takes its feature
+  number, after Save all for example: FiberQ keeps them with the deleted cable's FiberQ ID.
+- From FiberQ 1.8.0, when Cut infrastructure cuts a cable and you save the cable layer, the new part
+  joins the cable's relations next to the part it was cut from, and the marks of the elements along
+  the new part move to it (section 4.15). Save the project to keep them.
 - Elements count as "along the cable" within 5 map units of it.
 
 ### 4.11 Buildings: Drawing object
@@ -677,7 +772,9 @@ active layer.
 
 The links are the files' full paths, stored in the project file: save the project. A link breaks
 when the file moves, on another computer, and when its feature is replaced: Change element type
-moves it to another layer, and Cut infrastructure replaces a line with two new ones.
+moves it to another layer, and Cut infrastructure replaces a line with two new ones. From FiberQ
+1.8.0, Cut infrastructure keeps the line as its longer part, so the line's pictures and drawings
+stay with that part, which keeps the feature number.
 
 ### 4.14 Selection tools
 
@@ -706,13 +803,59 @@ route, a duct or a cable.
 1. In the Layers panel, click the layer you want to cut. For a cable this is required: otherwise the
    click cuts the route under the cable.
 2. Click **Cut infrastructure** and move along the line; a red cross shows the cut point.
-3. Left-click. The message bar says "Cut in layer: …". Press Esc to stop.
+3. Left-click. The message bar says what was cut: from FiberQ 1.8.0 it names the line, for example
+   "Underground cables 'C-12' (ID 7) was cut: …"; in 1.7.0 it says "Cut in layer: …". Right-click or
+   press Esc to stop.
 4. Save the layer's edits (**Layer → Save Layer Edits**). Until then QGIS's own Undo can reverse the
   cut.
 
 Both halves copy every attribute of the original, get new identities and have their lengths
 recalculated. Slack loops, fibre breaks, relations and pass-through marks tied to a cut cable come
 loose, and the cut cable's slack is counted on both halves; check them after a cut.
+
+From FiberQ 1.8.0 the longer part keeps the cable's FiberQ ID, the shorter part gets a new one, and
+each part's slack is its own loops; slack typed by hand beyond the loops stays on the longer part.
+The longer part stays the same feature and keeps its feature number. The shorter part is a new
+feature with every attribute of the line, and gets its feature number when you save. Both have their
+lengths recalculated. A line of several parts keeps all of them, and curves and Z and M values are
+kept. The message bar gives the length of each part, for example "Underground cables 'C-12' (ID 7)
+was cut: the 120.0 m part keeps its FiberQ ID and the 80.0 m part is a new feature. Save Underground
+cables to keep the cut, or take it back with QGIS's Undo." Nothing is cut when you click at an end
+of the line, when the layer cannot be edited, or when the new part would break a NOT NULL or UNIQUE
+rule of the layer's data source. In QGIS 3.22 nothing is cut either when a column was added to the
+layer's data source after the line, while the line was not saved yet, and the layer already had a
+column added in that edit session: until you save the layer, the line's values do not line up with
+the layer's columns. The message bar says why.
+
+From FiberQ 1.8.0 the slack loops, fibre breaks, relations and pass-through marks tied to a cut
+cable follow its parts when you save the cable layer; until then they stay tied to the longer part,
+so QGIS's Undo can still take the cut back. When something is tied to the cable, the message bar
+adds "When you save, its slack loops, fibre breaks, relations and pass-through elements follow the
+two parts." At the save, each slack loop and fibre break moves to the part it lies on (one at the
+cut stays on the longer part), and a fibre break on a part that no longer starts where the cable
+started is measured again from that part's start. The new part joins each relation of the cable,
+next to the part it was cut from, and the pass-through marks along it move with it. Each part's
+slack is then its own loops, the slack typed by hand before the cut staying on the longer part. A
+slack total you type on a part after its last cut stays as you typed it, unless it is the total the
+cut gave that part or the sum of the loops tied to it until the save (for the new part, 0 m unless
+you placed loops on it after the cut): that part is then counted as above. When FiberQ cannot tell
+the loops of a part you cut again before saving from those of the cable's other parts, as next to a
+copy of a part of the cable that you pasted and have not saved, a slack total you typed on that part
+since its last cut stays as you typed it on the longer part, the shorter part gets its own loops,
+and Validate project reports the longer part under rule D4 when its slack is not the sum of its
+loops (while the copy still holds that part's FiberQ ID, as in a project that uses buffered
+transaction groups, rule B4 reports the copy instead). The slack total FiberQ itself writes on a
+part, as Place slack and Generate terminal slacks do, is not one you type, also when you cut that
+part again before saving. A part you cut again before saving counts as a part of the same cable. If
+you are still editing the cable, slack or
+fibre break layer at that moment (Save Layer Edits keeps editing), the changes join your edits, and
+the message bar names the layers to save. When the save happens as the project closes, the slack
+loops and fibre breaks still move, also in a layer you are still editing, unless that layer has
+unsaved changes or is in a transaction group: then they stay with the longer part, as the relations
+and pass-through marks do, and FiberQ's log says so. When another
+cable also holds the cable's FiberQ ID, and will still hold it once you save, all of its slack, and
+its slack loops, fibre breaks, relations and pass-through marks, stay on the longer part, and the
+message bar names the other cable.
 
 **Fiber break** marks a fibre fault. Click at the fault: FiberQ adds a point on the nearest cable,
 in the **Fiber break** layer, and reports the cable and the distance along it from its start (the
@@ -747,13 +890,13 @@ lay a cable.
 
 ## 5. Checking the design: Validate project
 
-**Validate project** (on the FiberQ Toolbar and in **Plugins → FiberQ**) runs fourteen checks over
-the whole project: topology, references between features, feature identity, required attributes,
-allowed values, length coherence, coordinate systems and geometry health. It only reads your
-project, so it is safe to run at any time.
+**Validate project** (on the FiberQ Toolbar and in **Plugins → FiberQ**) runs fifteen checks
+(fourteen before FiberQ 1.8.0) over the whole project: topology, references between features,
+feature identity, required attributes, allowed values, length coherence, coordinate systems and
+geometry health. It only reads your project, so it is safe to run at any time.
 
 1. Click **Validate project**. The **FiberQ validation** panel opens on the right, and the message bar
-   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no issues (14 rules,
+   gives the headline, for example "2 error(s), 5 warning(s), 1 info", or "Validation found no issues (15 rules,
    5 layers)."
 2. Each row is one finding: Severity, Rule, Layer, Feature and Message. Filter by severity, layer or
    rule. Double-click a row to centre the map on the finding.
@@ -761,7 +904,7 @@ project, so it is safe to run at any time.
 4. **Export report…** saves the result as HTML (for a hand-over), JSON (for tools) or CSV (for
    spreadsheets).
 
-![The FiberQ validation panel after validating the demo project: 4 errors, 9 warnings and 1 info](images/validation-demo.png)
+![The FiberQ validation panel after validating the demo project: 4 errors, 10 warnings and 1 info](images/validation-demo.png)
 
 The [demo project](samples/README.md) has faults planted on purpose; validating it gives the panel
 above.
@@ -899,7 +1042,7 @@ PostGIS does not appear in the Preview Map.
 | A tool made a new, empty layer | A FiberQ layer was renamed. Give it its standard name back (2.3). |
 | Distances and tolerances behave oddly | The project uses degrees. Switch to a projected system in metres (2.1). |
 | Undo (FiberQ) does not reverse a change | It reverses only the additions of the tools listed in 2.5. |
-| A cable's total length is wrong after deleting a slack loop | Delete loops with Selection → Delete selected, or place another loop on that cable to update it (4.9). |
+| A cable's total length is wrong after deleting a slack loop | Delete loops with Selection → Delete selected, or place another loop on that cable to update it (4.9). From FiberQ 1.8.0, it is updated when the slack layer is saved; in a project that uses transaction groups, Validate project reports it under rule D4 (4.9). |
 
 **Show shortcuts** on the FiberQ Toolbar opens a small window about keyboard shortcuts. Its text is
 out of date in 1.7.0, and the button will be removed in a later version; use the toolbar buttons.
@@ -955,7 +1098,7 @@ From Locator to the end of the toolbar:
 | Branch info | What passes a point | 4.15 |
 | Show shortcuts | Out of date in 1.7.0; use the buttons | 9 |
 | BOM report (XLSX/CSV) | Bill of materials | 6.1 |
-| Validate project | The fourteen checks | 5 |
+| Validate project | The fifteen checks | 5 |
 | Settings | FiberQ's settings | 2.4 |
 | Change element type | Turns an element into another type | 4.7 |
 | Move elements | Moves one feature | 4.7 |

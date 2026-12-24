@@ -318,10 +318,11 @@ def lines_at(point, project):
 
 
 def _name_of(feature, fields=("naziv", "broj_okna", "oznaka")):
-    """The first of ``fields`` the feature has a value in, else ``""``."""
+    """The first of ``fields`` the feature has a value in, else ``""``. A feature QGIS 3.22 hands out with fewer
+    values than its layer has columns has none in the columns past its values."""
     for name in fields:
         index = feature.fields().indexOf(name)
-        if index < 0:
+        if not 0 <= index < feature.attributeCount():
             continue
         value = feature.attribute(index)
         text = "" if value is None else str(value).strip()

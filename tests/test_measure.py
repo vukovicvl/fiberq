@@ -229,7 +229,8 @@ LENGTH_WRITERS = [
     ("fiberq/tools/pipe_tool.py", 1),
     # The cut tool's fallback for a line layer FiberQ has no schema for; it used
     # to build its own QgsDistanceArea and feed it the raw project ellipsoid.
-    ("fiberq/addons/infrastructure_cut.py", 1),
+    # Since v1.8.0 also the two lengths its message gives (_metres).
+    ("fiberq/addons/infrastructure_cut.py", 2),
 ]
 
 #: Modules that do not do the arithmetic at all: they ask

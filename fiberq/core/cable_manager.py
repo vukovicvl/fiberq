@@ -40,6 +40,7 @@ from qgis.core import (
 
 # Phase 5.2: Logging
 from . import interchange_fields as fm
+from . import link_entries
 from ..i18n import safe_format
 from ..models.schema import total_fibers_of
 from ..utils.errors import OperationErrors, add_columns, check_commit, commit_and_take_ids, describe
@@ -660,6 +661,7 @@ class CableManager:
                     "color_code": cc,
                     "od": od,
                     "do": do,
+                    "fiberq_uuid": link_entries.uuid_text(attrs.get("fiberq_uuid")),
                 })
 
         return items
@@ -1073,7 +1075,7 @@ class CableManager:
             # WP5-FU-11: feat comes back carrying the fid it was saved under.
             # In the user's own session it keeps its id there, which names it
             # for the undo record until that session is saved.
-            if not was_editing and not commit_and_take_ids(cables_layer, [feat], errors):
+            if not was_editing and not commit_and_take_ids(cables_layer, [feat], errors, opened=True):
                 return
             cables_layer.updateExtents()
             cables_layer.triggerRepaint()

@@ -23,6 +23,7 @@ from qgis.core import (
 )
 
 # Phase 5.2: Logging
+from . import link_entries
 from .project_store import read_json_entry, write_json_entry
 from ..utils.logger import get_logger
 logger = get_logger(__name__)
@@ -85,9 +86,12 @@ class RelationsManager:
         """
         if self.data_manager:
             return self.data_manager.save_relations(data)
-        return write_json_entry(
+        written = write_json_entry(
             'StuboviPlugin', self.RELATIONS_STORAGE_KEY, data,
             QCoreApplication.translate('FiberQStore', _RELATIONS))
+        if written:
+            link_entries.entries_changed()
+        return written
 
     def get_relation_by_id(self, data: Dict[str, Any], rid: Any) -> Optional[Dict[str, Any]]:
         """Get relation by ID from data dict."""
@@ -104,9 +108,16 @@ class RelationsManager:
                 return r
         return None
 
-    def get_relation_name_by_cable(self) -> Dict[Tuple[str, int], str]:
+    def get_relation_name_by_cable(self, cables=None) -> Dict[Tuple[str, int], str]:
         """
         Get mapping of (layer_id, fid) -> relation_name for all cables.
+
+        Each cable under its current pair, as DataManager's copy keys it
+        (:func:`fiberq.core.link_entries.relation_names`).
+
+        Args:
+            cables: The listed cables, with their ``fiberq_uuid``, when the
+                caller has them already.
 
         Returns:
             Dict mapping (layer_id, fid) tuples to relation names
@@ -114,19 +125,13 @@ class RelationsManager:
         # Try DataManager first
         if self.data_manager:
             try:
-                return self.data_manager.get_relation_name_by_cable()
+                return self.data_manager.get_relation_name_by_cable(cables)
             except Exception as e:
                 logger.debug(f"Error in RelationsManager.get_relation_name_by_cable: {e}")
 
         # Fallback
-        data = self.load_relations()
-        out = {}
-        for r in data.get("relations", []):
-            nm = r.get("name", "")
-            for c in r.get("cables", []):
-                key = (c.get("layer_id"), int(c.get("fid")))
-                out[key] = nm
-        return out
+        return link_entries.relation_names(self.load_relations(),
+                                           link_entries.listed_cables() if cables is None else cables)
 
     def add_relation(self, name: str, cables: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
@@ -227,9 +232,12 @@ class RelationsManager:
         """Save latent elements to project storage. True when it got there."""
         if self.data_manager:
             return self.data_manager.save_latent(data)
-        return write_json_entry(
+        written = write_json_entry(
             'StuboviPlugin', self.LATENT_STORAGE_KEY, data,
             QCoreApplication.translate('FiberQStore', _LATENT))
+        if written:
+            link_entries.entries_changed()
+        return written
 
     def cable_key(self, layer_id: str, fid: int) -> str:
         """
@@ -380,6 +388,7 @@ class RelationsManager:
 
                 fields = lyr.fields()
                 has_naziv = fields.indexFromName('naziv') != -1
+                uuid_index = fields.indexFromName('fiberq_uuid')
 
                 # Take layers that have 'naziv' or are named 'Poles'
                 if not has_naziv and lyr.name() != 'Poles':
@@ -419,6 +428,8 @@ class RelationsManager:
                         "naziv": name if name else f"{lyr.name()}:{int(f.id())}",
                         "m": m,
                         "distance": float(d),
+                        "fiberq_uuid": (link_entries.uuid_text(f.attribute(uuid_index))
+                                        if 0 <= uuid_index < f.attributeCount() else ""),
                     })
             except Exception as e:
                 logger.debug(f"skipping layer while collecting relation candidates: {e}")

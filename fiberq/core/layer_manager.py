@@ -791,6 +791,62 @@ def _stylize_objects_layer(layer):
 
 
 # =============================================================================
+# THE SLACK LAYER
+# =============================================================================
+
+#: The names the slack tools find their layer by. Issue #2: all three are in use.
+SLACK_LAYER_NAMES = ("Opticke_rezerve", "Optical slacks", "Optical slack")
+
+
+def find_slack_layer(project=None):
+    """The project's first slack layer, or None: found only, never created.
+
+    The first point layer named Opticke_rezerve, Optical slacks or Optical
+    slack, in the order ``project.mapLayers()`` gives, as
+    :meth:`LayerManager.ensure_slack_layer` looks for it. Nothing is changed:
+    no aliases, no column, no new layer, so a reader (a slack total) can ask
+    without adding a layer to the project. The slack tools write a loop into
+    it when the cable's slack total counts it
+    (:func:`fiberq.core.cable_links.slack_target`).
+    """
+    project = project if project is not None else QgsProject.instance()
+    for layer in project.mapLayers().values():
+        try:
+            if not isinstance(layer, QgsVectorLayer) or layer.name() not in SLACK_LAYER_NAMES:
+                continue
+            if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry:
+                return layer
+        except RuntimeError as e:
+            # A layer whose C++ object is already gone.
+            logger.warning(f"Could not look at a layer for the optical slacks: {e}")
+    return None
+
+
+#: The names the fibre break tool finds its layer by (:mod:`fiberq.addons.fiber_break`).
+BREAK_LAYER_NAMES = ("Prekid vlakna", "Fiber break")
+
+
+def find_break_layer(project=None):
+    """The layer the fibre break tool writes to, or None: found only, never created.
+
+    The first point layer named Prekid vlakna or Fiber break, in the order
+    ``project.mapLayers()`` gives, as the tool looks for it. Nothing is
+    changed: no new name, style, alias or column.
+    """
+    project = project if project is not None else QgsProject.instance()
+    for layer in project.mapLayers().values():
+        try:
+            if not isinstance(layer, QgsVectorLayer) or layer.name() not in BREAK_LAYER_NAMES:
+                continue
+            if layer.geometryType() == QgsWkbTypes.GeometryType.PointGeometry:
+                return layer
+        except RuntimeError as e:
+            # A layer whose C++ object is already gone.
+            logger.warning(f"Could not look at a layer for the fibre breaks: {e}")
+    return None
+
+
+# =============================================================================
 # LAYER MANAGER CLASS
 # =============================================================================
 
@@ -884,9 +940,14 @@ class LayerManager:
     # SLACK (OPTICAL RESERVE) LAYER
     # =========================================================================
 
-    def ensure_slack_layer(self):
+    def ensure_slack_layer(self, prefer=None):
         """
         Create or return the Optical slacks layer.
+
+        Args:
+            prefer: An existing slack layer to return instead of the project's
+                first, given the same aliases and FiberQ ID column: the one a
+                cable's slack total counts (cable_links.slack_target).
 
         Returns:
             QgsVectorLayer: The slack layer
@@ -895,20 +956,13 @@ class LayerManager:
 
         # Check if layer exists
         # Issue #2: Check for all possible slack layer names
-        for lyr in project.mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry  # noqa: W503
-                    and lyr.name() in ("Opticke_rezerve", "Optical slacks", "Optical slack")  # noqa: W503
-                ):
-                    self._apply_slack_aliases(lyr)
-                    ensure_uuid_field(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Error in ensure_slack_layer: {e}")
+        lyr = prefer if prefer is not None else find_slack_layer(project)
+        if lyr is not None:
+            self._apply_slack_aliases(lyr)
+            ensure_uuid_field(lyr)
+            return lyr
 
-        # Create new layer
+        # Create new layer, with the column its loops keep their cable's FiberQ ID in
         crs = self.get_crs()
         vl = QgsVectorLayer(f"Point?crs={crs}", "Optical slacks", "memory")  # Issue #2: Use plural name
         pr = vl.dataProvider()
@@ -918,11 +972,14 @@ class LayerManager:
             new_field("lokacija", FieldType.String),
             new_field("cable_layer_id", FieldType.String),
             new_field("cable_fid", FieldType.Int),
+            new_field("cable_uuid", FieldType.String),
             new_field("strana", FieldType.String),
             new_field("napomena", FieldType.String),
             new_field(FIBERQ_UUID_FIELD, FieldType.String),
         ])
         vl.updateFields()
+        from .cable_links import mark_link_column
+        mark_link_column(vl)
 
         self._apply_slack_aliases(vl)
         project.addMapLayer(vl)

@@ -20,9 +20,46 @@ Driven through the plugin's own Lay cable (``CableManager.lay_cable``, the picke
 on memory layers and GeoPackages in EPSG:3857; FiberQ's own move of a layer into a GeoPackage (Save all layers to
 GeoPackage, its file dialog replaced) also from a shapefile, a SpatiaLite table, an SQLite file and a virtual
 layer.
+
+Cut infrastructure keeps a cable's fid and FiberQ ID on its longer part and adds the other part as a new feature
+with an ID of its own: FiberQ Undo of Lay cable then removes nothing and says that the cable was cut in two while
+the new part is there, also after the save and after the project was closed and opened again, and removes the
+whole cable once the cut is taken back (driven through the tool's own cut). On a layer with no FiberQ ID column, a
+shapefile or a memory layer, the same holds for one cut or several: a cut stands once saved, and until then while
+its own edit command is applied in QGIS's undo list or the part it added is still there; a cut taken back stays
+taken back once QGIS dropped that command, also when FiberQ Undo's or Redo's own edit dropped it, and when QGIS
+makes a later command where it was.
+
+A save that deletes features packs a shapefile, after the commit listed the fids of its adds, and the pack gives
+every later feature another fid: an add saved with such a delete is looked up by its shape, as before the commit
+said the fids (``utils.errors.packs_on_save``). A save with Save Layer Edits, which keeps the layer in edit mode,
+leaves the records of the features it deleted in the file on QGIS 3.40 and 4.4, and QGIS packs it once editing stops:
+an add a placement tool saves with that session takes the fid listed for it only where the feature read back there
+has its geometry, and is looked up by its shape otherwise.
+
+A later save gives fids to other features too: one that deletes features numbers a shapefile, a GeoJSON file and a
+CSV file again from the first deleted feature on, and a FlatGeobuf file is written again in the order of its spatial
+index at a save that adds or deletes features or changes a geometry, also at a placement tool's own save
+(``utils.errors.sorts_on_save``). On a layer with no FiberQ ID column FiberQ Undo then removes nothing at a fid such
+a save may have given another feature, and says so; so it does where the layer has no feature at the fid, and once a
+save stored an add it recorded at a temporary fid. A GeoPackage, an SQLite file and a MapInfo file keep their fids.
+
+The features of a GeoJSON file can carry "id" members, which QGIS reads as their fids, while the commit lists each add
+at the number of features before it: an add there takes the fid listed for it only where the feature read back at
+that fid is the add (``utils.errors.keeps_file_ids``). A save that deletes features, or changes an attribute or a
+geometry, writes such a file again in the order of the fids, and QGIS reads a feature with no "id" member at its
+place in the file: unless the fids are 0, 1, 2 and so on, FiberQ Undo then removes nothing at a fid alone, and says
+so. QGIS 3.22 reads the adds to such a file at the fids 0, 1, 2 and so on, which can be another feature's: FiberQ
+Undo removes nothing at a fid two features of a GeoJSON file have, and says so.
 """
+import contextlib
+import json
+import os
+import sqlite3
+import struct
+
 import pytest
-from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
+from qgis.core import (NULL, QgsCoordinateReferenceSystem, QgsCoordinateTransformContext, QgsFeature, QgsGeometry,
                        QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
 from qgis.PyQt.QtWidgets import QDialog, QMessageBox
 
@@ -144,17 +181,23 @@ def _cable(layer, wkt, name, uuid):
 
 
 def _cables(project, tmp_path, storage, saved=()):
-    """The cable layer Kablovi_podzemni holding ``saved`` [(wkt, name, uuid)], in memory or in a GeoPackage."""
+    """The cable layer Kablovi_podzemni holding ``saved`` [(wkt, name, uuid)], in memory, in a GeoPackage or in a
+    shapefile, whose DBF keeps ten characters of a column's name: the shapefile has no ``fiberq_uuid`` column."""
     mem = QgsVectorLayer(CABLE_URI, "Kablovi_podzemni", "memory")
     assert mem.dataProvider().addFeatures([_cable(mem, *row) for row in saved])[0]
     layer = mem
-    if storage == "gpkg":
-        path = str(tmp_path / "cables.gpkg")
+    if storage in ("gpkg", "shapefile"):
         options = QgsVectorFileWriter.SaveVectorOptions()
-        options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+        if storage == "gpkg":
+            path = str(tmp_path / "cables.gpkg")
+            options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+            source = f"{path}|layername=Kablovi_podzemni"
+        else:
+            path = source = str(tmp_path / "cables.shp")
+            options.driverName = "ESRI Shapefile"
         written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
         assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
-        layer = QgsVectorLayer(f"{path}|layername=Kablovi_podzemni", "Kablovi_podzemni", "ogr")
+        layer = QgsVectorLayer(source, "Kablovi_podzemni", "ogr")
         assert layer.isValid()
     project.addMapLayer(layer)
     return layer
@@ -924,8 +967,8 @@ def test_fiberq_undo_after_save_all_wrote_a_layer_whose_column_named_fid_the_geo
         assert _rows(layer) == [(1, "N1"), (3, "N3")]
 
 
-@pytest.mark.parametrize("values, mine", [((1, 2, None), "N3"), ((None, None, None), "N2")],
-                         ids=["empty_at_the_add", "empty_everywhere"])
+@pytest.mark.parametrize("values, mine", [((1, 2, None), "N3"), ((None, None, None), "N2"), ((1, 2, NULL), "N3")],
+                         ids=["empty_at_the_add", "empty_everywhere", "null_as_read_from_a_geopackage"])
 def test_fiberq_undo_removes_its_add_after_save_all_wrote_a_layer_whose_column_named_fid_is_empty_there(
         project, tmp_path, monkeypatch, values, mine):
     """A memory layer N1 to N3 (fids 1 to 3) with no FiberQ ID column and a column named fid that holds 1 and 2 and is
@@ -934,7 +977,8 @@ def test_fiberq_undo_removes_its_add_after_save_all_wrote_a_layer_whose_column_n
     all layers to GeoPackage writes the layer, and the GeoPackage takes that column for the fids and gives a feature
     with none the next fid, its own here: the move kept the fids, and FiberQ Undo removes its add and nothing else.
     With an empty value counted as other than the feature's own fid, the move counted as one that did not keep the
-    fids, and FiberQ Undo refused its add."""
+    fids, and FiberQ Undo refused its add. QGIS 3 reads an empty value out of a GeoPackage as NULL, a null QVariant
+    and not None (null_as_read_from_a_geopackage); QGIS 4 reads it as None."""
     layer = _with_fid_column(project, values)
     iface = _Iface()
     undo = FiberQUndoManager(iface)
@@ -1070,6 +1114,2191 @@ def test_fiberq_undo_names_a_layer_by_any_place_an_operation_holds_there(project
     assert undo.undo() is True and list(undo._redo_stack) == [readd], \
         "premise: the second operation is on the redo list"
     assert [undo.names(layers[name].id()) for name in "ABCDE"] == [True, True, True, True, False]
+
+
+# ---------------------------------------------------------------------------
+# a cable Cut infrastructure has cut in two since
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def cut(qgis_canvas, lay):
+    """Cut infrastructure as the plugin starts it, with ``lay``'s FiberQ Undo: ``cut(layer, fid, x)`` cuts the
+    feature ``fid`` of ``layer`` at (x, 0), as a click there does. The canvas draws nothing meanwhile: a draw of a
+    GeoPackage a test has just written can leave the test's own connection unable to read it
+    (tests/test_infrastructure_cut.py)."""
+    import types
+
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+
+    _manager, undo, iface = lay
+
+    class CutIface:
+        def mapCanvas(self):
+            return qgis_canvas
+
+        def messageBar(self):
+            return iface.bar
+
+        def activeLayer(self):
+            return None
+
+    tool = InfrastructureCutTool(CutIface(), types.SimpleNamespace(undo_manager=undo))
+
+    def cut_at(layer, fid, x):
+        return tool._split_feature_at_point(layer, layer.getFeature(fid), QgsPointXY(x, 0))
+
+    qgis_canvas.setRenderFlag(False)
+    try:
+        yield cut_at
+    finally:
+        qgis_canvas.setRenderFlag(True)
+
+
+def _cut_says(layer):
+    """What FiberQ Undo says of a feature of ``layer`` that Cut infrastructure has cut in two since."""
+    return ("Cut infrastructure has cut the feature FiberQ recorded in %s in two since, so nothing was removed: take"
+            " the cut back with QGIS's Undo before you save, or delete both parts yourself" % layer.name())
+
+
+@pytest.mark.parametrize("storage, when", [
+    ("memory", "before the save"), ("gpkg", "before the save"), ("memory", "after the save"),
+    ("gpkg", "after the save"), ("gpkg", "after Project > Close and Project > Open")])
+def test_fiberq_undo_of_a_cable_cut_in_two_since_removes_nothing_and_says_so(
+        project, tmp_path, lay, cut, storage, when):
+    """Lay cable saves C (fid 2) beside a saved cable along the same street; Cut infrastructure cuts C 12 m along
+    its 20: the 12 m part keeps C's fid and FiberQ ID, and the 8 m part is a new feature with an ID of its own.
+    FiberQ Undo of Lay cable, before the cut is saved, after the save, or after the project was closed and opened
+    again, removes nothing and says that Cut infrastructure has cut the feature in two since. The operation stays on
+    the list while the cut can still be taken back with QGIS's Undo, and goes once it is saved. Cut infrastructure
+    deleted C and added two new features, and FiberQ Undo said it could not tell which feature it recorded."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, storage, [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    assert cut(cables, _fid_named(cables, "C-new"), 12.0), iface.bar.messages[-1:]
+    if when != "before the save":
+        assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the cut left the saved cable and two parts of C"
+    if when == "after Project > Close and Project > Open":
+        layer_id = cables.id()
+        path = str(tmp_path / "network.qgs")
+        assert project.write(path)
+        project.clear()
+        assert project.read(path)
+        cables = project.mapLayer(layer_id)
+        assert cables is not None and _rows(cables) == parts, "premise: the project opened again holds both parts"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable it laid"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+    assert len(undo._undo_stack) == (1 if when == "before the save" else 0)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(1, "C-saved"), (2, "C-new"), (3, "C-new")]
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+def test_fiberq_undo_removes_the_whole_cable_once_its_cut_is_taken_back(project, tmp_path, lay, cut, taken_back):
+    """Lay cable saves C; Cut infrastructure cuts it, and FiberQ Undo refuses and keeps the operation on its list,
+    the cut being unsaved. QGIS's Undo takes the cut back, or the user discards the session holding it: C is whole
+    again, under its fid and FiberQ ID, and FiberQ Undo removes it and nothing else."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, "gpkg", [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    laid = QgsFeature(cables.getFeature(_fid_named(cables, "C-new")))
+    assert cut(cables, laid.id(), 12.0), iface.bar.messages[-1:]
+    assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    if taken_back == "QGIS's Undo":
+        cables.undoStack().undo()
+    else:
+        assert cables.rollBack()
+    whole = cables.getFeature(laid.id())
+    assert _rows(cables) == [(1, "C-saved"), (laid.id(), "C-new")], "premise: the cut was taken back"
+    assert (whole.geometry().asWkt(), whole["fiberq_uuid"]) == (laid.geometry().asWkt(), laid["fiberq_uuid"]), \
+        "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from"
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(1, "C-saved")]
+
+
+def test_fiberq_undo_and_redo_after_a_saved_cut_leave_both_parts(project, tmp_path, lay, cut):
+    """Lay cable saves C; Cut infrastructure cuts it, and the user saves. FiberQ Undo removes nothing, says that
+    Cut infrastructure has cut the feature in two since, and drops the operation, since nothing left to take back
+    can make C whole again; FiberQ Redo then has nothing to redo. Both parts stay, each with a FiberQ ID of its own.
+    FiberQ Undo said it could not tell which feature it recorded."""
+    manager, undo, iface = lay
+    cables = _cables(project, tmp_path, "gpkg", [(STREET, "C-saved", "u-saved")])
+    _street_and_poles(project)
+    manager.lay_cable()
+    assert cut(cables, _fid_named(cables, "C-new"), 12.0), iface.bar.messages[-1:]
+    assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert undo.undo() is False
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert undo.redo() is False and iface.bar.messages[-1] == "Nothing to redo."
+    assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
+    ids = [feature["fiberq_uuid"] for feature in cables.getFeatures() if feature["naziv"] == "C-new"]
+    assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids
+
+
+#: The cable layer with no FiberQ ID column, in memory.
+NO_ID_URI = CABLE_URI.replace("&field=fiberq_uuid:string", "")
+
+
+def _added_with_no_id(project, tmp_path, undo, storage="shapefile"):
+    """A cable layer with no ``fiberq_uuid`` column, a shapefile, a memory layer or a GeoPackage table
+    (``storage``), holding the saved cable C-saved and the cable C, which a placement tool adds and saves there and
+    FiberQ Undo records (``add_and_save``, ``record_add``): (layer, C as saved). Lay cable stops on a shapefile: a
+    DBF keeps ten characters of a column's name, and it writes ``broj_cevcica``."""
+    if storage == "shapefile":
+        cables = _cables(project, tmp_path, "shapefile", [(STREET, "C-saved", "u-saved")])
+    else:
+        cables = QgsVectorLayer(NO_ID_URI, "Kablovi_podzemni", "memory")
+        saved = QgsFeature(cables.fields())
+        saved.setGeometry(QgsGeometry.fromWkt(STREET))
+        saved["naziv"] = "C-saved"
+        assert cables.dataProvider().addFeatures([saved])[0]
+        if storage == "gpkg":
+            path = str(tmp_path / "cables.gpkg")
+            options = QgsVectorFileWriter.SaveVectorOptions()
+            options.driverName, options.layerName = "GPKG", "Kablovi_podzemni"
+            written = QgsVectorFileWriter.writeAsVectorFormatV3(cables, path, QgsCoordinateTransformContext(),
+                                                                options)
+            assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+            cables = QgsVectorLayer(f"{path}|layername=Kablovi_podzemni", "Kablovi_podzemni", "ogr")
+            assert cables.isValid()
+        project.addMapLayer(cables)
+    assert cables.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    new = QgsFeature(cables.fields())
+    new.setGeometry(QgsGeometry.fromWkt(STREET))
+    new["naziv"] = "C-new"
+    errors = OperationErrors("test", None)
+    assert add_and_save(cables, [new], errors), errors.message()
+    undo.record_add(cables, new)
+    assert "fiberq_uuid" not in undo._undo_stack[-1].attributes, "premise: FiberQ Undo recorded no FiberQ ID"
+    return cables, QgsFeature(cables.getFeature(new.id()))
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+def test_fiberq_undo_removes_the_whole_cable_once_its_cut_is_taken_back_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, taken_back):
+    """On a shapefile with no FiberQ ID column the part Cut infrastructure adds has no FiberQ ID to look for. C is
+    added and recorded; Cut infrastructure cuts it, and FiberQ Undo refuses and keeps the operation, the cut being
+    unsaved. QGIS's Undo takes the cut back, or the user discards the session holding it: C is whole again under its
+    fid, and FiberQ Undo removes it and nothing else. FiberQ Undo refused again and dropped the operation: a cut
+    whose new part had no ID stood as long as the layer was in the project."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert len(_rows(cables)) == 3, "premise: the cut left the saved cable and two parts of C"
+    assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    if taken_back == "QGIS's Undo":
+        cables.undoStack().undo()
+    else:
+        assert cables.rollBack()
+    whole = cables.getFeature(added.id())
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: the cut was taken back"
+    assert whole.geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+def test_fiberq_undo_after_a_saved_cut_on_a_layer_with_no_id_column_leaves_both_parts(project, tmp_path, lay, cut):
+    """The same shapefile; C is cut and the user saves. FiberQ Undo removes nothing, says that Cut infrastructure has
+    cut the feature in two since, and drops the operation: the feature at C's fid is only the longer part."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the cut left the saved cable and two parts of C"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and not undo._undo_stack and not undo._redo_stack
+
+
+#: The two layers with no FiberQ ID column the next tests cut on.
+NO_ID_STORAGES = ["shapefile", "memory"]
+
+
+def _added_part(layer, fid):
+    """The part of C that one cut of the feature ``fid`` added."""
+    parts = [QgsFeature(feature) for feature in layer.getFeatures()
+             if feature["naziv"] == "C-new" and feature.id() != fid]
+    assert len(parts) == 1, "premise: one cut left one other part of C"
+    return parts[0]
+
+
+def _move_vertex(layer, fid, dy):
+    """The Vertex tool moves the second vertex of the feature ``fid`` of ``layer`` by ``dy``, in an edit command."""
+    shape = QgsGeometry(layer.getFeature(fid).geometry())
+    vertex = shape.vertexAt(1)
+    assert shape.moveVertex(vertex.x(), vertex.y() + dy, 1)
+    layer.beginEditCommand("Vertex moved")
+    assert layer.changeGeometry(fid, shape)
+    layer.endEditCommand()
+
+
+def _cut_and_paste(layer, part, into):
+    """QGIS's Cut Features of ``part`` from ``layer``, then Paste Features into the layer ``into``: the copy."""
+    layer.beginEditCommand("Features cut")
+    assert layer.deleteFeature(part.id())
+    layer.endEditCommand()
+    copy = QgsFeature(into.fields())
+    copy.setGeometry(QgsGeometry(part.geometry()))
+    copy["naziv"] = part["naziv"]
+    assert into.isEditable() or into.startEditing()
+    into.beginEditCommand("Features pasted")
+    assert into.addFeature(copy)
+    into.endEditCommand()
+    return copy
+
+
+@pytest.mark.parametrize("taken_back", ["QGIS's Undo", "a discard"])
+@pytest.mark.parametrize("cuts", [2, 3])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_once_every_cut_of_it_is_taken_back_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, cuts, taken_back):
+    """C is added and recorded on a layer with no FiberQ ID column, a shapefile or a memory layer, and Cut
+    infrastructure cuts it two or three times, each time the part that kept C's fid. QGIS's Undo, once per cut, or
+    a discard takes every cut back: C is whole again under its fid, and FiberQ Undo removes it and nothing else.
+    FiberQ Undo refused and dropped the operation: each cut was looked at alone, against the shape from before it,
+    and C had the shape from before the first."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    for x in (12.0, 7.0, 3.0)[:cuts]:
+        assert cut(cables, added.id(), x), iface.bar.messages[-1:]
+    assert len(_rows(cables)) == cuts + 2, "premise: the cuts left the saved cable and the parts of C"
+    if taken_back == "a discard":
+        assert cables.rollBack()
+    else:
+        for _ in range(cuts):
+            cables.undoStack().undo()
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: the cuts were taken back"
+    assert cables.getFeature(added.id()).geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole again"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cuts were taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_while_the_first_of_two_cuts_stands_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage):
+    """C is cut twice on a layer with no FiberQ ID column, and QGIS's Undo takes the second cut back only: the first
+    still stands, so FiberQ Undo removes nothing, says that Cut infrastructure has cut the feature in two since, and
+    keeps the operation for a later try."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0) and cut(cables, added.id(), 7.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the saved cable and the two parts of the first cut"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and len(undo._undo_stack) == 1
+
+
+@pytest.mark.parametrize("saved_edit", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_whose_cut_was_taken_back_before_a_shape_edit_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, saved_edit):
+    """C is cut on a layer with no FiberQ ID column, QGIS's Undo takes the cut back, and the user then moves a vertex
+    of C, and saves or not: the cut is gone with its edit command, so FiberQ Undo removes C, the moved vertex
+    included, and nothing else. FiberQ Undo refused, as C no longer had the shape from before the cut."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    _move_vertex(cables, added.id(), 3.0)
+    if saved_edit:
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == sorted([(saved, "C-saved"), (added.id(), "C-new")]), "premise: one C, a vertex moved"
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("edited", ["as pasted", "the pasted part edited", "both parts edited"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_whose_new_part_was_cut_and_pasted_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, edited, saved):
+    """C is cut on a layer with no FiberQ ID column; the user moves the part the Cut added with QGIS's Cut Features
+    and Paste Features, moves a vertex of the pasted part and of the part that kept C's fid or not, and saves or
+    not. The Cut's edit command still stands, so FiberQ Undo removes nothing (the part at C's fid is only the longer
+    part of C) and says that Cut infrastructure has cut the feature in two since."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    pasted = _cut_and_paste(cables, _added_part(cables, added.id()), cables)
+    if edited != "as pasted":
+        _move_vertex(cables, pasted.id(), 2.0)
+    if edited == "both parts edited":
+        _move_vertex(cables, added.id(), 3.0)
+    if saved:
+        assert cables.commitChanges(), cables.commitErrors()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the saved cable and two parts of C"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["FiberQ Undo after the save", "FiberQ Undo before it too"])
+@pytest.mark.parametrize("gone", ["deleted", "moved to another layer"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_saved_without_the_part_it_added_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, storage, gone, asked):
+    """C is cut on a layer with no FiberQ ID column; the user deletes the part the Cut added, or moves it with Cut
+    Features and Paste Features into another line layer, presses FiberQ Undo or not, and saves the cable layer.
+    That save stores the cut with no part added, and FiberQ Undo still removes nothing and says that Cut
+    infrastructure has cut the feature in two since: the feature at C's fid is only the longer part of C."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    part = _added_part(cables, added.id())
+    if gone == "deleted":
+        cables.beginEditCommand("Features deleted")
+        assert cables.deleteFeature(part.id())
+        cables.endEditCommand()
+    else:
+        other = QgsVectorLayer("LineString?crs=EPSG:3857&field=naziv:string", "Other lines", "memory")
+        project.addMapLayer(other)
+        _cut_and_paste(cables, part, other)
+    if asked:
+        assert undo.undo() is False and len(undo._undo_stack) == 1, "premise: FiberQ Undo waits while the cut stands"
+    assert cables.commitChanges(), cables.commitErrors()
+    kept = _rows(cables)
+    assert len(kept) == 2 and cables.getFeature(added.id()).geometry().length() == pytest.approx(12.0), \
+        "premise: the saved cable and C's 12 m part"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == kept
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_refuses_a_cut_qgis_redid_and_removes_the_cable_once_it_is_undone_again(
+        project, tmp_path, lay, cut, storage):
+    """C is cut on a layer with no FiberQ ID column; QGIS's Undo takes the cut back and QGIS's Redo makes it again:
+    FiberQ Undo removes nothing, says that Cut infrastructure has cut the feature in two since, and keeps the
+    operation. QGIS's Undo takes the cut back once more, and FiberQ Undo then removes the whole of C."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    cables.undoStack().undo()
+    cables.undoStack().redo()
+    parts = _rows(cables)
+    assert len(parts) == 3, "premise: the redo made the cut again"
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts and len(undo._undo_stack) == 1
+    cables.undoStack().undo()
+    assert undo.undo() is True, iface.bar.messages[-1:]
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert _rows(cables) == [(saved, "C-saved")]
+
+
+def _cut_commands(undo):
+    """The edit command each cut noted on FiberQ Undo's operations keeps, as (address, text)."""
+    return [shape.command for op in undo._ops() for _layer_id, _new_uuid, shape in op.cuts]
+
+
+def _top(layer):
+    """The edit command on top of ``layer``'s undo stack, the one applied last, as (address, text)."""
+    from qgis.PyQt import sip
+    stack = layer.undoStack()
+    command = stack.command(stack.index() - 1)
+    return sip.unwrapinstance(command), command.text()
+
+
+def _commands(layer):
+    """Every edit command on ``layer``'s undo stack, as (address, text)."""
+    from qgis.PyQt import sip
+    stack = layer.undoStack()
+    return [(sip.unwrapinstance(stack.command(i)), stack.command(i).text()) for i in range(stack.count())]
+
+
+class _SameAddress:
+    """``sip`` as FiberQ Undo reads edit commands through it, except that the command at the address ``later``
+    reads as being at ``old``: QGIS made it where a command it dropped was, as its allocator may."""
+
+    def __init__(self, later, old):
+        from qgis.PyQt import sip
+        self._sip, self._later, self._old = sip, later, old
+
+    def unwrapinstance(self, obj):
+        address = self._sip.unwrapinstance(obj)
+        return self._old if address == self._later else address
+
+    def __getattr__(self, name):
+        return getattr(self._sip, name)
+
+
+def _edit_attribute(layer, fid):
+    """The attribute table changes the ``tip`` of the feature ``fid`` of ``layer``, in an edit command."""
+    layer.beginEditCommand("Attribute changed")
+    assert layer.changeAttributeValue(fid, layer.fields().indexOf("tip"), "edited")
+    layer.endEditCommand()
+
+
+@pytest.mark.parametrize("dropped_by", ["an attribute edit", "a vertex moved", "Save Layer Edits", "a discard"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_a_cut_taken_back_on_a_layer_with_no_id_column_keeps_no_command_once_qgis_dropped_its_own(
+        project, tmp_path, lay, cut, storage, dropped_by):
+    """C is cut on a layer with no FiberQ ID column and QGIS's Undo takes the cut back; an edit of C-saved, a save or
+    a discard then drops the Cut's edit command from QGIS's undo list. The note of the cut keeps the command (0, ''),
+    which no command has, from then on. It kept the address the dropped command had, where QGIS can make a later
+    command."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    command = _top(cables)
+    assert _cut_commands(undo) == [command], "premise: the note keeps the Cut's own edit command"
+    cables.undoStack().undo()
+    assert _cut_commands(undo) == [command], "QGIS's Undo alone dropped the command"
+    if dropped_by == "an attribute edit":
+        _edit_attribute(cables, saved)
+    elif dropped_by == "a vertex moved":
+        _move_vertex(cables, saved, 1.0)
+    elif dropped_by == "Save Layer Edits":
+        assert cables.commitChanges(), cables.commitErrors()
+    else:
+        assert cables.rollBack()
+    assert command not in _commands(cables), "premise: QGIS dropped the Cut's edit command"
+    assert _cut_commands(undo) == [(0, "")]
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_when_qgis_makes_a_later_cut_where_the_dropped_one_was(
+        project, tmp_path, lay, cut, monkeypatch, storage, saved):
+    """C is cut on a layer with no FiberQ ID column, QGIS's Undo takes the cut back, and an attribute edit of C-saved
+    drops the Cut's edit command from QGIS's undo list. Cut infrastructure then cuts C-saved, and QGIS makes the edit
+    command of that cut, with the same text, at the address the dropped command had (forced here, as QGIS's
+    allocator may do it); the user saves, or not. FiberQ Undo removes the whole of C and nothing else. FiberQ Undo
+    refused, saying that Cut infrastructure had cut C in two since, as the later command read as the dropped one,
+    and once the save had stored that cut it dropped the operation."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved_fid = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    _edit_attribute(cables, saved_fid)
+    assert dropped not in _commands(cables), "premise: QGIS dropped the Cut's edit command"
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    later = _top(cables)
+    assert later[1] == dropped[1], "premise: the later cut's command has the same text"
+    monkeypatch.setattr(undo_manager, "sip", _SameAddress(later[0], dropped[0]))
+    if saved:
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-new", "C-saved", "C-saved"], (
+        "premise: C is whole, and C-saved in two parts")
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved"]
+
+
+class _NewAt:
+    """``sip`` as FiberQ Undo reads edit commands through it, except that each command made from now on, at an
+    address not among ``seen``, with the text ``text``, reads as being at ``old``: QGIS made it where a command it
+    dropped was, as its allocator may."""
+
+    def __init__(self, seen, old, text):
+        from qgis.PyQt import sip
+        self._sip, self._seen, self._old, self._text = sip, set(seen), old, text
+
+    def unwrapinstance(self, obj):
+        address = self._sip.unwrapinstance(obj)
+        return self._old if address not in self._seen and obj.text() == self._text else address
+
+    def __getattr__(self, name):
+        return getattr(self._sip, name)
+
+
+#: Where FiberQ Redo puts C back: before the later cut of C-saved or after it; or C, removed by FiberQ Undo in the
+#: user's session and brought back by QGIS's Undo, is cut there, the cut taken back, and FiberQ Redo adds C again.
+OWN_EDITS = ["FiberQ Redo, then the later cut", "the later cut, then FiberQ Redo", "C cut after FiberQ Undo"]
+
+
+@pytest.mark.parametrize("order", OWN_EDITS)
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_removes_the_whole_cable_when_its_own_edit_dropped_the_cut_and_qgis_makes_a_later_cut_there(
+        project, tmp_path, lay, cut, monkeypatch, storage, order):
+    """C is cut on a layer with no FiberQ ID column and QGIS's Undo takes the cut back. FiberQ Undo removes C, and
+    its own delete drops the Cut's edit command from QGIS's undo list; or FiberQ Redo adds C again, and its own add
+    drops it. Cut infrastructure then cuts C-saved, and QGIS makes the edit command of that cut, with the same
+    text, at the address the dropped command had (forced here, as QGIS's allocator may do it). FiberQ Undo removes
+    the C FiberQ added last, whole, and nothing else. FiberQ Undo refused, saying that Cut infrastructure had cut C
+    in two since: the operation was off both of FiberQ Undo's lists while its own edit dropped the command, so the
+    note of the cut kept the address, and the later command read as the dropped one."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved_fid = _fid_named(cables, "C-saved")
+    redone = order == "C cut after FiberQ Undo"
+    if redone:
+        assert cables.startEditing()
+        assert undo.undo() is True, "premise: FiberQ Undo removes C in the user's session"
+        cables.undoStack().undo()
+        assert _fid_named(cables, "C-new") == added.id(), "premise: QGIS's Undo brought C back"
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    if redone:
+        assert undo.redo() is True, "premise: FiberQ Redo adds C again"
+    else:
+        assert undo.undo() is True, "premise: FiberQ Undo removes C once its cut is taken back"
+    assert dropped not in _commands(cables), "premise: FiberQ's own edit dropped the Cut's edit command"
+    if order == "FiberQ Redo, then the later cut":
+        assert undo.redo() is True
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([address for address, _text in _commands(cables)], *dropped))
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    if order == "the later cut, then FiberQ Redo":
+        assert undo.redo() is True
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    if cables.isEditable():
+        assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == (["C-new"] if redone else []) + ["C-saved", "C-saved"]
+
+
+def _refuse_deletes(layer, refuse):
+    """Make the GeoPackage table of ``layer`` refuse every delete (``refuse``) or accept deletes again."""
+    path, _, table = layer.source().partition("|layername=")
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        if refuse:
+            db.execute('CREATE TRIGGER refuse_delete BEFORE DELETE ON "%s" '
+                       "BEGIN SELECT RAISE(ABORT, 'refused by the test'); END" % table)
+        else:
+            db.execute("DROP TRIGGER refuse_delete")
+        db.commit()
+
+
+@pytest.mark.parametrize("order", OWN_EDITS[:2])
+def test_fiberq_undo_removes_the_whole_cable_when_its_own_save_stored_a_line_of_the_session_a_refused_save_left_open(
+        project, tmp_path, lay, cut, monkeypatch, order):
+    """A GeoPackage table with no FiberQ ID column refuses deletes: FiberQ Undo's save of its delete of C is
+    refused, and the session it opened stays open, holding the delete. In that session QGIS's Undo brings C back,
+    the user draws the line E, Cut infrastructure cuts C and QGIS's Undo takes the cut back. Once the table accepts
+    deletes again, FiberQ Undo removes C, and its save stores E as well. FiberQ Redo adds C again, and Cut
+    infrastructure cuts C-saved, QGIS making the edit command of that cut at the address the dropped command of the
+    first cut had (forced here, as QGIS's allocator may do it). FiberQ Undo removes the C FiberQ Redo added, whole,
+    and nothing else. FiberQ Undo refused, saying that Cut infrastructure had cut C in two since: the save of E let
+    go of the table's undo list while the operation was off both of FiberQ Undo's lists, so the note of the cut
+    kept the address."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+    saved_fid = _fid_named(cables, "C-saved")
+    _refuse_deletes(cables, True)
+    assert undo.undo() is False and cables.isEditable(), "premise: the save is refused and its session stays open"
+    cables.undoStack().undo()
+    assert _fid_named(cables, "C-new") == added.id(), "premise: QGIS's Undo brought C back"
+    drawn = QgsFeature(cables.fields())
+    drawn.setGeometry(QgsGeometry.fromWkt("LineString (0 50, 20 50)"))
+    drawn["naziv"] = "E"
+    cables.beginEditCommand("Add feature")
+    assert cables.addFeature(drawn)
+    cables.endEditCommand()
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    _refuse_deletes(cables, False)
+    assert undo.undo() is True and not cables.isEditable(), "premise: FiberQ Undo removes C and its save stores E"
+    if order == "FiberQ Redo, then the later cut":
+        assert undo.redo() is True
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([address for address, _text in _commands(cables)], *dropped))
+    assert cut(cables, saved_fid, 5.0), iface.bar.messages[-1:]
+    if order == "the later cut, then FiberQ Redo":
+        assert undo.redo() is True
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved", "E"]
+
+
+@pytest.fixture
+def undo_warnings():
+    """The warnings FiberQ Undo logs, read off its own logger: FiberQ's loggers do not propagate, so caplog never
+    sees them (as tests/test_commit_dispatch.py reads them)."""
+    import logging
+
+    from fiberq.core import undo_manager
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    handler = Lines(logging.WARNING)
+    undo_manager.logger.addHandler(handler)
+    yield lines
+    undo_manager.logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("closed_by", ["Project > Close", "the layer removed"])
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_closing_the_project_or_removing_a_layer_while_a_cut_with_no_id_waits_raises_and_logs_nothing(
+        project, tmp_path, lay, cut, undo_warnings, storage, closed_by):
+    """C is cut on a layer with no FiberQ ID column and the cut is not saved, so FiberQ Undo follows the layer's undo
+    list. Project > Close, or removing the layer, deletes the layer and its undo list, which takes its commands
+    with it as it goes: FiberQ Undo does not read the layer being deleted, and logs nothing."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    assert len(_cut_commands(undo)) == 1 and cables.undoStack().count() == 1, "premise: the cut waits for its save"
+    if closed_by == "Project > Close":
+        project.clear()
+    else:
+        project.removeMapLayer(cables.id())
+    assert not project.mapLayers(), "premise: the layer is gone"
+    assert undo_warnings == []
+
+
+@pytest.mark.parametrize("read_by", ["read again", "closed, then read again"])
+def test_a_cut_taken_back_stays_taken_back_when_the_project_is_read_again_and_qgis_makes_a_later_cut_there(
+        project, tmp_path, lay, cut, monkeypatch, undo_warnings, read_by):
+    """C is cut on a GeoPackage table with no FiberQ ID column, QGIS's Undo takes the cut back, and the project is
+    read again, or closed and read again: the layer read anew has the id the deleted one had. Cut infrastructure
+    cuts C-saved there, and QGIS makes the edit command of that cut, with the same text, at the address the Cut's
+    command had on the deleted layer's undo list (forced here, as QGIS's allocator may do it). FiberQ Undo removes
+    C, whole, and nothing else, and logs nothing. FiberQ Undo refused, saying that Cut infrastructure had cut C in
+    two since: the deleted layer's undo list took the command with it as it went, unread, so the note of the cut
+    kept the address."""
+    import fiberq.core.undo_manager as undo_manager
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    dropped = _top(cables)
+    cables.undoStack().undo()
+    layer_id, path = cables.id(), str(tmp_path / "cables.qgz")
+    assert project.write(path)
+    if read_by == "closed, then read again":
+        project.clear()
+    assert project.read(path)
+    cables = project.mapLayersByName("Kablovi_podzemni")[0]
+    assert cables.id() == layer_id, "premise: the layer read anew has the id the deleted one had"
+    monkeypatch.setattr(undo_manager, "sip", _NewAt([], *dropped))
+    assert cut(cables, _fid_named(cables, "C-saved"), 5.0), iface.bar.messages[-1:]
+    assert undo.undo() is True, "FiberQ Undo refused the cable its cut was taken back from: %s" % (
+        iface.bar.messages[-1:],)
+    assert cables.commitChanges(), cables.commitErrors()
+    assert sorted(name for _fid, name in _rows(cables)) == ["C-saved", "C-saved"]
+    assert undo_warnings == []
+
+
+@pytest.mark.parametrize("storage", NO_ID_STORAGES)
+def test_fiberq_undo_lets_go_of_the_undo_list_it_follows_when_it_is_cleared(
+        project, tmp_path, lay, cut, monkeypatch, storage):
+    """C is cut on a layer with no FiberQ ID column and the cut waits for its save, so FiberQ Undo follows the
+    layer's undo list: an edit of C-saved reaches it. Clearing FiberQ Undo, as the plugin's unload does, lets go of
+    the list: the next edit reaches it no more."""
+    _manager, undo, iface = lay
+    calls = []
+    follow = getattr(undo, "_stack_moved", None)
+
+    def counted(*args):
+        calls.append(args)
+        return follow(*args) if follow is not None else None
+
+    monkeypatch.setattr(undo, "_stack_moved", counted, raising=False)
+    cables, added = _added_with_no_id(project, tmp_path, undo, storage)
+    saved = _fid_named(cables, "C-saved")
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    _edit_attribute(cables, saved)
+    assert calls, "premise: FiberQ Undo follows the layer's undo list while the cut waits for its save"
+    undo.clear()
+    calls.clear()
+    _move_vertex(cables, saved, 1.0)
+    assert calls == []
+
+
+def _automatic_groups(project, on):
+    """Project Properties > Data Sources > Automatic transaction groups, on or off (QGIS 3.22's own switch there)."""
+    from qgis.core import Qgis
+    if hasattr(project, "setTransactionMode"):
+        assert project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups if on
+                                          else Qgis.TransactionMode.Disabled)
+    else:
+        project.setAutoTransaction(on)
+
+
+@pytest.mark.parametrize("undone", [2, 1], ids=["both cuts taken back", "the first cut standing"])
+def test_fiberq_undo_of_a_cable_cut_twice_in_an_automatic_transaction_group_on_a_layer_with_no_id_column(
+        project, tmp_path, lay, cut, undone):
+    """A GeoPackage table with no FiberQ ID column in an automatic transaction group, where the part each cut adds
+    has its saved fid at once: C is added and recorded, and Cut infrastructure cuts it twice. QGIS's Undo takes both
+    cuts back, and FiberQ Undo removes C and nothing else; or it takes the second back only, and FiberQ Undo removes
+    nothing and says that Cut infrastructure has cut the feature in two since. FiberQ Undo refused also once both
+    were taken back: each cut was looked at alone, against the shape from before it, and C had the shape from before
+    the first."""
+    _manager, undo, iface = lay
+    _automatic_groups(project, True)
+    try:
+        cables, added = _added_with_no_id(project, tmp_path, undo, "gpkg")
+        saved = _fid_named(cables, "C-saved")
+        assert cut(cables, added.id(), 12.0) and cut(cables, added.id(), 7.0), iface.bar.messages[-1:]
+        assert all(fid >= 0 for fid, _name in _rows(cables)), "premise: each part has its saved fid at once"
+        for _ in range(undone):
+            cables.undoStack().undo()
+        parts = _rows(cables)
+        assert len(parts) == 4 - undone, "premise: QGIS's Undo took %d cut(s) back" % undone
+        if undone == 1:
+            assert undo.undo() is False, "FiberQ Undo removed a part of the cable"
+            assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+            assert _rows(cables) == parts
+            return
+        assert cables.getFeature(added.id()).geometry().asWkt() == added.geometry().asWkt(), "premise: C is whole"
+        assert undo.undo() is True, "FiberQ Undo refused the cable its cuts were taken back from: %s" % (
+            iface.bar.messages[-1:],)
+        if cables.isEditable():
+            assert cables.commitChanges(), cables.commitErrors()
+        assert _rows(cables) == [(saved, "C-saved")]
+    finally:
+        for layer in project.mapLayers().values():
+            if layer.isEditable():
+                layer.rollBack()
+        _automatic_groups(project, False)
+
+
+def test_fiberq_undo_of_a_cable_cut_after_its_layer_got_a_fiberq_id_column_removes_nothing_and_says_so(
+        project, lay, cut, undo_warnings):
+    """A placement tool adds C to a memory cable layer with no FiberQ ID column and leaves it in the user's edit
+    session (``add_and_save`` with ``save_open_session=False``); FiberQ then adds the column to the layer's data
+    source (``ensure_uuid_field``), and Cut infrastructure cuts C 12 m along its 20. FiberQ Undo of the add removes
+    nothing and says that Cut infrastructure has cut the feature in two since, and FiberQ Undo logs nothing. QGIS
+    3.22 hands out C's values one short then, and the Cut stopped with an error (KeyError)."""
+    from fiberq.utils.uuid_utils import ensure_uuid_field
+    _manager, undo, iface = lay
+    cables = QgsVectorLayer(NO_ID_URI, "Kablovi_podzemni", "memory")
+    project.addMapLayer(cables)
+    assert cables.startEditing()
+    added = QgsFeature(cables.fields())
+    added.setGeometry(QgsGeometry.fromWkt(STREET))
+    added["naziv"] = "C"
+    errors = OperationErrors("test", None)
+    assert add_and_save(cables, [added], errors, save_open_session=False), errors.message()
+    undo.record_add(cables, added)
+    assert ensure_uuid_field(cables), "premise: the FiberQ ID column was added"
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    parts = _rows(cables)
+    assert len(parts) == 2, "premise: C is in two parts"
+    assert undo_warnings == []
+    assert undo.undo() is False, "FiberQ Undo removed a part of the cable it added"
+    assert iface.bar.messages[-1] == _cut_says(cables), iface.bar.messages[-1:]
+    assert _rows(cables) == parts
+
+
+# ---------------------------------------------------------------------------
+# a shapefile, which a save that deletes packs
+# ---------------------------------------------------------------------------
+
+#: The transaction modes of Project Properties > Data Sources a shapefile is edited in: none, automatic transaction
+#: groups, which leave a shapefile out of every group, and buffered transaction groups (QGIS 3.26 and later).
+SHAPEFILE_MODES = ["disabled", "auto", "buffered"]
+
+
+@contextlib.contextmanager
+def _transaction_mode(project, mode):
+    """The project's transaction mode is ``mode`` (:data:`SHAPEFILE_MODES`) during the test, and none afterwards."""
+    from qgis.core import Qgis
+    if mode == "buffered":
+        if not hasattr(Qgis, "TransactionMode"):
+            pytest.skip("buffered transaction groups came with QGIS 3.26")
+        assert project.setTransactionMode(Qgis.TransactionMode.BufferedGroups)
+    else:
+        _automatic_groups(project, mode == "auto")
+    try:
+        yield
+    finally:
+        for layer in project.mapLayers().values():
+            if layer.isEditable():
+                layer.rollBack()
+        _automatic_groups(project, False)
+
+
+def _shapefile(project, tmp_path):
+    """The cable layer as a shapefile holding the saved line Old at fid 0, with no FiberQ ID column: a DBF keeps ten
+    characters of a column's name."""
+    layer = _cables(project, tmp_path, "shapefile", [("LineString (0 50, 20 50)", "Old", "u-old")])
+    assert layer.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    assert _rows(layer) == [(0, "Old")], "premise: Old is saved at fid 0"
+    return layer
+
+
+def _placed(layer, undo, name, y):
+    """A placement tool, the route tool say, adds the line ``name`` at height ``y`` to ``layer`` and saves it with
+    the edit session the user has open there (``add_and_save``), and FiberQ Undo records it."""
+    line = QgsFeature(layer.fields())
+    line.setGeometry(QgsGeometry.fromWkt("LineString (0 %g, 10 %g, 20 %g)" % (y, y, y)))
+    line["naziv"] = name
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [line], errors), errors.message()
+    undo.record_add(layer, line)
+
+
+def _user_edit(layer, title, change):
+    """An edit of the user's in ``layer``'s edit session, opened if need be, as one edit command."""
+    assert layer.isEditable() or layer.startEditing()
+    layer.beginEditCommand(title)
+    assert change()
+    layer.endEditCommand()
+
+
+def _drawn(layer, name, y):
+    """The user draws the line ``name`` at height ``y`` with QGIS's Add Line Feature."""
+    line = QgsFeature(layer.fields())
+    line.setGeometry(QgsGeometry.fromWkt("LineString (0 %g, 20 %g)" % (y, y)))
+    line["naziv"] = name
+    _user_edit(layer, "Feature added", lambda: layer.addFeature(line))
+
+
+def _deleted(layer, name):
+    """The user deletes the line ``name`` with QGIS's Delete Selected."""
+    fid = _fid_named(layer, name)
+    _user_edit(layer, "Features deleted", lambda: layer.deleteFeature(fid))
+
+
+def _undone(undo, layer):
+    """Undo (FiberQ) pressed until FiberQ's list is empty, five times at most, the layer saved after a press that
+    left it in an edit session: what each press answered and said."""
+    said = []
+    for _press in range(5):
+        if not undo._undo_stack:
+            break
+        before = len(undo.iface.bar.messages)
+        said.append((undo.undo(), undo.iface.bar.messages[before:]))
+        if layer.isEditable():
+            assert layer.commitChanges(), layer.commitErrors()
+    return said
+
+
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_removes_the_lines_a_placement_tool_saved_with_a_delete_of_the_users_on_a_shapefile(
+        project, tmp_path, lay, mode):
+    """The user deletes Old, saved at fid 0 of a shapefile, and leaves the delete unsaved; a placement tool adds the
+    line A, which saves the user's edit session with it, and then the line B. The save that deletes packs the
+    shapefile, after the commit listed A at fid 1: A is at fid 0 then, and B is saved at fid 1. FiberQ Undo removes
+    B, then A. It recorded A at fid 1, so once B was gone it found nothing there, said nothing and dropped the
+    operation, and A stayed."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _deleted(layer, "Old")
+        _placed(layer, undo, "A", 0.0)
+        _placed(layer, undo, "B", 10.0)
+        assert _rows(layer) == [(0, "A"), (1, "B")], "premise: the pack moved A to fid 0, and B is at fid 1"
+        said = _undone(undo, layer)
+        assert [answer for answer, _messages in said] == [True, True], said
+        assert _rows(layer) == []
+
+
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_keeps_a_line_the_user_drew_after_a_save_that_packed_a_shapefile(project, tmp_path, lay, mode):
+    """The user deletes Old (fid 0) and leaves the delete unsaved; a placement tool adds A, which saves that session
+    with it, and the pack moves A to fid 0, where the commit had listed it at fid 1. The user then draws U with QGIS
+    and saves: U is at fid 1. FiberQ Undo removes A, and U stays. It removed U, the user's own line, and A
+    stayed."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _deleted(layer, "Old")
+        _placed(layer, undo, "A", 0.0)
+        _drawn(layer, "U", -50.0)
+        assert layer.commitChanges(), layer.commitErrors()
+        assert _rows(layer) == [(0, "A"), (1, "U")], "premise: the pack moved A to fid 0, and U is at fid 1"
+        said = _undone(undo, layer)
+        assert [answer for answer, _messages in said] == [True], said
+        assert _rows(layer) == [(0, "U")]
+
+
+@pytest.mark.parametrize("after", ["nothing", "an attribute edit", "a vertex moved", "a later line deleted",
+                                   "a second line placed"])
+@pytest.mark.parametrize("mode", SHAPEFILE_MODES)
+def test_fiberq_undo_removes_the_lines_a_placement_tool_saved_on_a_shapefile(project, tmp_path, lay, mode, after):
+    """A placement tool adds A to a shapefile holding Old, with no delete in the user's edit session. Then nothing
+    happens, the user changes an attribute of A or moves a vertex of it, or draws U, saves and deletes U, each
+    saved, or the tool adds a second line B. FiberQ Undo removes the lines the tool added and nothing else, as
+    FiberQ 1.7.0 did."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _shapefile(project, tmp_path)
+        _placed(layer, undo, "A", 0.0)
+        a = _fid_named(layer, "A")
+        if after == "an attribute edit":
+            tip = layer.fields().indexOf("tip")
+            _user_edit(layer, "Attribute changed", lambda: layer.changeAttributeValue(a, tip, "edited"))
+        elif after == "a vertex moved":
+            shape = QgsGeometry(layer.getFeature(a).geometry())
+            assert shape.moveVertex(10.0, 7.0, 1)
+            _user_edit(layer, "Vertex moved", lambda: layer.changeGeometry(a, shape))
+        elif after == "a later line deleted":
+            _drawn(layer, "U", -50.0)
+            assert layer.commitChanges(), layer.commitErrors()
+            _deleted(layer, "U")
+        elif after == "a second line placed":
+            _placed(layer, undo, "B", 10.0)
+        if layer.isEditable():
+            assert layer.commitChanges(), layer.commitErrors()
+        said = _undone(undo, layer)
+        assert said and all(answer for answer, _messages in said), said
+        assert _rows(layer) == [(0, "Old")]
+
+
+@pytest.mark.parametrize("storage", ["shapefile", "gpkg", "memory"])
+def test_packs_on_save_names_a_shapefile_and_no_other_layer(project, tmp_path, storage):
+    """A save that deletes features packs a shapefile, which gives its later features other fids; a GeoPackage and
+    a memory layer keep every fid."""
+    from fiberq.utils.errors import packs_on_save
+    assert packs_on_save(_cables(project, tmp_path, storage)) is (storage == "shapefile")
+
+
+# ---------------------------------------------------------------------------
+# a file whose save can give its features new numbers
+# ---------------------------------------------------------------------------
+
+#: The files a save can give other fids (FiberQUndoManager._fids_lost): a save that deletes features numbers a
+#: shapefile, a GeoJSON file and a CSV file again from the first deleted feature on, and a FlatGeobuf file is written
+#: again in the order of its spatial index at a save that adds or deletes features or changes a geometry.
+RENUMBERING = ["ESRI Shapefile", "GeoJSON", "CSV", "FlatGeobuf"]
+
+#: Files whose saves keep every fid, and the memory layer.
+KEEPING = ["GPKG", "SQLite", "MapInfo File"]
+
+#: The file name each driver writes.
+_FILE_NAME = {"ESRI Shapefile": "lines.shp", "GeoJSON": "lines.geojson", "CSV": "lines.csv", "FlatGeobuf": "lines.fgb",
+              "GPKG": "lines.gpkg", "SQLite": "lines.sqlite", "MapInfo File": "lines.tab"}
+
+#: The refusal for a place a save may have given another feature.
+_RENUMBERED = ("FiberQ cannot tell which feature in Lines it recorded, so nothing was removed: a save since then "
+               "deleted, added or changed features in that layer, which can give its features new numbers")
+
+#: The refusal for a feature FiberQ cannot name for any other cause.
+_GONE = ("FiberQ cannot tell which feature in Lines it recorded, so nothing was removed: it is gone or was changed "
+         "outside FiberQ, a save of it failed, another feature holds its FiberQ ID, FiberQ saved its layer to a "
+         "GeoPackage, or the project was opened again")
+
+
+def _shape(geometry, y, x=0.0):
+    """A line from (x, y) to (x + 20, y), or a point at (x + 10, y), in 2D."""
+    if geometry.startswith("Point"):
+        return "Point (%g %g)" % (x + 10.0, y)
+    return "LineString (%g %g, %g %g, %g %g)" % (x, y, x + 10.0, y, x + 20.0, y)
+
+
+def _lines(project, tmp_path, driver, geometry="LineString", saved=(("Old", 50.0),)):
+    """The layer Lines of ``geometry`` in a file the OGR ``driver`` writes, or in memory, holding ``saved``
+    [(name, height)], with z 0 where ``geometry`` has z values, and no FiberQ ID column. QGIS 3.22 crashes at a
+    save that only adds features to a FlatGeobuf file, with FiberQ or without: a test on such a file is skipped
+    below QGIS 3.40, the next version the tests run on."""
+    from qgis.core import Qgis
+    if driver == "FlatGeobuf" and Qgis.QGIS_VERSION_INT < 34000:
+        pytest.skip("QGIS 3.22 crashes at a save that only adds features to a FlatGeobuf file")
+    mem = QgsVectorLayer("%s?crs=EPSG:3857&field=naziv:string(20)&field=tip:string(20)" % geometry, "Lines", "memory")
+    rows = []
+    for name, y in saved:
+        row = QgsFeature(mem.fields())
+        shape = QgsGeometry.fromWkt(_shape(geometry, y))
+        if geometry.endswith("Z"):
+            shape.get().addZValue(0.0)
+        row.setGeometry(shape)
+        row["naziv"] = name
+        rows.append(row)
+    assert mem.dataProvider().addFeatures(rows)[0]
+    layer = mem
+    if driver != "memory":
+        path = str(tmp_path / _FILE_NAME[driver])
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = driver
+        if driver == "CSV":
+            options.layerOptions = ["GEOMETRY=AS_WKT"]
+        written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), options)
+        assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+        layer = QgsVectorLayer(path, "Lines", "ogr")
+        assert layer.isValid() and layer.dataProvider().storageType() == driver, path
+    project.addMapLayer(layer)
+    assert layer.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    return layer
+
+
+def _placed_as(layer, undo, name, wkt):
+    """A placement tool adds the feature ``name`` of shape ``wkt`` to ``layer`` and saves it with the edit session
+    the user has open there (``add_and_save``), and FiberQ Undo records it."""
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(wkt))
+    feature["naziv"] = name
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [feature], errors), errors.message()
+    undo.record_add(layer, feature)
+
+
+def _drawn_as(layer, name, wkt):
+    """The user adds the feature ``name`` of shape ``wkt`` with QGIS's Add Feature."""
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(wkt))
+    feature["naziv"] = name
+    _user_edit(layer, "Feature added", lambda: layer.addFeature(feature))
+
+
+def _saved(layer):
+    """The user saves the layer's edits."""
+    assert layer.commitChanges(), layer.commitErrors()
+
+
+@pytest.mark.parametrize("geometry", ["LineString", "Point"])
+@pytest.mark.parametrize("driver", RENUMBERING)
+def test_fiberq_undo_refuses_a_feature_whose_fid_a_later_save_may_have_given_another_and_keeps_the_users_features(
+        project, tmp_path, lay, driver, geometry):
+    """A placement tool adds A to a file with no FiberQ ID column holding Old; the user adds U with QGIS and saves,
+    then deletes Old and saves. A shapefile, a GeoJSON file and a CSV file number the features after Old again then,
+    and U takes A's fid; a FlatGeobuf file is written again in the order of its spatial index at both saves. FiberQ
+    Undo removes nothing, says that a save can give the layer's features new numbers, and drops the operation. It
+    removed the feature at A's fid, U from the first three."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, geometry)
+    _placed_as(layer, undo, "A", _shape(geometry, 0.0))
+    _drawn_as(layer, "U", _shape(geometry, -40.0))
+    _saved(layer)
+    _deleted(layer, "Old")
+    _saved(layer)
+    assert _names(layer) == ["A", "U"], "premise: Old was deleted and saved"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "U"], said
+    assert said == [(False, [_RENUMBERED])] and not undo._undo_stack and not undo._redo_stack, said
+
+
+@pytest.mark.parametrize("mode", ["auto", "buffered"])
+def test_fiberq_undo_refuses_a_line_whose_fid_a_later_save_gave_another_in_a_transaction_group_on_a_shapefile(
+        project, tmp_path, lay, mode):
+    """The same on a shapefile in a project with automatic transaction groups, which leave a shapefile out of
+    every group, or with buffered transaction groups (QGIS 3.26 and later): FiberQ Undo removes nothing and says so.
+    It removed U."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _lines(project, tmp_path, "ESRI Shapefile")
+        _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+        _drawn_as(layer, "U", _shape("LineString", -40.0))
+        _saved(layer)
+        _deleted(layer, "Old")
+        _saved(layer)
+        said = _undone(undo, layer)
+        assert _names(layer) == ["A", "U"], said
+        assert said == [(False, [_RENUMBERED])], said
+
+
+@pytest.mark.parametrize("first", ["FiberQ Undo", "FiberQ Redo"])
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV"])
+def test_fiberq_redo_beside_a_refusal_puts_back_the_line_it_took_away_and_fiberq_undo_removes_it_again(
+        project, tmp_path, lay, driver, first):
+    """A placement tool adds A, then B, to a file with no FiberQ ID column holding Old; FiberQ Undo removes B. The
+    user deletes Old and saves, which numbers A again. FiberQ Undo of A removes nothing and says that a save can give
+    the layer's features new numbers, before or after FiberQ Redo puts B back and FiberQ Undo removes it again; A
+    stays. FiberQ Undo found no feature at A's old fid, and said nothing."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _placed_as(layer, undo, "B", _shape("LineString", -20.0))
+    assert undo.undo() is True and _names(layer) == ["A", "Old"], "premise: FiberQ Undo removed B"
+    _deleted(layer, "Old")
+    _saved(layer)
+    if first == "FiberQ Redo":
+        assert undo.redo() is True and _names(layer) == ["A", "B"], iface.bar.messages[-1:]
+        assert undo.undo() is True and _names(layer) == ["A"], iface.bar.messages[-1:]
+    before = len(iface.bar.messages)
+    assert undo.undo() is False and _names(layer) == ["A"], iface.bar.messages[-1:]
+    assert iface.bar.messages[before:] == [_RENUMBERED]
+    if first == "FiberQ Undo":
+        assert undo.redo() is True and _names(layer) == ["A", "B"], iface.bar.messages[-1:]
+        assert undo.undo() is True and _names(layer) == ["A"], iface.bar.messages[-1:]
+    assert not undo._undo_stack
+
+
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV"])
+def test_fiberq_redo_of_two_lines_after_a_save_that_numbered_the_file_again_puts_back_each_and_undo_removes_each(
+        project, tmp_path, lay, driver):
+    """A placement tool adds A, then B, to a file with no FiberQ ID column holding Old and K1; FiberQ Undo removes B,
+    then A. The user deletes Old and saves, which numbers the file again: the places FiberQ recorded for A and B name
+    nothing. FiberQ Redo puts A back, then B, each at a place of its own, and FiberQ Undo removes B, then A."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, saved=(("Old", 50.0), ("K1", 60.0)))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _placed_as(layer, undo, "B", _shape("LineString", -20.0))
+    assert undo.undo() is True and undo.undo() is True and _names(layer) == ["K1", "Old"], iface.bar.messages[-2:]
+    _deleted(layer, "Old")
+    _saved(layer)
+    assert undo.redo() is True and undo.redo() is True, iface.bar.messages[-2:]
+    assert _names(layer) == ["A", "B", "K1"]
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1"], said
+    assert said == [(True, ["Undone: Added B (Lines)"]), (True, ["Undone: Added A (Lines)"])], said
+
+
+@pytest.mark.parametrize("storage", ["ESRI Shapefile", "GPKG", "memory"])
+@pytest.mark.parametrize("left", ["put back by FiberQ Redo", "added by a tool"])
+def test_fiberq_undo_refuses_a_feature_left_in_the_users_session_once_the_user_saved_it_with_no_id_column(
+        project, tmp_path, lay, storage, left):
+    """A layer with no FiberQ ID column holds Old. A is left in the user's edit session: FiberQ Redo put it back
+    there after FiberQ Undo removed it, or a tool added it there, as Lay cable does, and FiberQ Undo recorded its
+    temporary fid. The user saves, which gives A a fid of the file. FiberQ Undo removes nothing and says that a save
+    can give the layer's features new numbers. It found no feature at the temporary fid, and said nothing."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, storage)
+    if left == "put back by FiberQ Redo":
+        _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+        assert undo.undo() is True, "premise: FiberQ Undo removed A"
+        assert layer.startEditing()
+        assert undo.redo() is True, iface.bar.messages[-1:]
+    else:
+        assert layer.startEditing()
+        added = QgsFeature(layer.fields())
+        added.setGeometry(QgsGeometry.fromWkt(_shape("LineString", 0.0)))
+        added["naziv"] = "A"
+        assert layer.addFeature(added)
+        undo.record_add(layer, added)
+    assert undo._undo_stack[-1].feature_id < 0, "premise: FiberQ Undo names A by its temporary fid"
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "Old"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("storage", ["GPKG", "memory"])
+def test_fiberq_undo_of_a_line_the_user_deleted_on_a_layer_with_no_id_column_removes_nothing_and_says_so(
+        project, tmp_path, lay, storage, saved):
+    """A placement tool adds A to a layer with no FiberQ ID column whose saves keep every fid, and the user deletes
+    A, and saves or not. FiberQ Undo removes nothing and says that it cannot tell which feature it recorded, as it
+    does where a FiberQ ID was recorded; while the delete is unsaved it keeps the operation, and once QGIS's Undo
+    brought A back, FiberQ Undo removes it. Unsaved, FiberQ Undo said that A could not be saved and to clear whatever
+    holds the file; saved, it said nothing."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, storage)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "A")
+    if saved:
+        _saved(layer)
+    before = len(iface.bar.messages)
+    assert undo.undo() is False and _names(layer) == ["Old"]
+    assert iface.bar.messages[before:] == [_GONE], iface.bar.messages[before:]
+    assert len(undo._undo_stack) == (0 if saved else 1)
+    if not saved:
+        layer.undoStack().undo()
+        assert _names(layer) == ["A", "Old"], "premise: QGIS's Undo brought A back"
+        assert undo.undo() is True, iface.bar.messages[-1:]
+        _saved(layer)
+        assert _names(layer) == ["Old"]
+
+
+def test_fiberq_undo_removes_the_line_a_placement_tool_saved_inside_a_flatgeobuf_files_extent(project, tmp_path, lay):
+    """A placement tool adds A between Old and K1 of a FlatGeobuf file with no FiberQ ID column. The save writes the
+    file again in the order of its spatial index, and the fid the commit listed for A is Old's after it. FiberQ Undo
+    removes A, and Old and K1 stay. It removed Old, and A stayed."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "FlatGeobuf", saved=(("Old", 50.0), ("K1", 60.0)))
+    _placed_as(layer, undo, "A", _shape("LineString", 55.0, 1.0))
+    assert undo.undo() is True, iface.bar.messages[-1:]
+    assert _names(layer) == ["K1", "Old"]
+
+
+def test_fiberq_undo_of_two_lines_placed_inside_a_flatgeobuf_files_extent_removes_the_second_and_refuses_the_first(
+        project, tmp_path, lay):
+    """A placement tool adds A, then B, between the saved lines of a FlatGeobuf file with no FiberQ ID column. B's
+    save writes the file again, so FiberQ Undo removes B, then removes nothing for A and says so; Old and K1 stay.
+    It removed Old, then K1, and A and B stayed."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "FlatGeobuf", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    _placed_as(layer, undo, "A", _shape("LineString", 55.0, 1.0))
+    _placed_as(layer, undo, "B", _shape("LineString", 65.0, 1.0))
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "Old"], said
+    assert [answer for answer, _messages in said] == [True, False] and said[1][1] == [_RENUMBERED], said
+
+
+#: The files and the edits after which the next test's line keeps its fid: a save that adds or deletes features
+#: writes a FlatGeobuf file again (the test after it).
+_KEEPS_FID = [(driver, after) for driver in ["GeoJSON", "CSV", "FlatGeobuf"] + KEEPING
+              for after in ("nothing", "an attribute edit", "a later line deleted")
+              if (driver, after) != ("FlatGeobuf", "a later line deleted")]
+
+
+@pytest.mark.parametrize("driver, after", _KEEPS_FID)
+def test_fiberq_undo_removes_the_line_a_placement_tool_saved_while_later_saves_keep_its_fid(
+        project, tmp_path, lay, driver, after):
+    """A placement tool adds A to a file with no FiberQ ID column holding Old. Then nothing happens, the user changes
+    an attribute of A and saves, or adds U with QGIS, saves, deletes U and saves; a GeoPackage, an SQLite file and a
+    MapInfo file keep every fid, a GeoJSON or CSV file the fids before the first deleted feature. FiberQ Undo removes
+    A and nothing else, as FiberQ 1.7.0 did. A FlatGeobuf file keeps its fids at a save of an attribute only."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    if after == "an attribute edit":
+        a = _fid_named(layer, "A")
+        tip = layer.fields().indexOf("tip")
+        _user_edit(layer, "Attribute changed", lambda: layer.changeAttributeValue(a, tip, "edited"))
+        _saved(layer)
+    elif after == "a later line deleted":
+        _drawn_as(layer, "U", _shape("LineString", -40.0))
+        _saved(layer)
+        _deleted(layer, "U")
+        _saved(layer)
+    said = _undone(undo, layer)
+    assert said == [(True, ["Undone: Added A (Lines)"])], said
+    assert _names(layer) == ["Old"]
+
+
+@pytest.mark.parametrize("after", ["a vertex moved", "a later line deleted"])
+def test_fiberq_undo_refuses_a_line_of_a_flatgeobuf_file_after_a_save_that_may_have_written_it_again(
+        project, tmp_path, lay, after):
+    """A placement tool adds A to a FlatGeobuf file with no FiberQ ID column holding Old; the user moves a vertex of
+    A, or adds U, saves, deletes U, and saves. Such a save can write the file again in another order, and FiberQ
+    cannot tell whether it did: FiberQ Undo removes nothing and says so. FiberQ 1.7.0 removed A, at the fid the
+    small move or the delete left it."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "FlatGeobuf")
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    if after == "a vertex moved":
+        assert layer.startEditing()
+        _move_vertex(layer, _fid_named(layer, "A"), 3.0)
+    else:
+        _drawn_as(layer, "U", _shape("LineString", -40.0))
+        _saved(layer)
+        _deleted(layer, "U")
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "Old"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+@pytest.mark.parametrize("cut_back", [True, False], ids=["the cut taken back", "the cut saved"])
+def test_fiberq_undo_of_a_cut_line_after_a_save_that_numbers_a_shapefile_again(
+        project, tmp_path, lay, cut, cut_back):
+    """C is added and recorded on a shapefile with no FiberQ ID column after C-saved, and the user adds U after it
+    and saves. Cut infrastructure cuts C, and QGIS's Undo takes the cut back, or not; the user deletes C-saved and
+    saves, which numbers C and U again. With the cut taken back FiberQ Undo removes nothing and says that a save can
+    give the layer's features new numbers; with the cut saved it says that Cut infrastructure has cut the feature in
+    two since. Both parts, C and U stay. With the cut taken back it removed U, now at C's fid."""
+    _manager, undo, iface = lay
+    cables, added = _added_with_no_id(project, tmp_path, undo)
+    line = QgsFeature(cables.fields())
+    line.setGeometry(QgsGeometry.fromWkt("LineString (0 -40, 20 -40)"))
+    line["naziv"] = "U"
+    _user_edit(cables, "Feature added", lambda: cables.addFeature(line))
+    _saved(cables)
+    assert cut(cables, added.id(), 12.0), iface.bar.messages[-1:]
+    if cut_back:
+        cables.undoStack().undo()
+    _deleted(cables, "C-saved")
+    _saved(cables)
+    kept = _names(cables)
+    assert kept == (["C-new", "U"] if cut_back else ["C-new", "C-new", "U"]), "premise: C-saved was deleted"
+    said = _undone(undo, cables)
+    assert _names(cables) == kept, said
+    says = _RENUMBERED.replace("Lines", "Kablovi_podzemni") if cut_back else _cut_says(cables)
+    assert said == [(False, [says])], said
+
+
+#: The saves of a layer FiberQ Undo follows while an operation names a feature of it by its fid alone.
+_SAVE_SIGNALS = ("committedFeaturesRemoved", "committedFeaturesAdded", "committedGeometriesChanges")
+
+
+@pytest.mark.parametrize("driver, followed", [("ESRI Shapefile", (1, 0, 0)), ("FlatGeobuf", (1, 1, 1)),
+                                              ("GPKG", (0, 0, 0))], ids=["ESRI Shapefile", "FlatGeobuf", "GPKG"])
+def test_fiberq_undo_follows_the_saves_of_a_file_it_names_a_feature_of_by_fid_until_it_is_cleared(
+        project, tmp_path, lay, driver, followed):
+    """A placement tool adds A to a file with no FiberQ ID column. FiberQ Undo follows the saves of a shapefile that
+    delete features, and every save of a FlatGeobuf file that adds or deletes features or changes a geometry, while
+    an operation on its lists names A, after FiberQ Undo of A too; a GeoPackage keeps its fids, and nothing of it is
+    followed. Once the lists are cleared, nothing is."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver)
+    before = [layer.receivers(getattr(layer, name)) for name in _SAVE_SIGNALS]
+
+    def followed_now():
+        return tuple(layer.receivers(getattr(layer, name)) - was for name, was in zip(_SAVE_SIGNALS, before))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    assert followed_now() == followed
+    assert undo.undo() is True and _names(layer) == ["Old"], iface.bar.messages[-1:]
+    assert followed_now() == followed, "FiberQ Redo of A names it"
+    undo.clear()
+    assert followed_now() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("driver", ["FlatGeobuf", "ESRI Shapefile", "GeoJSON", "GPKG", "memory"])
+def test_sorts_on_save_names_a_flatgeobuf_file_and_no_other_layer(project, tmp_path, driver):
+    """A FlatGeobuf file is written again in the order of its spatial index at a save that adds or deletes features
+    or changes a geometry; a shapefile and a GeoJSON file are numbered again only from a deleted feature on, and a
+    GeoPackage and a memory layer keep every fid."""
+    from fiberq.utils.errors import sorts_on_save
+    assert sorts_on_save(_lines(project, tmp_path, driver)) is (driver == "FlatGeobuf")
+
+
+# ---------------------------------------------------------------------------
+# a GeoJSON file whose features carry ids
+# ---------------------------------------------------------------------------
+
+def _lines_with_ids(project, tmp_path, ids, below_340=False):
+    """The layer Lines in a GeoJSON file whose lines Old, K1 and K2 carry the "id" members ``ids``, which QGIS reads
+    as their fids, with no FiberQ ID column. QGIS 3.22 cannot delete a feature it added to such a file ("OGR error
+    deleting feature"): a test on such a file is skipped below QGIS 3.40, the next version the tests run on, unless
+    it asks for those versions (``below_340``)."""
+    from qgis.core import Qgis
+    if Qgis.QGIS_VERSION_INT < 34000 and not below_340:
+        pytest.skip("QGIS 3.22 cannot delete a feature it added to a GeoJSON file whose features carry ids")
+    rows = [{"type": "Feature", "id": fid, "properties": {"naziv": name},
+             "geometry": {"type": "LineString", "coordinates": [[0, y], [10, y], [20, y]]}}
+            for fid, (name, y) in zip(ids, (("Old", 50), ("K1", 60), ("K2", 70)))]
+    path = tmp_path / "lines_ids.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": rows}))
+    layer = QgsVectorLayer(str(path), "Lines", "ogr")
+    assert layer.isValid() and layer.dataProvider().storageType() == "GeoJSON", path
+    project.addMapLayer(layer)
+    assert sorted(feature.id() for feature in layer.getFeatures()) == sorted(ids), "premise: QGIS reads the ids"
+    assert layer.fields().indexOf("fiberq_uuid") < 0, "premise: the layer has no FiberQ ID column"
+    return layer
+
+
+@pytest.mark.parametrize("ids", [(1, 2, 3), (0, 1, 2), (10, 20, 30)], ids=["1, 2 and 3", "0, 1 and 2", "10, 20 and 30"])
+def test_fiberq_undo_removes_the_line_a_placement_tool_saved_to_a_geojson_file_whose_features_carry_ids(
+        project, tmp_path, lay, ids):
+    """A placement tool adds A to a GeoJSON file whose lines Old, K1 and K2 carry "id" members. The commit lists A
+    at 3, the number of features before it, which with ids 1, 2 and 3 is K2's, and QGIS reads A at 4. FiberQ Undo
+    removes A, and Old, K1 and K2 stay. With ids 1, 2 and 3 it removed K2."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, ids)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1", "K2", "Old"], said
+    assert said == [(True, ["Undone: Added A (Lines)"])], said
+
+
+def test_fiberq_undo_refuses_a_line_of_a_geojson_file_that_qgis_reads_at_the_fid_of_another(project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose lines Old, K1 and K2 carry the ids 0, 1 and 2. QGIS 3.22 reads
+    A at 0, Old's fid, and a delete at 0 removes Old; QGIS 3.40 and later read A at 3 (above), and the test is
+    skipped there. FiberQ Undo of A removes nothing and says so, and Old stays. It said nothing."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, (0, 1, 2), below_340=True)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    fid = _fid_named(layer, "A")
+    if [feature.id() for feature in layer.getFeatures()].count(fid) == 1:
+        pytest.skip("this QGIS reads A at a fid of its own")
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "Old"], said
+    assert said == [(False, [_GONE])], said
+
+
+def test_fiberq_undo_of_two_lines_a_placement_tool_saved_to_a_geojson_file_whose_ids_the_commit_misnames(
+        project, tmp_path, lay):
+    """A placement tool adds A, then B, to a GeoJSON file whose lines Old, K1 and K2 carry the ids 1, 2 and 3. The
+    commit lists A at 3, K2's, and B at 4, A's, while QGIS reads A at 4 and B at 5. FiberQ Undo removes B; the save
+    of that removal writes the file again, after which FiberQ cannot tell where A is, so FiberQ Undo of A removes
+    nothing and says so. Old, K1 and K2 stay. It removed A for B, then K2 for A."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, (1, 2, 3))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _placed_as(layer, undo, "B", _shape("LineString", -20.0))
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "Old"], said
+    assert said == [(True, ["Undone: Added B (Lines)"]), (False, [_RENUMBERED])], said
+
+
+def test_fiberq_undo_refuses_a_line_of_a_geojson_file_whose_ids_a_later_delete_may_have_moved_it_from(
+        project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose lines Old, K1 and K2 carry the ids 10, 20 and 30, and QGIS
+    reads A at 3. The user adds U1, U2 and U3 and saves, adds U4 and saves, deletes U4 and saves: the save writes the
+    file again in the order of the fids, A and the user's lines first, and QGIS reads A at 0 and U3 at 3. FiberQ Undo
+    of A removes nothing and says so, and the user's lines stay. It removed U3."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, (10, 20, 30))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    for n in (1, 2, 3):
+        _drawn_as(layer, "U%d" % n, _shape("LineString", -10.0 * n))
+    _saved(layer)
+    _drawn_as(layer, "U4", _shape("LineString", -40.0))
+    _saved(layer)
+    _deleted(layer, "U4")
+    _saved(layer)
+    assert _fid_named(layer, "U3") == 3, "premise: the save gave U3 the fid A had"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "Old", "U1", "U2", "U3"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+def test_fiberq_undo_refuses_a_line_of_a_geojson_file_whose_ids_leave_a_gap_below_it(project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose lines Old, K1 and K2 carry the ids 0, 1 and 5, and QGIS reads
+    A at 3, after the free 2. The user adds U and W and saves, deletes K2 and saves: the save writes the file again
+    in the order of the fids, QGIS reads A at 2 and U at 3, and the fids are 0 to 4 after it as if no line had
+    moved. FiberQ Undo of A removes nothing and says so, and U stays. It removed U."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, (0, 1, 5))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    assert _fid_named(layer, "A") == 3, "premise: QGIS reads A at 3"
+    _drawn_as(layer, "U", _shape("LineString", -10.0))
+    _drawn_as(layer, "W", _shape("LineString", -20.0))
+    _saved(layer)
+    _deleted(layer, "K2")
+    _saved(layer)
+    assert _fid_named(layer, "U") == 3, "premise: the save gave U the fid A had"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "Old", "U", "W"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+@pytest.mark.parametrize("change", ["an attribute", "a vertex"])
+def test_fiberq_undo_refuses_a_line_of_a_geojson_file_whose_ids_a_later_change_may_have_moved_it_from(
+        project, tmp_path, lay, change):
+    """A placement tool adds A to a GeoJSON file whose lines Old, K1 and K2 carry the ids 10, 20 and 30, and QGIS
+    reads A at 3. The user adds U1, U2 and U3 and saves, then changes an attribute of Old, or moves a vertex of it,
+    and saves: that save too writes the file again in the order of the fids, and QGIS reads A at 0 and U3 at 3.
+    FiberQ Undo of A removes nothing and says so, and the user's lines stay. It removed U3."""
+    _manager, undo, iface = lay
+    layer = _lines_with_ids(project, tmp_path, (10, 20, 30))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    for n in (1, 2, 3):
+        _drawn_as(layer, "U%d" % n, _shape("LineString", -10.0 * n))
+    _saved(layer)
+    old = _fid_named(layer, "Old")
+    if change == "an attribute":
+        naziv = layer.fields().indexOf("naziv")
+        _user_edit(layer, "Attribute changed", lambda: layer.changeAttributeValue(old, naziv, "Old2"))
+    else:
+        shape = QgsGeometry(layer.getFeature(old).geometry())
+        assert shape.moveVertex(10.0, 55.0, 1)
+        _user_edit(layer, "Vertex moved", lambda: layer.changeGeometry(old, shape))
+    _saved(layer)
+    assert _fid_named(layer, "U3") == 3, "premise: the save gave U3 the fid A had"
+    said = _undone(undo, layer)
+    kept = "Old2" if change == "an attribute" else "Old"
+    assert _names(layer) == ["A", "K1", "K2", kept, "U1", "U2", "U3"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+def test_fiberq_undo_removes_the_line_of_a_geojson_file_after_one_save_changed_an_attribute_and_deleted_a_later_line(
+        project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose line Old carries no id, and the user adds U and saves. One
+    save changes an attribute of Old and deletes U: it numbers again only the lines after A, and FiberQ reads
+    whether the fids were 0, 1, 2 and so on before it at each of its two signals. FiberQ Undo removes A and nothing
+    else, as FiberQ 1.7.0 did."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "GeoJSON")
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _drawn_as(layer, "U", _shape("LineString", -10.0))
+    _saved(layer)
+    old, tip = _fid_named(layer, "Old"), layer.fields().indexOf("tip")
+    _user_edit(layer, "Attribute changed", lambda: layer.changeAttributeValue(old, tip, "edited"))
+    _deleted(layer, "U")
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert said == [(True, ["Undone: Added A (Lines)"])], said
+    assert _names(layer) == ["Old"]
+
+
+def test_fiberq_undo_removes_the_line_a_placement_tool_saved_to_a_geojson_file_after_two_saves_that_deleted_later_lines(
+        project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose line Old carries no id. The user adds U1 and U2 and saves,
+    deletes U2 and saves, deletes U1 and saves: each save numbers again only the lines after A. FiberQ Undo removes
+    A and nothing else, as FiberQ 1.7.0 did."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "GeoJSON")
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _drawn_as(layer, "U1", _shape("LineString", -10.0))
+    _drawn_as(layer, "U2", _shape("LineString", -20.0))
+    _saved(layer)
+    for name in ("U2", "U1"):
+        _deleted(layer, name)
+        _saved(layer)
+    said = _undone(undo, layer)
+    assert said == [(True, ["Undone: Added A (Lines)"])], said
+    assert _names(layer) == ["Old"]
+
+
+def test_fiberq_undo_refuses_a_line_of_a_geojson_file_once_a_save_stopped_after_its_deletes(project, tmp_path, lay):
+    """A placement tool adds A to a GeoJSON file whose line Old carries no id, and the user adds U1 and U2 and saves.
+    A save deletes U2 and stops before its end (here QGIS's signal of the deletes alone), so FiberQ does not read the
+    fids the file has after it. The user deletes U1 and saves. FiberQ Undo of A removes nothing and says so: it
+    cannot tell which fids the file had before that save."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "GeoJSON")
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _drawn_as(layer, "U1", _shape("LineString", -10.0))
+    _drawn_as(layer, "U2", _shape("LineString", -20.0))
+    _saved(layer)
+    layer.committedFeaturesRemoved.emit(layer.id(), [_fid_named(layer, "U2")])
+    _deleted(layer, "U1")
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "Old", "U2"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+def test_fiberq_undo_removes_two_touching_lines_a_placement_tool_saved_together_to_a_geojson_file(
+        project, tmp_path, lay):
+    """A placement tool adds A and B, which starts where A ends, to a GeoJSON file in one save, and FiberQ Undo
+    records each. Each takes the fid the commit listed for it, since the line read back there is that line: FiberQ
+    Undo removes B, then A. Looked up by its shape, A would be B, the newest line within 1 mm of it."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "GeoJSON")
+    a, b = QgsFeature(layer.fields()), QgsFeature(layer.fields())
+    a.setGeometry(QgsGeometry.fromWkt(_shape("LineString", 0.0)))
+    a["naziv"] = "A"
+    b.setGeometry(QgsGeometry.fromWkt("LineString (20 0, 30 -10)"))
+    b["naziv"] = "B"
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [a, b], errors), errors.message()
+    undo.record_add(layer, a)
+    undo.record_add(layer, b)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["Old"], said
+    assert said == [(True, ["Undone: Added B (Lines)"]), (True, ["Undone: Added A (Lines)"])], said
+
+
+@pytest.mark.parametrize("driver", ["GeoJSON", "ESRI Shapefile", "CSV", "GPKG", "memory"])
+def test_keeps_file_ids_names_a_geojson_file_and_no_other_layer(project, tmp_path, driver):
+    """The features of a GeoJSON file can carry "id" members, which QGIS reads as their fids; a shapefile, a CSV file,
+    a GeoPackage and a memory layer number their features themselves."""
+    from fiberq.utils.errors import keeps_file_ids
+    assert keeps_file_ids(_lines(project, tmp_path, driver)) is (driver == "GeoJSON")
+
+
+# ---------------------------------------------------------------------------
+# a shapefile saved with Save Layer Edits, which keeps the layer in edit mode
+# ---------------------------------------------------------------------------
+
+def _kept_editing(layer):
+    """The user saves the layer's edits with Save Layer Edits, which keeps the layer in edit mode."""
+    assert layer.commitChanges(False), layer.commitErrors()
+    assert layer.isEditable(), "premise: the layer is still in edit mode"
+
+
+@pytest.mark.parametrize("variant", ["LineString", "Point", "subset filter"])
+def test_fiberq_undo_removes_a_line_placed_on_a_shapefile_after_a_save_that_kept_editing_and_keeps_the_users_line(
+        project, tmp_path, lay, variant):
+    """The user deletes Old, the first of Old and K1 saved in a shapefile with no FiberQ ID column, and saves with
+    Save Layer Edits, which keeps the layer in edit mode and, on QGIS 3.40 and 4.4, Old's record in the file. A
+    placement tool adds B, lines or points, also on a layer with a filter, and its save, which ends the edit
+    session, lists B at the fid after Old's record before QGIS packs the file. The user then adds U and saves: U
+    takes that fid. FiberQ Undo removes B, and U stays. It recorded B at the fid listed, and removed U."""
+    _manager, undo, iface = lay
+    geometry = "Point" if variant == "Point" else "LineString"
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry, saved=(("Old", 50.0), ("K1", 60.0)))
+    if variant == "subset filter":
+        assert layer.setSubsetString('"naziv" IS NOT NULL')
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    _placed_as(layer, undo, "B", _shape(geometry, -20.0))
+    assert not layer.isEditable(), "premise: the placement's save ended the edit session"
+    _drawn_as(layer, "U", _shape(geometry, -40.0))
+    _saved(layer)
+    assert _names(layer) == ["B", "K1", "U"], "premise: Old's delete was saved"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1", "U"], said
+    assert [answer for answer, _messages in said] == [True], said
+
+
+@pytest.mark.parametrize("geometry", ["LineString", "Point"])
+def test_fiberq_undo_after_a_save_that_kept_editing_removes_the_later_placement_and_refuses_the_earlier(
+        project, tmp_path, lay, geometry):
+    """A placement tool adds A to a shapefile holding Old and K1; the user deletes Old and saves with Save Layer
+    Edits; the tool adds B, whose save ends the edit session, and QGIS packs the file, which gives A and B other
+    fids; the user adds U and saves. FiberQ Undo removes B, then refuses A and says why, and U stays. It removed U
+    for B."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry, saved=(("Old", 50.0), ("K1", 60.0)))
+    _placed_as(layer, undo, "A", _shape(geometry, 0.0))
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    _placed_as(layer, undo, "B", _shape(geometry, -20.0))
+    _drawn_as(layer, "U", _shape(geometry, -40.0))
+    _saved(layer)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "U"], said
+    assert [answer for answer, _messages in said] == [True, False] and said[1][1] == [_RENUMBERED], said
+
+
+def test_fiberq_undo_removes_two_lines_placed_in_one_save_on_a_shapefile_after_a_save_that_kept_editing(
+        project, tmp_path, lay):
+    """The user deletes Old, the first of Old and K1 saved in a shapefile, and saves with Save Layer Edits; a
+    placement tool adds B1 and B2 in one save, which ends the edit session, and QGIS packs the file after the commit
+    listed them: B2 is then at B1's listed fid. FiberQ Undo removes B2, then B1. It refused B2, whose listed fid no
+    feature had, and removed B2 for B1."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0)))
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    placed = []
+    for name, y in (("B1", -20.0), ("B2", -30.0)):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromWkt(_shape("LineString", y)))
+        feature["naziv"] = name
+        placed.append(feature)
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, placed, errors), errors.message()
+    for feature in placed:
+        undo.record_add(layer, feature)
+    said = _undone(undo, layer)
+    assert _names(layer) == ["K1"], said
+    assert said == [(True, ["Undone: Added B2 (Lines)"]), (True, ["Undone: Added B1 (Lines)"])], said
+
+
+@pytest.mark.parametrize("geometry", ["LineStringZ", "PointZ"])
+def test_a_feature_a_placement_saves_with_the_users_session_on_a_shapefile_with_z_values_takes_its_saved_fid(
+        project, tmp_path, geometry):
+    """A placement tool saves its add, in 2D, with the edit session the user has open on a shapefile with z values,
+    which stores it with z 0, and no save waits to be packed: the add carries the fid it was saved under, as on a
+    2D shapefile."""
+    from qgis.core import QgsWkbTypes
+    layer = _lines(project, tmp_path, "ESRI Shapefile", geometry)
+    assert QgsWkbTypes.hasZ(layer.wkbType()), "premise: the shapefile has z values"
+    assert layer.startEditing()
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(_shape(geometry, 0.0)))
+    feature["naziv"] = "A"
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [feature], errors), errors.message()
+    assert feature.id() == _fid_named(layer, "A") == 1
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_a_placement_reads_its_add_back_from_a_shapefile_only_when_it_saves_the_session_the_user_had_open(
+        project, tmp_path, monkeypatch, editing):
+    """A session a placement opens itself on a shapefile held no earlier save, so nothing waits to be packed, and
+    its save reads nothing back; saving the edit session the user has open, it reads its add back once. The add
+    carries the fid it was saved under either way."""
+    import fiberq.utils.errors as errors_module
+    reads = []
+    read_back = errors_module._read_back
+    monkeypatch.setattr(errors_module, "_read_back", lambda *args: reads.append(args) or read_back(*args))
+    layer = _lines(project, tmp_path, "ESRI Shapefile")
+    if editing:
+        assert layer.startEditing()
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(_shape("LineString", 0.0)))
+    feature["naziv"] = "A"
+    errors = OperationErrors("test", None)
+    assert add_and_save(layer, [feature], errors), errors.message()
+    assert len(reads) == (1 if editing else 0), reads
+    assert feature.id() == _fid_named(layer, "A") == 1
+
+
+def _dbf_records(layer, dbf=None):
+    """How many records the DBF of ``layer``'s shapefile, or the DBF file ``dbf``, holds, the deleted ones a save
+    left there included, as its header says: read from the file, not through QGIS."""
+    if dbf is None:
+        path = layer.dataProvider().dataSourceUri().split("|")[0]
+        dbf = path[:-4] + ".dbf"
+    with open(dbf, "rb") as handle:
+        return struct.unpack("<I", handle.read(8)[4:8])[0]
+
+
+@pytest.mark.parametrize("geometry, mode, then", [
+    ("LineString", "disabled", "nothing"), ("Point", "disabled", "nothing"),
+    ("LineString", "disabled", "U added"), ("Point", "disabled", "U added"),
+    ("LineString", "disabled", "K1 deleted"),
+    ("LineString", "buffered", "nothing"), ("LineString", "buffered", "U added")])
+def test_fiberq_undo_removes_its_line_after_the_user_saved_a_delete_with_save_layer_edits_on_a_shapefile(
+        project, tmp_path, lay, geometry, mode, then):
+    """A placement tool adds A to a shapefile holding Old, K1 and K2; the user deletes Old and saves with Save Layer
+    Edits, which keeps the layer in edit mode, and then nothing, or adds U, or deletes K1, again with Save Layer
+    Edits; lines and points, also in a buffered transaction group. While the file still holds Old's record, as QGIS
+    3.40 and 4.4 leave it until editing stops, A keeps its fid, and FiberQ Undo removes A. Where QGIS packed the
+    file at Save Layer Edits, as QGIS 3.22 does, A has another fid, and FiberQ Undo refuses it and says why. It
+    refused A in both."""
+    _manager, undo, iface = lay
+    with _transaction_mode(project, mode):
+        layer = _lines(project, tmp_path, "ESRI Shapefile", geometry, saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+        _placed_as(layer, undo, "A", _shape(geometry, 0.0))
+        _deleted(layer, "Old")
+        _kept_editing(layer)
+        if then == "U added":
+            _drawn_as(layer, "U", _shape(geometry, -40.0))
+            _kept_editing(layer)
+        elif then == "K1 deleted":
+            _deleted(layer, "K1")
+            _kept_editing(layer)
+        kept = sorted(_names(layer))
+        held = _dbf_records(layer) > len(kept)
+        said = _undone(undo, layer)
+        if held:
+            assert said == [(True, ["Undone: Added A (Lines)"])], said
+            kept.remove("A")
+        else:
+            assert said == [(False, [_RENUMBERED])], said
+        assert _names(layer) == kept, said
+
+
+def _failed_save(layer, wkt, signals=True):
+    """The user adds a feature of the shape ``wkt``, which ``layer`` cannot store, and saves: the save fails and
+    leaves the layer in edit mode, and the user deletes that feature again. With ``signals`` False the data provider
+    says nothing during the save."""
+    bad = QgsFeature(layer.fields())
+    bad.setGeometry(QgsGeometry.fromWkt(wkt))
+    bad["naziv"] = "Bad"
+    layer.addFeature(bad)
+    provider = layer.dataProvider()
+    provider.blockSignals(not signals)
+    try:
+        assert not layer.commitChanges() and layer.isEditable(), "premise: the save failed"
+    finally:
+        provider.blockSignals(False)
+    _deleted(layer, "Bad")
+
+
+@pytest.mark.parametrize("then", ["a save that stops editing", "Rollback Edits", "a save that fails",
+                                  "a save that fails, with no signal"])
+def test_fiberq_undo_refuses_its_line_once_qgis_packed_a_shapefile_after_save_layer_edits_and_keeps_the_users_line(
+        project, tmp_path, lay, then):
+    """A placement tool adds A to a shapefile holding Old, K1 and K2; the user adds U and saves, deletes Old and
+    saves with Save Layer Edits, and then saves again, which stops editing, or rolls the session back, or saves and
+    the save fails, which leaves the layer in edit mode: QGIS packs the file each time, and U takes A's fid. From
+    that pack on FiberQ Undo's operation names nothing, and FiberQ Undo refuses A, says why, and U stays; with the
+    layer in edit mode the step stays for a press after the save, as every refused step does. A pack the data
+    provider does not signal is seen when FiberQ Undo is pressed."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    a = _fid_named(layer, "A")
+    _drawn_as(layer, "U", _shape("LineString", -40.0))
+    _saved(layer)
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    if then == "a save that stops editing":
+        _saved(layer)
+    elif then == "Rollback Edits":
+        assert layer.rollBack()
+    else:
+        _failed_save(layer, "Point (5 5)", signals=then == "a save that fails")
+    assert _fid_named(layer, "U") == a, "premise: the pack gave U A's fid"
+    if then != "a save that fails, with no signal":
+        assert undo._undo_stack[-1].renumbered, "FiberQ Undo's operation still names A's fid after the pack"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "U"], said
+    assert said == [(False, [_RENUMBERED])] * (2 if then.startswith("a save that fails") else 1), said
+
+
+def test_fiberq_undo_refuses_both_lines_once_qgis_packed_a_shapefile_after_two_saves_with_save_layer_edits(
+        project, tmp_path, lay):
+    """A placement tool adds A to a shapefile holding K0; the user adds K2 and saves, and a placement tool adds B.
+    The user deletes K0 and saves with Save Layer Edits, deletes K2 and saves with Save Layer Edits again, and then
+    saves, which stops editing: QGIS packs the file, and B takes A's fid. FiberQ Undo refuses B and A, says why for
+    each, and removes nothing."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("K0", 50.0),))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    a = _fid_named(layer, "A")
+    _drawn_as(layer, "K2", _shape("LineString", 60.0))
+    _saved(layer)
+    _placed_as(layer, undo, "B", _shape("LineString", 10.0))
+    _deleted(layer, "K0")
+    _kept_editing(layer)
+    _deleted(layer, "K2")
+    _kept_editing(layer)
+    _saved(layer)
+    assert _fid_named(layer, "B") == a, "premise: the pack gave B A's fid"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "B"], said
+    assert said == [(False, [_RENUMBERED])] * 2, said
+
+
+#: A filter that every named feature passes: the data provider then counts the features that pass it alone.
+_FILTER = '"naziv" IS NOT NULL'
+
+
+@pytest.mark.parametrize("then", ["nothing", "U added"])
+def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_with_a_filter(project, tmp_path, lay, then):
+    """A placement tool adds A to a shapefile layer with a filter, holding Old, K1 and K2; the user deletes Old and
+    saves with Save Layer Edits, and then nothing, or adds U and saves so again. While the file still holds Old's
+    record, A keeps its fid, and FiberQ Undo removes A; where QGIS packed the file at Save Layer Edits, it refuses A
+    and says why. It refused A in both, as the data provider, which counts the features that pass the filter only,
+    did not count Old's record."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    assert layer.setSubsetString(_FILTER)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    if then == "U added":
+        _drawn_as(layer, "U", _shape("LineString", -40.0))
+        _kept_editing(layer)
+    kept = sorted(_names(layer))
+    held = _dbf_records(layer) > len(kept)
+    said = _undone(undo, layer)
+    if held:
+        assert said == [(True, ["Undone: Added A (Lines)"])], said
+        kept.remove("A")
+    else:
+        assert said == [(False, [_RENUMBERED])], said
+    assert _names(layer) == kept, said
+
+
+@pytest.mark.parametrize("then", ["a save that stops editing", "Rollback Edits", "a save that fails"])
+def test_fiberq_undo_refuses_its_line_once_qgis_packed_a_shapefile_with_a_filter_and_keeps_the_users_line(
+        project, tmp_path, lay, then):
+    """As above on a shapefile layer with a filter, whose data provider says nothing when QGIS packs the file: the
+    user adds U and saves, deletes Old and saves with Save Layer Edits, and then saves again, which stops editing,
+    or rolls the session back, or saves and the save fails, which leaves the layer in edit mode. QGIS packs the
+    file each time, and U takes A's fid; FiberQ Undo refuses A, says why, and U stays. editingStopped tells FiberQ
+    Undo of the first two packs; the third, which no signal tells, it sees when it is pressed."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    assert layer.setSubsetString(_FILTER)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    a = _fid_named(layer, "A")
+    _drawn_as(layer, "U", _shape("LineString", -40.0))
+    _saved(layer)
+    _deleted(layer, "Old")
+    _kept_editing(layer)
+    if then == "a save that stops editing":
+        _saved(layer)
+    elif then == "Rollback Edits":
+        assert layer.rollBack()
+    else:
+        _failed_save(layer, "Point (5 5)")
+    assert _fid_named(layer, "U") == a, "premise: the pack gave U A's fid"
+    said = _undone(undo, layer)
+    assert _names(layer) == ["A", "K1", "K2", "U"], said
+    assert said == [(False, [_RENUMBERED])] * (2 if then == "a save that fails" else 1), said
+
+
+def _through_folder(project, tmp_path, layer):
+    """``layer``'s shapefile opened again through its folder, as '<folder>|layername=lines', in its place."""
+    project.removeMapLayer(layer.id())
+    folder = QgsVectorLayer("%s|layername=lines" % tmp_path, "Lines", "ogr")
+    assert folder.isValid() and folder.dataProvider().storageType() == "ESRI Shapefile", "premise: the folder opens"
+    project.addMapLayer(folder)
+    return folder
+
+
+def _by_index(project, tmp_path, layer, how):
+    """``layer``'s shapefile lines.shp opened again through its folder with no layer name, in its place: the folder
+    alone, which opens its layer of index 0 ("the folder alone"), or '<folder>|layerid=0' ("its folder by index");
+    or, once two copies of the file are written beside it, '<folder>|layerid=2', whichever of the three files has
+    that index ("a folder of three by index"); or, once the file is renamed so that its name holds the separator of
+    the fields of the folder's list of layers, 'li!!::!!nes', with a DBF file named as the part before it, 'li.dbf',
+    written beside it, '<folder>|layerid=N' of the renamed file ("a name holding the separator"), also where that
+    DBF file marks its record 1 deleted ("a name holding the separator, beside a deleted record"). The layer, and the
+    DBF file of that index, as the folder opened alone lists its layers."""
+    import shutil
+    from qgis.core import QgsDataProvider
+    project.removeMapLayer(layer.id())
+    index = 0
+    if how == "a folder of three by index":
+        for copy in ("lines_b", "lines_c"):
+            for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+                if (tmp_path / ("lines" + suffix)).exists():
+                    shutil.copy(str(tmp_path / ("lines" + suffix)), str(tmp_path / (copy + suffix)))
+        index = 2
+    separator = QgsDataProvider.sublayerSeparator()
+    if how.startswith("a name holding the separator"):
+        odd = "li" + separator + "nes"
+        for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+            if (tmp_path / ("lines" + suffix)).exists():
+                shutil.move(str(tmp_path / ("lines" + suffix)), str(tmp_path / (odd + suffix)))
+        # a table named as the part of that name before the separator, whose records are all features', or whose
+        # record 1 is marked deleted
+        shutil.copy(str(tmp_path / (odd + ".dbf")), str(tmp_path / "li.dbf"))
+        if how.endswith("a deleted record"):
+            with open(str(tmp_path / "li.dbf"), "r+b") as table:
+                _records, start, size = struct.unpack("<IHH", table.read(12)[4:12])
+                table.seek(start + size)
+                table.write(b"*")
+    listing = QgsVectorLayer(str(tmp_path), "all", "ogr")
+    names = {}
+    for entry in listing.dataProvider().subLayers():
+        fields = entry.split(separator)
+        names[fields[0]] = separator.join(fields[1:-4])
+    if how.startswith("a name holding the separator"):
+        index = int([number for number, name in names.items() if name == odd][0])
+    source = str(tmp_path) if how == "the folder alone" else "%s|layerid=%d" % (tmp_path, index)
+    opened = QgsVectorLayer(source, "Lines", "ogr")
+    assert opened.isValid() and opened.dataProvider().storageType() == "ESRI Shapefile", "premise: the folder opens"
+    project.addMapLayer(opened)
+    return opened, str(tmp_path / (names[str(index)] + ".dbf"))
+
+
+class _CountedReads:
+    """A file opened by the code under test, which notes the length of each of its reads in ``reads``."""
+
+    def __init__(self, handle, reads):
+        self.handle, self.reads = handle, reads
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.handle.close()
+
+    def read(self, size=-1):
+        data = self.handle.read(size)
+        self.reads.append(len(data))
+        return data
+
+    def seek(self, *args):
+        return self.handle.seek(*args)
+
+
+@pytest.mark.parametrize("opened", ["its .shp file", "its folder", "a filter", "the folder alone",
+                                    "its folder by index", "a folder of three by index",
+                                    pytest.param("a name holding the separator", marks=pytest.mark.skipif(
+                                        os.name == "nt", reason="no such file name on Windows"))])
+def test_pack_pending_reads_the_deletion_mark_of_the_lowest_deleted_record_of_a_shapefile_alone(
+        project, tmp_path, monkeypatch, opened):
+    """New API: pack_pending(layer, low). The user deletes K1, the second of Old, K1 and K2 saved in a shapefile
+    opened through its .shp file, through its folder, or with a filter, and saves with Save Layer Edits. While the
+    file's DBF still marks K1's record deleted, as QGIS 3.40 and 4.4 leave it until editing stops, a pack waits for
+    the lowest fid deleted, 1, read from the DBF's header and that record's first byte alone, with no feature read;
+    record 0, Old's, is a feature's. Once the save that stops editing packs the file, K2's record is at fid 1, and
+    nothing waits. QGIS 3.22 packs the file at Save Layer Edits. So too through the folder with no layer name: the
+    folder alone, which opens its layer of index 0, and the folder by the layer's index, also the layer of index 2
+    of a folder holding two copies of the file (_by_index), where the data provider's list of layers gives the
+    name of the layer of that index; before, pack_pending found no DBF there and read the data provider. So too for
+    a file whose name holds the separator of that list's fields, beside a DBF file named as the part of the name
+    before it, whose records are all features': the name is every field of the entry between its index and its
+    last four, where pack_pending took the field after the index alone and read that other file."""
+    import fiberq.utils.errors as errors_module
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    dbf = str(tmp_path / "lines.dbf")
+    if opened == "its folder":
+        layer = _through_folder(project, tmp_path, layer)
+    elif opened == "a filter":
+        assert layer.setSubsetString(_FILTER)
+    elif opened != "its .shp file":
+        layer, dbf = _by_index(project, tmp_path, layer, opened)
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    reads = []
+    monkeypatch.setattr(errors_module, "open", lambda *args: _CountedReads(open(*args), reads), raising=False)
+    if _dbf_records(layer, dbf) == 3:
+        assert errors_module.pack_pending(layer, 1) is True
+        assert reads == [12, 1], reads
+        assert errors_module.pack_pending(layer, 0) is False
+    _saved(layer)
+    assert _dbf_records(layer, dbf) == 2, "premise: QGIS packed the file"
+    assert errors_module.pack_pending(layer, 1) is False
+    assert errors_module.pack_pending(layer, 2) is False
+
+
+def test_pack_pending_reads_the_data_provider_where_it_finds_no_dbf_file_to_read(project, tmp_path, monkeypatch):
+    """New API: pack_pending(layer, low). Where pack_pending finds no DBF file for a shapefile, a zipped one say, the
+    data provider says whether a pack waits, as it counts more features than it reads while the file still holds the
+    record of a feature a save deleted: it waits after the user deleted K1 and saved with Save Layer Edits, where
+    QGIS 3.40 and 4.4 leave K1's record in the file until editing stops, and no longer once the file is packed."""
+    import fiberq.utils.errors as errors_module
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    monkeypatch.setattr(errors_module, "_dbf_file", lambda *_args: None)
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    assert errors_module.pack_pending(layer, 1) is (_dbf_records(layer) == 3)
+    _saved(layer)
+    assert errors_module.pack_pending(layer, 1) is False
+
+
+def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_opened_through_its_folder(
+        project, tmp_path, lay):
+    """A placement tool adds A to a shapefile opened through its folder, holding Old, K1 and K2; the user deletes K1
+    and saves with Save Layer Edits. While the file still holds K1's record, as QGIS 3.40 and 4.4 leave it until
+    editing stops, A keeps its fid, and FiberQ Undo removes A; where QGIS packed the file at Save Layer Edits, as
+    QGIS 3.22 does, it refuses A and says why."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    layer = _through_folder(project, tmp_path, layer)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    kept = sorted(_names(layer))
+    held = _dbf_records(layer, str(tmp_path / "lines.dbf")) > len(kept)
+    said = _undone(undo, layer)
+    if held:
+        assert said == [(True, ["Undone: Added A (Lines)"])], said
+        kept.remove("A")
+    else:
+        assert said == [(False, [_RENUMBERED])], said
+    assert _names(layer) == kept, said
+
+
+@pytest.fixture
+def pack_warnings():
+    """The warnings logged as FiberQ reads whether a shapefile waits for its pack, read off the logger of
+    fiberq.utils.errors: FiberQ's loggers do not propagate, so caplog never sees them."""
+    import logging
+
+    from fiberq.utils import errors
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    handler = Lines(logging.WARNING)
+    errors.logger.addHandler(handler)
+    yield lines
+    errors.logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("filtered", [False, True], ids=["no filter", "a filter"])
+@pytest.mark.parametrize("opened", ["the folder alone", "its folder by index", "a folder of three by index",
+                                    pytest.param("a name holding the separator", marks=pytest.mark.skipif(
+                                        os.name == "nt", reason="no such file name on Windows")),
+                                    pytest.param("a name holding the separator, beside a deleted record",
+                                                 marks=pytest.mark.skipif(
+                                                     os.name == "nt", reason="no such file name on Windows"))])
+def test_fiberq_undo_removes_its_line_after_save_layer_edits_on_a_shapefile_opened_through_its_folder_by_index(
+        project, tmp_path, lay, pack_warnings, undo_warnings, opened, filtered):
+    """As above, on the shapefile opened through its folder with no layer name: the folder alone, which opens its
+    layer of index 0, or the folder by the layer's index, also the layer of index 2 of a folder holding two copies
+    of the file (_by_index); with a filter on the layer or none. While the file still holds K1's record, FiberQ Undo
+    removes A, and nothing is logged; where QGIS packed the file at Save Layer Edits, as QGIS 3.22 does, it refuses
+    A and says why. Before, FiberQ found no DBF file for such a source: it read the whole file at each save and
+    FiberQ Undo while the pack waited, and with a filter it took the file for packed, so that FiberQ Undo refused A,
+    and logged that it found no DBF file beside the folder. So too for a file whose name holds the separator of the
+    fields of the folder's list of layers, beside a DBF file named as the part of the name before it, whose records
+    are all features', or whose record 1 is marked deleted (_by_index). pack_pending read that other file: where
+    its records are all features', FiberQ Undo refused A while the file still held K1's record, and where it marks
+    record 1 deleted and QGIS packed the file at Save Layer Edits, pack_pending took the file for one still waiting
+    for its pack."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", saved=(("Old", 50.0), ("K1", 60.0), ("K2", 70.0)))
+    layer, dbf = _by_index(project, tmp_path, layer, opened)
+    if filtered:
+        assert layer.setSubsetString(_FILTER)
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    _deleted(layer, "K1")
+    _kept_editing(layer)
+    kept = sorted(_names(layer))
+    held = _dbf_records(layer, dbf) > len(kept)
+    said = _undone(undo, layer)
+    if held:
+        assert said == [(True, ["Undone: Added A (Lines)"])], said
+        kept.remove("A")
+    else:
+        assert said == [(False, [_RENUMBERED])], said
+    assert _names(layer) == kept, said
+    assert pack_warnings == [] and undo_warnings == [], (pack_warnings, undo_warnings)
+
+
+def _change_type(layer, fid, target, monkeypatch, undo):
+    """Change element type moves the feature ``fid`` of ``layer`` to ``target``: FiberQPlugin._change_element_type
+    itself, with only the target layer's lookup replaced, telling ``undo`` where the feature went."""
+    import fiberq.main_plugin as mp
+    plugin = mp.FiberQPlugin.__new__(mp.FiberQPlugin)
+    plugin.iface = undo.iface
+    plugin.undo_manager = undo
+    monkeypatch.setattr(mp, "_ensure_element_layer_with_style", lambda _plugin, _name: target)
+    mp.FiberQPlugin._change_element_type(plugin, layer, fid, target.name())
+
+
+def _tb(project):
+    """The element layer TB, in memory."""
+    target = QgsVectorLayer("Point?crs=EPSG:3857&field=naziv:string(20)&field=tip:string(20)", "TB", "memory")
+    project.addMapLayer(target)
+    return target
+
+
+@pytest.mark.parametrize("then", ["a save that fails", "a save that fails, with no signal", "kept editing"])
+def test_fiberq_undo_keeps_the_users_point_change_element_type_moved_after_save_layer_edits_on_a_shapefile(
+        project, tmp_path, lay, monkeypatch, then):
+    """A placement tool adds E to a point shapefile holding O-1 and O-2; the user adds U and saves, deletes O-1 and
+    saves with Save Layer Edits, and then saves and the save fails, which packs the file and leaves the layer in edit
+    mode, also with no signal from the data provider, or keeps editing (QGIS 3.22 packed the file at Save Layer
+    Edits); U then has E's fid. Change element type moves U to TB, and the user saves. FiberQ Undo refuses E, which
+    the pack gave another fid, says why, and U stays in TB."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, "ESRI Shapefile", "Point", saved=(("O-1", 50.0), ("O-2", 60.0)))
+    target = _tb(project)
+    _placed_as(layer, undo, "E", _shape("Point", 0.0))
+    _drawn_as(layer, "U", _shape("Point", -40.0))
+    _saved(layer)
+    _deleted(layer, "O-1")
+    _kept_editing(layer)
+    if then != "kept editing":
+        _failed_save(layer, "LineString (0 0, 1 1)", signals=then == "a save that fails")
+    _change_type(layer, _fid_named(layer, "U"), target, monkeypatch, undo)
+    _saved(layer)
+    assert _names(target) == ["U"], "premise: Change element type moved U to TB"
+    said = _undone(undo, layer)
+    assert _names(target) == ["U"] and _names(layer) == ["E", "O-2"], said
+    assert said == [(False, [_RENUMBERED])], said
+
+
+def _pack_receivers(layer):
+    """How many slots ``layer``'s editingStopped and afterCommitChanges, and its data provider's dataChanged, have:
+    what FiberQ Undo connects to follow the pack of a shapefile."""
+    provider = layer.dataProvider()
+    return (layer.receivers(layer.editingStopped), layer.receivers(layer.afterCommitChanges),
+            provider.receivers(provider.dataChanged))
+
+
+@pytest.mark.parametrize("driver, followed", [("ESRI Shapefile", (1, 1, 1)), ("CSV", (0, 0, 0)), ("GPKG", (0, 0, 0))],
+                         ids=["ESRI Shapefile", "CSV", "GPKG"])
+def test_fiberq_undo_follows_the_pack_of_a_shapefile_it_names_a_feature_of_by_fid_until_it_is_cleared(
+        project, tmp_path, lay, driver, followed):
+    """A placement tool adds A to a file with no FiberQ ID column. FiberQ Undo follows when QGIS packs a shapefile
+    while an operation on its lists names A; a CSV file and a GeoPackage are not packed, and nothing of that is
+    followed there. Once the lists are cleared, nothing is."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver)
+    before = _pack_receivers(layer)
+
+    def followed_now():
+        return tuple(now - was for now, was in zip(_pack_receivers(layer), before))
+    _placed_as(layer, undo, "A", _shape("LineString", 0.0))
+    assert followed_now() == followed
+    undo.clear()
+    assert followed_now() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV", "GPKG", "memory"])
+def test_fiberq_undo_removes_a_point_change_element_type_moved_out_of_a_layer_with_no_fiberq_id_column(
+        project, tmp_path, lay, monkeypatch, driver):
+    """A placement tool adds E to a point layer holding O-1 and O-2, with no FiberQ ID column and not in edit mode;
+    Change element type moves E to TB and saves the delete of E: FiberQ Undo removes E from TB. In a shapefile, a
+    GeoJSON or a CSV file that save gives up every place at E's fid or above, and it gave E's up before Change
+    element type told FiberQ Undo where E went, so FiberQ Undo refused E. A GeoPackage and a memory layer keep their
+    fids at such a save."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, "Point", saved=(("O-1", 50.0), ("O-2", 60.0)))
+    target = _tb(project)
+    _placed_as(layer, undo, "E", _shape("Point", 0.0))
+    _change_type(layer, _fid_named(layer, "E"), target, monkeypatch, undo)
+    assert not layer.isEditable() and _names(target) == ["E"], "premise: Change element type moved E to TB"
+    said = _undone(undo, layer)
+    assert said == [(True, ["Undone: Added E (Lines)"])], said
+    assert _names(target) == [] and _names(layer) == ["O-1", "O-2"], said
+
+
+@pytest.mark.parametrize("driver", ["ESRI Shapefile", "GeoJSON", "CSV"])
+def test_fiberq_undo_refuses_the_point_placed_after_one_change_element_type_moved_and_removes_the_moved_one(
+        project, tmp_path, lay, monkeypatch, driver):
+    """A placement tool adds E and then E2 to a point layer with no FiberQ ID column; Change element type moves E to
+    TB, and the save of E's delete gives E2 E's fid. FiberQ Undo refuses E2, says why, and then removes E from TB.
+    It refused E too."""
+    _manager, undo, iface = lay
+    layer = _lines(project, tmp_path, driver, "Point", saved=(("O-1", 50.0), ("O-2", 60.0)))
+    target = _tb(project)
+    _placed_as(layer, undo, "E", _shape("Point", 0.0))
+    _placed_as(layer, undo, "E2", _shape("Point", 10.0))
+    _change_type(layer, _fid_named(layer, "E"), target, monkeypatch, undo)
+    said = _undone(undo, layer)
+    assert said == [(False, [_RENUMBERED]), (True, ["Undone: Added E (Lines)"])], said
+    assert _names(target) == [] and _names(layer) == ["E2", "O-1", "O-2"], said
 
 
 # ---------------------------------------------------------------------------

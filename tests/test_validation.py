@@ -199,3 +199,19 @@ def test_severity_override_downgrades_rule():
     cfg = vm.ValidationConfig(severity_overrides={"C1": vm.Severity.INFO})
     c1 = _issues(vm.run_validation(project, config=cfg), "C1")
     assert c1 and all(i.severity == vm.Severity.INFO for i in c1)
+
+
+def test_feature_total_counts_a_layer_that_cannot_count_by_reading_its_features():
+    """A provider that cannot count a layer's features answers -1 (QGIS 3.40 and later, for a GeoPackage table
+    whose count the file does not keep, once QGIS can no longer read the file through its read-only connection):
+    the run counts that layer's features one by one rather than add -1 to the total. A count QGIS gives is taken
+    as it is, even one that is not the number of features read here (mutant: every layer counted one by one)."""
+    project = QgsProject()
+    uncounted = _mk_layer("Poles", ["fiberq_uuid:string"],
+                          [({"fiberq_uuid": "p%d" % i}, QgsPointXY(i, 0)) for i in range(3)])
+    counted = _mk_layer("Manholes", ["fiberq_uuid:string"], [({"fiberq_uuid": "m1"}, QgsPointXY(0, 1))])
+    uncounted.featureCount = lambda: -1
+    counted.featureCount = lambda: 5
+    project.addMapLayers([uncounted, counted])
+    result = vm.run_validation(project)
+    assert {name: result.feature_counts.get(name) for name in ("Poles", "Manholes")} == {"Poles": 3, "Manholes": 5}

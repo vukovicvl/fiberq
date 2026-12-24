@@ -275,7 +275,7 @@ class ValidationPanel(QDockWidget):
 
         counts = self._result.counts_by_severity()
         if not self._issues:
-            # A bare "No issues found." reads the same whether fourteen rules
+            # A bare "No issues found." reads the same whether fifteen rules
             # examined the project or none of them found a layer to look at.
             # State the scope so a clean bill of health carries its evidence.
             src = QT_TRANSLATE_NOOP(

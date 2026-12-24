@@ -64,9 +64,10 @@ Open **Optical slacks → Generate terminal slacks at the ends of selected cable
 ![The cable with a slack loop at each end: 180 m of cable and 40 m of slack make 220 m](images/quickstart-slacks.png)
 
 **9. Check the design.** Click **Validate project**.
-*You will see* the **FiberQ validation** panel, and "Validation found no issues (14 rules, 6
-layers)." in the message bar. When a design has findings, the panel lists them: double-click one to
-go to it, fix it, and click **Re-run**. **Export report…** saves the result as an HTML report.
+*You will see* the **FiberQ validation** panel, and "Validation found no issues (15 rules, 6
+layers)." in the message bar. FiberQ 1.7.0 runs 14 rules; rule D4 came in FiberQ 1.8.0. When a
+design has findings, the panel lists them: double-click one to go to it, fix it, and click
+**Re-run**. **Export report…** saves the result as an HTML report.
 
 ![The FiberQ validation panel: no issues found](images/quickstart-validation.png)
 

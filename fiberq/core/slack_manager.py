@@ -8,6 +8,7 @@ This module provides slack (optical reserve) management functionality:
 - Batch slack generation
 """
 
+import math
 from typing import Optional
 
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
@@ -34,6 +35,11 @@ from ..i18n import safe_format
 # write to the modern name on such a layer raises KeyError rather than missing
 # quietly. Every column this module touches is resolved through here.
 from . import interchange_fields as fm
+from .cable_links import (CableIndex, link_fields, mark_link_column, rows_of_cable, same_table, slack_layers_of,
+                          slack_target, slack_total_field, write_link)
+from .cut_links import note_fiberq_total
+from .layer_manager import find_slack_layer
+from .link_sync import fiberq_retotals, note_retotalled
 # Phase 5.2: Logging
 from ..utils.commit_window import plain_edit_mode
 from ..utils.errors import OperationErrors, check_commit, commit_and_take_ids, describe
@@ -107,6 +113,14 @@ def _database_answers_writes(layer) -> bool:
     return layer.dataProvider().name() == "ogr" and database_answers_writes(layer)
 
 
+def _same_figure(stored, wanted) -> bool:
+    """True when a stored slack or total figure already reads ``wanted``, to the micrometre."""
+    try:
+        return stored is not None and math.isclose(float(stored), wanted, rel_tol=0.0, abs_tol=1e-6)
+    except (TypeError, ValueError):
+        return False     # NULL, or text no number reads from
+
+
 def _holds_old_cable_types(layer) -> bool:
     """True when a cable restyle would migrate one of the layer's rows (``_migrate_cable_type_values``)."""
     if layer.fields().indexOf("tip") < 0:
@@ -148,8 +162,13 @@ class SlackManager:
         except Exception as e:
             logger.debug(f"Error in SlackManager.apply_slack_field_aliases: {e}")
 
-    def ensure_slack_layer(self) -> Optional[QgsVectorLayer]:
+    def ensure_slack_layer(self, prefer=None) -> Optional[QgsVectorLayer]:
         """Create or return the Optical slacks layer.
+
+        Args:
+            prefer: An existing slack layer to return instead of the project's
+                first, given the same aliases: the one a cable's slack total
+                counts (:func:`~fiberq.core.cable_links.slack_target`).
 
         Returns:
             The optical slacks vector layer, or None if creation failed.
@@ -157,7 +176,7 @@ class SlackManager:
         # Try LayerManager first
         if self.layer_manager:
             try:
-                lyr = self.layer_manager.ensure_slack_layer()
+                lyr = self.layer_manager.ensure_slack_layer(prefer)
                 if lyr:
                     self.apply_slack_field_aliases(lyr)
                     return lyr
@@ -166,19 +185,12 @@ class SlackManager:
 
         # Fallback: find existing or create new
         # Issue #2: Check for all possible slack layer names
-        for lyr in QgsProject.instance().mapLayers().values():
-            try:
-                if (
-                    isinstance(lyr, QgsVectorLayer)
-                    and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry  # noqa: W503
-                    and lyr.name() in ("Opticke_rezerve", "Optical slacks", "Optical slack")  # noqa: W503
-                ):
-                    self.apply_slack_field_aliases(lyr)
-                    return lyr
-            except Exception as e:
-                logger.debug(f"Error in SlackManager.ensure_slack_layer: {e}")
+        lyr = prefer if prefer is not None else find_slack_layer(QgsProject.instance())
+        if lyr is not None:
+            self.apply_slack_field_aliases(lyr)
+            return lyr
 
-        # Create new memory layer
+        # Create new memory layer, with the column its loops keep their cable's FiberQ ID in
         crs = self.iface.mapCanvas().mapSettings().destinationCrs().authid()
         vl = QgsVectorLayer(f"Point?crs={crs}", "Optical slacks", "memory")  # Issue #2: Use plural name
         pr = vl.dataProvider()
@@ -188,10 +200,12 @@ class SlackManager:
             new_field("lokacija", FieldType.String),
             new_field("cable_layer_id", FieldType.String),
             new_field("cable_fid", FieldType.Int),
+            new_field("cable_uuid", FieldType.String),
             new_field("strana", FieldType.String),
             new_field("napomena", FieldType.String),
         ])
         vl.updateFields()
+        mark_link_column(vl)
         # WP1b identity invariant: ensure the fiberq_uuid column exists.
         from ..utils.uuid_utils import ensure_uuid_field
         ensure_uuid_field(vl)
@@ -282,39 +296,28 @@ class SlackManager:
         Split out so the public method is only error plumbing and this is only
         the arithmetic. It is in the ratchet's hardened set for the same reason
         its caller is.
+
+        The loops counted are those in the cable's slack layers, S(cable)
+        (:func:`fiberq.core.cable_links.slack_layers_of`), found without
+        creating a layer: with none, the total is refused. ``excluding`` are
+        fids of the table Generate wrote its loops on this cable into
+        (:func:`fiberq.core.cable_links.slack_target`), left out of whichever
+        layer reads that table.
         """
-        slack_layer = self.ensure_slack_layer()
-        if slack_layer is None:
+        project = QgsProject.instance()
+        cable_layer = project.mapLayer(cable_layer_id)
+        pick = find_slack_layer(project)
+        if cable_layer is not None:
+            slack_layers = slack_layers_of(project, cable_layer)
+        else:
+            slack_layers = [pick] if pick is not None else []
+        if not slack_layers:
             errors.add(None, QCoreApplication.translate(
                 'FiberQSlack', "there is no optical slack layer to total"))
             return False
-
-        names = slack_layer.fields().names()
-        layer_id_field, fid_field = fm.cable_link_fields(names)
-        if not layer_id_field:
-            # Refuse rather than write. See the method docstring.
-            src = QT_TRANSLATE_NOOP(
-                'FiberQSlack',
-                "'{layer}' has no cable reference columns, so the slack total was left alone")
-            errors.add(slack_layer.name(), safe_format(
-                QCoreApplication.translate('FiberQSlack', src), src,
-                layer=slack_layer.name()))
-            return False
-        length_field = fm.actual_field(names, "duzina_m")
-        if not length_field:
-            src = QT_TRANSLATE_NOOP(
-                'FiberQSlack',
-                "'{layer}' has no slack length column, so the slack total was left alone")
-            errors.add(slack_layer.name(), safe_format(
-                QCoreApplication.translate('FiberQSlack', src), src,
-                layer=slack_layer.name()))
+        if not self._can_total(slack_layers, errors):
             return False
 
-        slack = self._slack_total(
-            slack_layer, layer_id_field, fid_field, length_field,
-            cable_layer_id, cable_fid, errors, excluding)
-
-        cable_layer = QgsProject.instance().mapLayer(cable_layer_id)
         if cable_layer is None:
             # The slack rows point at a layer that has left the project. Said
             # out loud: on an old project this is how a stale kabl_layer_id
@@ -327,10 +330,13 @@ class SlackManager:
             QgsFeatureRequest(int(cable_fid)))), None)
         if cable_f is None:
             return False
+        # Inside a slack command of FiberQ's own (link_sync.fiberq_retotals),
+        # this cable is done: closing it does not re-total it again.
+        note_retotalled(cable_layer.id(), cable_f.id(), self._cable_uuid(cable_f))
+        written = slack_target(project, cable_layer) if excluding else None
+        slack = self._slack_total(slack_layers, cable_layer, cable_f, errors, excluding, written)
 
-        fld_slack = next(
-            (name for name in ("slack_m", "slack", "slacks_m")
-             if cable_layer.fields().indexOf(name) != -1), None)
+        fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         if fld_slack is None and not has_total:
             return False
@@ -363,6 +369,9 @@ class SlackManager:
             return False
         # Left uncommitted on purpose when the user was already editing: the new
         # total joins their session and they save it with the rest of their work.
+        # A cut of the cable before that save does not take it for a total typed.
+        if was_editing and fld_slack:
+            note_fiberq_total(cable_layer, cable_f.id(), self._cable_uuid(cable_f), fld_slack)
         if not was_editing and not check_commit(cable_layer, errors):
             return False
 
@@ -378,42 +387,158 @@ class SlackManager:
         cable_layer.triggerRepaint()
         return True
 
-    def _slack_total(self, slack_layer, layer_id_field, fid_field, length_field,
-                     cable_layer_id, cable_fid, errors, excluding=()) -> float:
-        """Sum the slack lengths stored against one cable.
+    @staticmethod
+    def _cable_uuid(cable_f):
+        """The cable's FiberQ ID, or None for a layer without the column."""
+        index = cable_f.fields().indexOf("fiberq_uuid")
+        return cable_f.attribute(index) if 0 <= index < cable_f.attributeCount() else None
 
-        The filter expression is the fast path; every row it returns is checked
-        again in Python, because the expression is built from field names that
-        may be the pre-1.0 ones and a near-miss there must not quietly widen
-        the sum.
+    def retotal_cables(self, cables, errors) -> int:
+        """Re-total ``cables``, ``{(cable layer id, cable fid)}``, in as few writes as it takes; how many were
+        written.
+
+        For the slack loops QGIS's own tools changed (:mod:`fiberq.core.link_sync`).
+        Each cable's figures are worked out first, as
+        :meth:`recompute_slack_for_cable` works them out, and a cable whose
+        stored ``slack_m`` and ``total_len_m`` already read them is left alone.
+        The others are written per cable layer: into the session the user has
+        open on it, unsaved and in one edit command, or else in one session of
+        this method's own, committed once. A memory cable layer is then
+        restyled once, for the labels QGIS leaves stale on one; any other cable
+        layer keeps its style, and its labels read the new totals when it is
+        next drawn. A layer that refuses anything is put back as it was, and
+        its cables are re-totalled one at a time by
+        :meth:`recompute_slack_for_cable`, which says what went wrong in its
+        own words, as Generate terminal slacks falls back. Nothing here creates
+        a slack layer or adds a column.
         """
-        wanted_fid = int(cable_fid)
-        expr = (f"{QgsExpression.quotedColumnRef(layer_id_field)} = "
-                f"{QgsExpression.quotedString(str(cable_layer_id))} AND "
-                f"{QgsExpression.quotedColumnRef(fid_field)} = {wanted_fid}")
-        request = QgsFeatureRequest().setFilterExpression(expr)
-        if not QgsExpression(expr).isValid():
-            # Cannot happen with resolved names, so if it ever does the sum is
-            # not to be trusted and the caller must hear about it.
-            errors.add(slack_layer.name(), f"could not build the slack filter: {expr}")
-            request = QgsFeatureRequest()
+        project = QgsProject.instance()
+        by_layer = {}
+        for layer_id, fid in sorted(cables):
+            by_layer.setdefault(layer_id, []).append(int(fid))
+        written = 0
+        for layer_id, fids in by_layer.items():
+            cable_layer = project.mapLayer(layer_id)
+            batch = self._retotal_layer(cable_layer, fids) if cable_layer is not None else None
+            if batch is not None:
+                written += batch
+                continue
+            for fid in fids:
+                if self.recompute_slack_for_cable(layer_id, fid, errors):
+                    written += 1
+        return written
 
-        slack = 0.0
-        for feat in slack_layer.getFeatures(request):
-            if feat.id() in excluding:
+    def _retotal_layer(self, cable_layer, fids):
+        """:meth:`retotal_cables` for the cables ``fids`` of one cable layer: how many were written, or None when
+        the layer has to be done one cable at a time, with nothing written."""
+        held = _HeldErrors()
+        slack_layers = slack_layers_of(QgsProject.instance(), cable_layer)
+        if not slack_layers or not self._can_total(slack_layers, held):
+            return None
+        fld_slack = slack_total_field(cable_layer) or None
+        has_total = cable_layer.fields().indexOf("total_len_m") != -1
+        if fld_slack is None and not has_total:
+            return 0
+        changed, retotalled = [], []
+        for fid in fids:
+            cable_f = next(iter(cable_layer.getFeatures(QgsFeatureRequest(int(fid)))), None)
+            if cable_f is None:
                 continue
-            if str(feat[layer_id_field] or "") != str(cable_layer_id):
+            slack = self._slack_total(slack_layers, cable_layer, cable_f, held)
+            total = self._ground_length(cable_f, cable_layer, held) + float(slack) if has_total else None
+            slack_right = fld_slack is None or _same_figure(cable_f[fld_slack], float(slack))
+            total_right = not has_total or _same_figure(cable_f["total_len_m"], total)
+            if slack_right and total_right:
                 continue
-            raw_fid = feat[fid_field]
-            if raw_fid is None or str(raw_fid).strip() in ("", "NULL"):
-                continue
+            if fld_slack:
+                cable_f[fld_slack] = float(slack)
+            if not slack_right:
+                retotalled.append(cable_f)
+            if has_total:
+                cable_f["total_len_m"] = total
+            changed.append(cable_f)
+        if held.failed:
+            return None
+        if not changed:
+            return 0
+        if cable_layer.isEditable():
+            # The user's session: the new totals join it, unsaved, as recompute_slack_for_cable's do.
+            cable_layer.beginEditCommand(slack_operation())
+            if not all(cable_layer.updateFeature(cable_f) for cable_f in changed):
+                cable_layer.destroyEditCommand()
+                return None
+            cable_layer.endEditCommand()
+            for cable_f in retotalled:
+                note_fiberq_total(cable_layer, cable_f.id(), self._cable_uuid(cable_f), fld_slack)
+        else:
+            if not cable_layer.startEditing():
+                return None
+            if not all(cable_layer.updateFeature(cable_f) for cable_f in changed) or not cable_layer.commitChanges():
+                cable_layer.rollBack()
+                return None
+        # The memory layer workaround of _total_slack_onto_cable only: any other layer's labels read the new
+        # total when it is drawn, and its style stays the one the user gave it.
+        if self._stylize_cable_layer_callback and cable_layer.providerType() == "memory":
             try:
-                if int(raw_fid) != wanted_fid:
+                self._stylize_cable_layer_callback(cable_layer)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.warning(f"Could not restyle {cable_layer.name()!r} after a slack update: {exc}")
+        cable_layer.triggerRepaint()
+        return len(changed)
+
+    @staticmethod
+    def _can_total(slack_layers, errors) -> bool:
+        """True when every slack layer of a cable can be summed: the link and length columns are there.
+
+        **Refused, not answered with zero.** The sum runs through a filter
+        expression, and an expression naming a column the layer does not have
+        raises nothing at all: it matches no rows (see
+        :meth:`recompute_slack_for_cable`).
+        """
+        for slack_layer in slack_layers:
+            names = slack_layer.fields().names()
+            if not link_fields(slack_layer).layer_id:
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQSlack',
+                    "'{layer}' has no cable reference columns, so the slack total was left alone")
+                errors.add(slack_layer.name(), safe_format(
+                    QCoreApplication.translate('FiberQSlack', src), src,
+                    layer=slack_layer.name()))
+                return False
+            if not fm.actual_field(names, "duzina_m"):
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQSlack',
+                    "'{layer}' has no slack length column, so the slack total was left alone")
+                errors.add(slack_layer.name(), safe_format(
+                    QCoreApplication.translate('FiberQSlack', src), src,
+                    layer=slack_layer.name()))
+                return False
+        return True
+
+    def _slack_total(self, slack_layers, cable_layer, cable_f, errors, excluding=(), excluding_layer=None) -> float:
+        """Sum the slack lengths of the loops that name one cable, over its slack layers.
+
+        Each layer is read once, filtered to the rows holding the cable's
+        FiberQ ID or naming it by layer and feature number, and every row is
+        checked again in Python (:func:`fiberq.core.cable_links.rows_of_cable`),
+        because the expression is built from field names that may be the
+        pre-1.0 ones and a near-miss there must not quietly widen the sum.
+        ``excluding`` are fids of the table of the layer ``excluding_layer``,
+        in whichever layer reads it.
+        """
+        slack = 0.0
+        for slack_layer in slack_layers:
+            length_field = fm.actual_field(slack_layer.fields().names(), "duzina_m")
+            left_out = excluding if excluding_layer is not None and same_table(slack_layer, excluding_layer) else ()
+            request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+            for feat in rows_of_cable(slack_layer, cable_layer, cable_f, request):
+                if feat.id() in left_out:
                     continue
-                slack += float(feat[length_field] or 0.0)
-            except (TypeError, ValueError) as exc:
-                # One unreadable row must not silently shrink the total.
-                errors.add(slack_layer.name(), f"slack feature {feat.id()}: {describe(exc)}")
+                try:
+                    slack += float(feat[length_field] or 0.0)
+                except (TypeError, ValueError) as exc:
+                    # One unreadable row must not silently shrink the total.
+                    errors.add(slack_layer.name(), f"slack feature {feat.id()}: {describe(exc)}")
         return slack
 
     def _ground_length(self, feat, layer, errors) -> float:
@@ -440,8 +565,13 @@ class SlackManager:
         self._reserve_tool = SlackPlaceTool(self.iface, self, params)
         self.iface.mapCanvas().setMapTool(self._reserve_tool)
 
+    @fiberq_retotals()
     def generate_terminal_slack_for_selected(self) -> None:
-        """For every selected cable, create a terminal slack at both ends."""
+        """For every selected cable, create a terminal slack at both ends.
+
+        Inside :func:`~fiberq.core.link_sync.fiberq_retotals`: the cables are
+        re-totalled here, once each, and not again by the slack layer's save.
+        """
         errors = OperationErrors(slack_operation(), self.iface)
         count = 0
         try:
@@ -457,27 +587,12 @@ class SlackManager:
         Separated from the reporting so the count is the return value rather
         than something a caller has to dig out of a collector. Hardened as its
         caller is: it is the same operation.
+
+        Each selected cable's loops go into the slack layer its slack total
+        counts (:meth:`_slack_targets`): the cable layers are taken one group
+        for each of those layers, in one session each where the batch may run.
         """
         from ..tools.slack_tool import SlackPlaceTool
-
-        vl = self.ensure_slack_layer()
-        if vl is None:
-            errors.add(None, QCoreApplication.translate(
-                'FiberQSlack', "there is no optical slack layer to write to"))
-            return 0
-
-        names = vl.fields().names()
-        layer_id_field, fid_field = fm.cable_link_fields(names)
-        if not layer_id_field:
-            # Without the pair there is nothing to attach a slack to. Creating
-            # the points anyway would look like success and leave every cable
-            # total permanently wrong, so this operation declines instead.
-            src = QT_TRANSLATE_NOOP(
-                'FiberQSlack',
-                "'{layer}' has no cable reference columns, so no slack was created")
-            errors.add(vl.name(), safe_format(
-                QCoreApplication.translate('FiberQSlack', src), src, layer=vl.name()))
-            return 0
 
         cable_layers = []
         for lyr in QgsProject.instance().mapLayers().values():
@@ -489,25 +604,69 @@ class SlackManager:
             ):
                 cable_layers.append(lyr)
 
-        batched = self._generate_in_one_session(
-            vl, cable_layers, layer_id_field, fid_field, SlackPlaceTool, errors)
-        if batched is not None:
-            vl.triggerRepaint()
-            return batched
-
         count = 0
-        for cable_layer in cable_layers:
-            for cable_f in cable_layer.selectedFeatures():
-                line = self._endpoints_of(cable_f)
-                if not line:
-                    continue
-                for side, point in (("od", line[0]), ("do", line[-1])):
-                    if self._add_one_terminal_slack(
-                            vl, cable_layer, cable_f, side, point,
-                            layer_id_field, fid_field, SlackPlaceTool, errors):
-                        count += 1
-        vl.triggerRepaint()
+        index = None
+        for vl, group in self._slack_targets(cable_layers):
+            if vl is None:
+                errors.add(None, QCoreApplication.translate(
+                    'FiberQSlack', "there is no optical slack layer to write to"))
+                continue
+
+            names = vl.fields().names()
+            layer_id_field, fid_field = fm.cable_link_fields(names)
+            if not layer_id_field:
+                # Without the pair there is nothing to attach a slack to. Creating
+                # the points anyway would look like success and leave every cable
+                # total permanently wrong, so this operation declines instead.
+                src = QT_TRANSLATE_NOOP(
+                    'FiberQSlack',
+                    "'{layer}' has no cable reference columns, so no slack was created")
+                errors.add(vl.name(), safe_format(
+                    QCoreApplication.translate('FiberQSlack', src), src, layer=vl.name()))
+                continue
+
+            # Every cable by its FiberQ ID, read once for the whole batch: a slack
+            # stores its cable's ID only where no other cable holds it.
+            if index is None and link_fields(vl).uuid:
+                index = CableIndex(QgsProject.instance())
+            ids = index if link_fields(vl).uuid else None
+            batched = self._generate_in_one_session(
+                vl, group, layer_id_field, fid_field, SlackPlaceTool, errors, ids)
+            if batched is not None:
+                vl.triggerRepaint()
+                count += batched
+                continue
+
+            for cable_layer in group:
+                for cable_f in cable_layer.selectedFeatures():
+                    line = self._endpoints_of(cable_f)
+                    if not line:
+                        continue
+                    for side, point in (("od", line[0]), ("do", line[-1])):
+                        if self._add_one_terminal_slack(
+                                vl, cable_layer, cable_f, side, point,
+                                layer_id_field, fid_field, SlackPlaceTool, errors, ids):
+                            count += 1
+            vl.triggerRepaint()
         return count
+
+    def _slack_targets(self, cable_layers) -> list:
+        """``[(slack layer, [cable layers])]``: the cable layers with a selected
+        cable, each with the slack layer its cables' slack totals count
+        (:func:`~fiberq.core.cable_links.slack_target`), made by
+        :meth:`ensure_slack_layer` when there is none, one entry for each
+        slack layer in the order of its first cable layer. With no cable
+        selected, the project's first slack layer, made when there is none,
+        with no cable layer, as before.
+        """
+        project = QgsProject.instance()
+        groups = {}
+        for cable_layer in cable_layers:
+            if cable_layer.selectedFeatureCount() == 0:
+                continue
+            vl = self.ensure_slack_layer(prefer=slack_target(project, cable_layer))
+            groups.setdefault(vl.id() if vl is not None else None, (vl, []))[1].append(cable_layer)
+        return list(groups.values()) or [(self.ensure_slack_layer(), [])]
 
     @staticmethod
     def _endpoints_of(feat):
@@ -535,18 +694,19 @@ class SlackManager:
         return geom.asPolyline()
 
     def _add_one_terminal_slack(self, vl, cable_layer, cable_f, side, point,
-                                layer_id_field, fid_field, tool_class, errors) -> bool:
+                                layer_id_field, fid_field, tool_class, errors, index=None) -> bool:
         """One slack point at one cable end. True when it reached the layer."""
         f = self._terminal_slack(vl, cable_layer, cable_f, side, point,
-                                 layer_id_field, fid_field, tool_class, errors)
+                                 layer_id_field, fid_field, tool_class, errors, index)
 
+        was_editing = vl.isEditable()
         vl.startEditing()
         if not vl.addFeature(f):
             errors.add(vl.name(), QCoreApplication.translate(
                 'FiberQSlack', "the slack point was rejected by the layer"))
             return False
         # WP5-FU-11: f comes back carrying the fid it was saved under.
-        if not commit_and_take_ids(vl, [f], errors):
+        if not commit_and_take_ids(vl, [f], errors, opened=not was_editing):
             return False
 
         self._record_slack_undo(vl, f, errors)
@@ -601,7 +761,7 @@ class SlackManager:
         return True
 
     def _generate_in_one_session(self, vl, cable_layers, layer_id_field, fid_field,
-                                 tool_class, errors):
+                                 tool_class, errors, index=None):
         """Both end slacks of every selected cable in one session (WP4 4.1, PF-4).
 
         Returns the number of slacks created, as v1.5.0's loop counts them, or
@@ -637,7 +797,7 @@ class SlackManager:
                     if line:
                         ends += [(cable_layer, cable_f, "od", line[0]), (cable_layer, cable_f, "do", line[-1])]
             slacks = [self._terminal_slack(vl, cable_layer, cable_f, side, point,
-                                           layer_id_field, fid_field, tool_class, held)
+                                           layer_id_field, fid_field, tool_class, held, index)
                       for cable_layer, cable_f, side, point in ends]
         except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
             # The loop meets the same problem part-way, after saving the
@@ -708,25 +868,20 @@ class SlackManager:
         what went wrong in v1.5.0's words and order.
         """
         held = _HeldErrors()
-        slack_layer = self.ensure_slack_layer()
-        if slack_layer is None:
+        slack_layers = slack_layers_of(QgsProject.instance(), cable_layer)
+        if not slack_layers or not self._can_total(slack_layers, held):
             return False
-        names = slack_layer.fields().names()
-        layer_id_field, fid_field = fm.cable_link_fields(names)
-        length_field = fm.actual_field(names, "duzina_m")
-        if not layer_id_field or not length_field:
-            return False
-        fld_slack = next((name for name in ("slack_m", "slack", "slacks_m")
-                          if cable_layer.fields().indexOf(name) != -1), None)
+        fld_slack = slack_total_field(cable_layer) or None
         has_total = cable_layer.fields().indexOf("total_len_m") != -1
         opened = False
         updated = False
         for cable_fid in cable_fids:
-            slack = self._slack_total(slack_layer, layer_id_field, fid_field, length_field,
-                                      cable_layer.id(), cable_fid, held)
             cable_f = next(iter(cable_layer.getFeatures(QgsFeatureRequest(int(cable_fid)))), None)
             if cable_f is None or (fld_slack is None and not has_total):
                 continue
+            # As recompute_slack_for_cable notes it: Generate's own save does not re-total it again.
+            note_retotalled(cable_layer.id(), cable_f.id(), self._cable_uuid(cable_f))
+            slack = self._slack_total(slack_layers, cable_layer, cable_f, held)
             if not opened:
                 if not cable_layer.startEditing():
                     return False
@@ -756,8 +911,11 @@ class SlackManager:
         return True
 
     def _terminal_slack(self, vl, cable_layer, cable_f, side, point,
-                        layer_id_field, fid_field, tool_class, errors):
-        """The slack point for one cable end, not yet added to the layer."""
+                        layer_id_field, fid_field, tool_class, errors, index=None):
+        """The slack point for one cable end, not yet added to the layer.
+
+        ``index`` is the batch's :class:`~fiberq.core.cable_links.CableIndex`.
+        """
         f = QgsFeature(vl.fields())
         f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(point)))
         f["tip"] = "Terminal"
@@ -765,9 +923,10 @@ class SlackManager:
         f["lokacija"] = self._location_at(point, tool_class, errors)
         # Through the resolved names: on a pre-1.0 project these are
         # kabl_layer_id / kabl_fid, and writing the modern name there raises
-        # KeyError and takes the whole operation down with it.
-        f[layer_id_field] = cable_layer.id()
-        f[fid_field] = int(cable_f.id())
+        # KeyError and takes the whole operation down with it. The cable's
+        # FiberQ ID too, where the layer has the column and the ID names it.
+        fields = link_fields(vl)._replace(layer_id=layer_id_field, fid=fid_field)
+        write_link(f, fields, cable_layer, cable_f, link_layer=vl, index=index, errors=errors)
         f["strana"] = side
         self._stamp_uuid(f, errors)
         return f

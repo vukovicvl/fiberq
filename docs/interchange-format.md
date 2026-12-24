@@ -10,8 +10,8 @@ geometry, attributes, identity, and the relationships between elements — betwe
 FiberQ QGIS plugin and any other conformant tool, without losing anything on the way.
 
 - **Format identifier:** `fiberq-interchange`
-- **This revision:** `1.0` (the text was corrected in FiberQ 1.6.0 and the format is
-  unchanged, see §13)
+- **This revision:** `1.0` (the text was corrected in FiberQ 1.6.0 and 1.8.0, and the
+  format is unchanged, see §13)
 - **Container:** GeoPackage (OGC GeoPackage 1.3), with a GeoJSON profile for the
   geometry-only subset
 - **Licence:** this specification is published under CC-BY-4.0 so it can be
@@ -141,7 +141,12 @@ that name a feature holding one, since a reader could not tell which feature the
 Two exported features holding one identity count wherever each was stored: the bundle
 is one data source. The import attaches no relation member or path stop to an identity
 it adds more than once, to one layer or to several: it says so, and keeps them as
-references it could not resolve, written out again with the next bundle.
+references it could not resolve, written out again with the next bundle. From FiberQ
+1.8.0 the import also attaches no slack loop or fibre break to such an identity: it
+keeps the cable FiberQ ID the bundle gave and no layer or feature number, and its
+message counts them. Validate's B1 and B2 report them where their layer has the Cable
+FiberQ UUID column; in a layer without it, the ID is kept as a reference the import
+could not resolve.
 
 ## 5. Coordinates and measurement
 
@@ -534,6 +539,18 @@ the tables and columns this version defines, and a reader or writer built from t
 earlier text should follow the text above. From FiberQ 1.6.0 a column called `index`
 passes through FiberQ like any column a table did not define, but a reader built from
 the corrected text looks for `slot_index`: rename the column.
+
+FiberQ 1.8.0 corrected one more rule, the §4 rule on splits, which said that splitting
+one object into two produces two new identities and that the original is gone. QGIS's
+Split Features leaves one part of a FiberQ feature with the original's identity, and
+before FiberQ 1.8.0 it left the other part with it too, a fault rule B4 reports. From
+1.8.0 a save gives that other part an identity of its own, except in a buffered
+transaction group, where B4 still reports it. A bundle has the same tables and columns
+as before. A reader that compares two bundles should not take an identity that is still
+there after a split for an object that was not split. FiberQ's own Add breakpoint and
+Cut infrastructure already gave both parts identities of their own. From FiberQ 1.8.0,
+Cut infrastructure keeps the original's identity on the longer part and gives the other
+part one of its own, as §4 allows.
 
 The FiberQ plugin now checks in CI (`tests/test_interchange_format_doc.py`) that the
 `fq_*` tables in the §3 tree, the §6.1 type codes, the column lists in §6.2, §6.4 and §8

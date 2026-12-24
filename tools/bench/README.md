@@ -90,9 +90,9 @@ benchmark JSON is produced or compared in CI still holds.
 
 It takes `--k 2` by default instead of the benchmark's 50 cables, because the
 post-condition ("two terminal slacks per selected cable") does not need 50 and
-CI pays for every second. One process for all 33 rows is a deliberate departure
+CI pays for every second. One process for all 61 rows is a deliberate departure
 from fairness rule 9: that rule protects a published number, and this publishes
-none. The 33 QgsApplication starts it saves are most of the cost.
+none. The 61 QgsApplication starts it saves are most of the cost.
 
 ## What a row can come back as
 
@@ -215,10 +215,15 @@ comparison is between two different measurements, not two versions of the code.
 10. **Controls are marked as controls** in every result file, in the console
     table (`ctl` against `4.1`), and in `run.json` — which lists `controls` and
     `targets_41` separately as well as flagging each row, so the two cannot be
-    added up by accident. `run_validation` (WP2), `save_gpkg` (pre-award),
-    `project_open`, `bom_open`, `branch_offset` and `plan_recalculation` should
-    *not* change: they are there to detect noise, and they are never presented
-    as a 4.1 result.
+    added up by accident. `save_gpkg` (pre-award), `bom_open`,
+    `branch_offset` and `plan_recalculation` should *not* change: they are
+    there to detect noise, and they are never presented as a 4.1 result.
+    `--no-controls` leaves every control row out, one named with `--scenario`
+    too. From FiberQ 1.8.0, `run_validation`, `run_validation_cable_uuid` and
+    `project_open` are measured rows, no longer controls, since 1.8.0 changes
+    what they run: Validate project has the new rule D4 and checks cable
+    references by FiberQ ID, and the project open adds the `cable_uuid` column
+    to the slack and fibre break layers.
 11. **No hostnames, no user paths.** The result files are published, so every
     string is run through a redactor (paths replaced by `<code>`, `<data>`,
     `<harness>`, `<out>`, `<tmp>`) and the write is refused if anything

@@ -7,7 +7,7 @@
 # needs the maintainer's approval in its pull request. The stage compares each file with its line in the tree it
 # tests, never with an earlier commit, so that rule is kept in review.
 34 tests/test_app_junit.py
-6 tests/test_bench_harness.py
+7 tests/test_bench_harness.py
 13 tests/test_bench_report.py
 7 tests/test_city_fixture.py
 3 tests/test_element_catalogue.py
@@ -23,6 +23,7 @@
 15 tests/test_interchange_format_doc.py
 15 tests/test_interchange_mapping.py
 3 tests/test_lifecycle_ratchet.py
+22 tests/test_link_entries.py
 1 tests/test_logger_fallback.py
 7 tests/test_project_compat.py
 8 tests/test_qgis4_deprecations.py
@@ -31,6 +32,7 @@
 6 tests/test_sample_bundle.py
 4 tests/test_sample_report.py
 22 tests/test_schema.py
+2 tests/test_slot_arguments.py
 2 tests/test_smoke.py
 3 tests/test_style_files_exist.py
 2 tests/test_style_fonts.py

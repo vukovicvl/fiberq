@@ -42,6 +42,7 @@ from qgis.PyQt.QtCore import QT_TRANSLATE_NOOP, QCoreApplication
 
 from . import interchange as ic
 from . import interchange_fields as fm
+from . import link_entries
 from ..i18n import safe_format
 from ..models.schema import SCHEMA_VERSION, canonical_layer_name
 from ..utils.compat import FieldType, new_field
@@ -221,6 +222,10 @@ def _with_extra(values, record, extra_columns):
 
 #: The lists FiberQ's record of a write holds; each is a list of names or uuids.
 _RECORD_LISTS = ("fq_relation", "fq_path_stop", "features", "files")
+
+#: What :meth:`InterchangeBundleWriter._stored_identity` gives an entry that keeps a FiberQ ID no exported
+#: feature holds: what it names is not in the bundle.
+_NOT_EXPORTED = object()
 
 
 def _previously_written(file_metadata):
@@ -715,6 +720,18 @@ class InterchangeBundleWriter:
                 self._duplicated.add(text)
         return index
 
+    def _stored_identity(self, value, exported):
+        """What an entry's stored FiberQ ``value`` says it names in the bundle: the identity, when one exported
+        feature holds it; False when several do (B4), so the entry is left out; None when it keeps none: then its
+        pair decides, as before 1.8.0; ``_NOT_EXPORTED`` when it keeps one no exported feature holds. That cable
+        or element is not in the bundle, deleted or its layer left out, so the entry is a reference that did not
+        resolve, never one to the feature its pair names now: as before 1.8.0, when such a pair named no feature."""
+        if not value:
+            return None
+        if value in self._duplicated:
+            return False
+        return value if value in exported else _NOT_EXPORTED
+
     def _is_ambiguous(self, layer_id, fid):
         """True when the feature ``(layer_id, fid)`` holds an identity :meth:`build_uuid_index` found ambiguous."""
         try:
@@ -808,20 +825,27 @@ class InterchangeBundleWriter:
         # That merge is for two of FiberQ's own columns. Unclaimed (WP3 code,
         # found in the v1.6.0 review): a column of the user's own with the name
         # of one this writer fills -- a `Name` or a `name` beside FiberQ's
-        # `naziv`, a `cable_uuid` on a slack layer, an `FQ_TYPE` -- failed the
-        # whole export when the names differed only in case, because a
-        # GeoPackage compares column names as SQLite does, regardless of case;
-        # and when they matched exactly it was merged into FiberQ's column, or
-        # overwritten by it, and lost a value. Measured on 3.22, 3.44 and 4.2.
-        # So FiberQ's names are claimed first, in a pass of their own, and a
-        # column of the user's that wants one keeps its values in fq_extra_json
-        # under its own name: what a reader does with an attribute it has no
-        # column for.
+        # `naziv`, an `FQ_TYPE` -- failed the whole export when the names
+        # differed only in case, because a GeoPackage compares column names as
+        # SQLite does, regardless of case; and when they matched exactly it was
+        # merged into FiberQ's column, or overwritten by it, and lost a value.
+        # Measured on 3.22, 3.44 and 4.2. So FiberQ's names are claimed first,
+        # in a pass of their own, and a column of the user's that wants one
+        # keeps its values in fq_extra_json under its own name: what a reader
+        # does with an attribute it has no column for. (A slack or fibre break
+        # layer's `cable_uuid` is FiberQ's own column from 1.8.0, and written;
+        # a column of that name the user made, which FiberQ does not read, is
+        # kept as before 1.8.0: cable_links.owns_link_column.)
         claimed = {name.lower() for name in wanted} | {"geom"}
         for source in source_fields:
             canonical_name = fm.canonical_field(roster, source.name()) if roster else None
             if canonical_name:
                 claimed.add(canonical_name.lower())
+        users_column = ""
+        if roster and fm.canonical_field(roster, fm.CABLE_REFERENCE_FIELD):
+            from .cable_links import owns_link_column
+            if source_fields.indexOf(fm.CABLE_REFERENCE_FIELD) >= 0 and not owns_link_column(layer):
+                users_column = fm.CABLE_REFERENCE_FIELD
 
         fields = QgsFields()
         plan = []  # (source index, destination index, canonical name)
@@ -833,7 +857,7 @@ class InterchangeBundleWriter:
             name = source.name()
             if fm.modern_field(name) in fm.STRUCTURAL_FIELDS:
                 continue
-            canonical_name = fm.canonical_field(roster, name) if roster else None
+            canonical_name = fm.canonical_field(roster, name) if roster and name != users_column else None
             if canonical_name is None and not self._keeps_column(
                     source, claimed, taken, src_index in primary):
                 carried.append((src_index, name))
@@ -889,6 +913,7 @@ class InterchangeBundleWriter:
             for src_index, dest_index, canonical_name in plan
         ]
         built = []
+        exported = None     # the identities the bundle holds, read once, at the first loop or break needing them
         unresolved = 0
         unreprojectable = 0
         uncarried = 0
@@ -951,9 +976,24 @@ class InterchangeBundleWriter:
                 payload = _parsed(payload)
 
             if cable_index >= 0 and cable_layer_index >= 0 and cable_fid_index >= 0:
-                resolved = self._resolve(
-                    index, source_feature.attribute(cable_layer_index),
-                    source_feature.attribute(cable_fid_index))
+                # From 1.8.0 a slack loop or fibre break keeps its cable's
+                # FiberQ ID in a column of its own, copied above: that ID is
+                # preferred, and the pair is resolved only for a row without one.
+                stored = feature.attribute(cable_index)
+                if not self._is_blank(stored):
+                    resolved = str(stored).strip()
+                    if exported is None:
+                        exported = set(index.values())
+                    if resolved not in exported:
+                        # Its cable is not in the bundle (deleted, or its layer
+                        # left out): the row goes as one whose pair named no
+                        # cable went before 1.8.0, reported and written empty.
+                        resolved = None
+                        feature.setAttribute(cable_index, None)
+                else:
+                    resolved = self._resolve(
+                        index, source_feature.attribute(cable_layer_index),
+                        source_feature.attribute(cable_fid_index))
                 if resolved is not None:
                     feature.setAttribute(cable_index, resolved)
                     if isinstance(payload, dict) and fm.CABLE_REFERENCE_FIELD in payload:
@@ -966,7 +1006,7 @@ class InterchangeBundleWriter:
                     # looks for it, not into fq_extra_json.
                     payload = dict(payload)
                     feature.setAttribute(cable_index, payload.pop(fm.CABLE_REFERENCE_FIELD))
-                elif not self._is_blank(source_feature.attribute(cable_fid_index)):
+                elif not self._is_blank(stored) or not self._is_blank(source_feature.attribute(cable_fid_index)):
                     unresolved += 1
 
             values = {}
@@ -1093,6 +1133,14 @@ class InterchangeBundleWriter:
         1.x version added that it came with, and the members the project
         cannot draw (``kept_members``) go back too. Cables whose identity
         cannot be resolved are counted, not guessed at.
+
+        From FiberQ 1.8.0 a member names its cable by the ``member_uuid`` it
+        keeps, when that identity is among the features exported, and by its
+        pair, as before, when it keeps none. A member keeping an identity
+        several exported features hold is left out, as one whose pair names
+        such a feature; one keeping an identity no exported feature holds (its
+        cable deleted, or its layer left out) is counted as unresolved and left
+        out, as one whose pair names no exported cable, never named by its pair.
         """
         raw = self.project.readEntry("StuboviPlugin", "Relacije/relations_v1", "")[0]
         if not raw:
@@ -1116,6 +1164,7 @@ class InterchangeBundleWriter:
         project_key = self.project.fileName() or self.project.title() or ""
         relations = written_members = unresolved = 0
         written = set()
+        exported = set(index.values())
         for relation in relations_list:
             relation_uuid = ic.relation_identity(relation, project_key)
             # A category the relation came with is kept, NULL included; one made
@@ -1144,14 +1193,21 @@ class InterchangeBundleWriter:
             following = max((o for o in orders if o is not None), default=-1) + 1
             emitted = set()
             for position, cable in enumerate(members):
-                member = self._resolve(index, cable.get("layer_id"), cable.get("fid"))
-                if member is None:
+                member = self._stored_identity(link_entries.member_uuid(cable), exported)
+                if member is False:
+                    continue    # it keeps an identity several exported features hold (B4 names them)
+                if member is _NOT_EXPORTED:
                     unresolved += 1
                     continue
-                if self._is_ambiguous(cable.get("layer_id"), cable.get("fid")):
-                    # Another feature holds its identity: which one is meant
-                    # cannot be told, so neither is written (B4 names both).
-                    continue
+                if member is None:
+                    member = self._resolve(index, cable.get("layer_id"), cable.get("fid"))
+                    if member is None:
+                        unresolved += 1
+                        continue
+                    if self._is_ambiguous(cable.get("layer_id"), cable.get("fid")):
+                        # Another feature holds its identity: which one is meant
+                        # cannot be told, so neither is written (B4 names both).
+                        continue
                 order = _order(cable, None)
                 if order is None:
                     # One the dialog added to a relation an import brought in
@@ -1187,6 +1243,19 @@ class InterchangeBundleWriter:
         ``is_latent`` is the element's mark (spec section 6.4: 1 for an element
         the cable merely passes through). ``order_index`` is the element's own,
         when an import recorded one, else its position.
+
+        From FiberQ 1.8.0 a record names its cable by the ``cable_uuid`` it
+        keeps, and an element itself by its ``element_uuid``, when that
+        identity is among the features exported, and by the pair, as before,
+        when it keeps none. One keeping an identity several exported features
+        hold is left out, as one whose pair names such a feature; one keeping
+        an identity no exported feature holds is counted as unresolved and
+        left out, never named by its pair, except an element an import kept by
+        its identity alone, which goes as it came. A record set aside
+        because its cable is gone (:mod:`fiberq.core.link_entries`) has no
+        pair: its stops are written only under an exported cable holding its
+        cable's FiberQ ID, and are otherwise counted as references that did
+        not resolve.
         """
         raw = self.project.readEntry("StuboviPlugin", "LatentElements/latent_v1", "")[0]
         if not raw:
@@ -1196,7 +1265,7 @@ class InterchangeBundleWriter:
             self._unreadable_entries.append("pass-through elements")
             return 0, 0, set()
 
-        records = ic.latent_records(data)
+        records = link_entries.latent_elements(data)
         # A column a later 1.x version added to fq_path_stop rides in each stop's
         # "extra" (the importer put it there); it goes back as that column.
         extra_names = []
@@ -1219,18 +1288,31 @@ class InterchangeBundleWriter:
 
         written = unresolved = 0
         cables = set()
+        exported = set(index.values())
         for key, elements in records.items():
-            layer_id, _, fid = key.rpartition(":")
-            cable_uuid = self._resolve(index, layer_id, fid)
-            if cable_uuid is None:
+            if link_entries.is_detached_key(key):
+                layer_id = fid = None
+                stored = link_entries.uuid_text(key[1])
+            else:
+                layer_id, _, fid = key.rpartition(":")
+                stored = link_entries.record_uuid(link_entries.latent_record(data, key))
+            cable_uuid = self._stored_identity(stored, exported)
+            if cable_uuid is False:
+                continue
+            if cable_uuid is _NOT_EXPORTED:
                 unresolved += len(elements)
                 continue
-            if self._is_ambiguous(layer_id, fid):
-                # As for relation members: another cable holds this identity, so
-                # its stops are left out, and so are the other cable's. Deleting
-                # this identity's rows here, the second cable used to delete the
-                # first one's.
-                continue
+            if cable_uuid is None:
+                cable_uuid = self._resolve(index, layer_id, fid)
+                if cable_uuid is None:
+                    unresolved += len(elements)
+                    continue
+                if self._is_ambiguous(layer_id, fid):
+                    # As for relation members: another cable holds this identity, so
+                    # its stops are left out, and so are the other cable's. Deleting
+                    # this identity's rows here, the second cable used to delete the
+                    # first one's.
+                    continue
             # This cable's stops are rewritten from the project, so one removed
             # since the last export over this file goes -- unless a FiberQ layer
             # cannot be read, as for relation members above.
@@ -1238,16 +1320,27 @@ class InterchangeBundleWriter:
                 conn.execute("DELETE FROM fq_path_stop WHERE cable_uuid = ?", (cable_uuid,))
             cables.add(cable_uuid)
             for position, element in enumerate(elements):
-                element_uuid = self._resolve(index, element.get("layer_id"), element.get("fid"))
-                if element_uuid is None and "layer_id" not in element:
+                element_uuid = self._stored_identity(link_entries.element_uuid(element), exported)
+                if element_uuid is False:
+                    continue
+                if element_uuid is _NOT_EXPORTED:
+                    if "layer_id" in element:
+                        unresolved += 1
+                        continue
                     # Kept by identity at import: an element FiberQ does not
-                    # draw (a splitter in the passthrough store, say).
+                    # draw, written as it came.
                     element_uuid = element.get("element_uuid")
                 if element_uuid is None:
-                    unresolved += 1
-                    continue
-                if "layer_id" in element and self._is_ambiguous(element.get("layer_id"), element.get("fid")):
-                    continue
+                    element_uuid = self._resolve(index, element.get("layer_id"), element.get("fid"))
+                    if element_uuid is None and "layer_id" not in element:
+                        # Kept by identity at import: an element FiberQ does not
+                        # draw (a splitter in the passthrough store, say).
+                        element_uuid = element.get("element_uuid")
+                    if element_uuid is None:
+                        unresolved += 1
+                        continue
+                    if "layer_id" in element and self._is_ambiguous(element.get("layer_id"), element.get("fid")):
+                        continue
                 extra = {str(k).lower(): v for k, v in (element.get("extra") or {}).items()}
                 values = [cable_uuid, element_uuid, _order(element, position),
                           1 if element["latent"] else 0]

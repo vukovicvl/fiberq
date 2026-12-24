@@ -34,6 +34,7 @@ code under test, and it is the real code.
 """
 import pytest
 from qgis.core import (
+    QgsCoordinateReferenceSystem,
     QgsFeature,
     QgsField,
     QgsGeometry,
@@ -558,6 +559,7 @@ def test_fiber_break_writes_through_the_legacy_pair(project, monkeypatch):
 
     Which is exactly why it is worth resolving now rather than waiting for one.
     """
+    from fiberq.addons import fiber_break
     from fiberq.addons.fiber_break import FiberBreakTool
 
     cable, fid = _cable_layer(project)
@@ -578,9 +580,8 @@ def test_fiber_break_writes_through_the_legacy_pair(project, monkeypatch):
     tool.iface = iface
     monkeypatch.setattr(tool, "_iter_line_layers", lambda: [cable])
     monkeypatch.setattr(tool, "_ensure_break_layer", lambda: breaks)
-    monkeypatch.setattr(tool, "_flatten_polyline",
-                        lambda g: [QgsPointXY(0, 0), QgsPointXY(100, 0)])
-    monkeypatch.setattr(tool, "_measure_line", lambda pts: (100.0, _Planar()))
+    tool.canvas = _Canvas()
+    monkeypatch.setattr(fiber_break, "_measurer", lambda crs: _Planar())
     tool.snap_marker = _FakeMarker()
 
     with OperationErrors("Fiber break", iface) as errors:
@@ -593,6 +594,7 @@ def test_fiber_break_writes_through_the_legacy_pair(project, monkeypatch):
 
 
 def test_fiber_break_refuses_a_layer_with_no_link_columns(project, monkeypatch):
+    from fiberq.addons import fiber_break
     from fiberq.addons.fiber_break import FiberBreakTool
 
     cable, _fid = _cable_layer(project)
@@ -606,9 +608,8 @@ def test_fiber_break_refuses_a_layer_with_no_link_columns(project, monkeypatch):
     tool.iface = iface
     monkeypatch.setattr(tool, "_iter_line_layers", lambda: [cable])
     monkeypatch.setattr(tool, "_ensure_break_layer", lambda: breaks)
-    monkeypatch.setattr(tool, "_flatten_polyline",
-                        lambda g: [QgsPointXY(0, 0), QgsPointXY(100, 0)])
-    monkeypatch.setattr(tool, "_measure_line", lambda pts: (100.0, _Planar()))
+    tool.canvas = _Canvas()
+    monkeypatch.setattr(fiber_break, "_measurer", lambda crs: _Planar())
     tool.snap_marker = _FakeMarker()
 
     with OperationErrors("Fiber break", iface) as errors:
@@ -693,6 +694,17 @@ class _Planar:
     @staticmethod
     def measureLine(a, b):
         return float(((b.x() - a.x()) ** 2 + (b.y() - a.y()) ** 2) ** 0.5)
+
+
+class _Canvas:
+    """The canvas as the fibre break tool reads it: the CRS of its map settings."""
+
+    def mapSettings(self):
+        return self
+
+    @staticmethod
+    def destinationCrs():
+        return QgsCoordinateReferenceSystem("EPSG:3857")
 
 
 class _FakeMarker:

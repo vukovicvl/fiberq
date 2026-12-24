@@ -884,6 +884,173 @@ def test_the_memory_provider_reads_the_column_for_a_long_list(project):
     assert requests == [True], "a short list was not sent as an IN query"
 
 
+HOLDERS_DRIVER = r'''
+import json
+import os
+import sys
+
+REPO = @@REPO@@
+sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
+
+from qgis.core import (QgsApplication, QgsCoordinateTransformContext, QgsFeature, QgsFeatureRequest, QgsGeometry,
+                       QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer)
+
+QgsApplication.setPrefixPath("/usr", True)
+APP = QgsApplication([], True)
+APP.initQgis()
+
+from fiberq.core.identity_sync import holders_of
+
+CASE = @@CASE@@
+PATH = os.path.join(os.getcwd(), "network.gpkg")
+TABLES = {"Aerial_cables": ("Aerial cables", "LineString", [("C-%d" % i, "u-c%d" % i) for i in range(1, 6)]),
+          "Poles": ("Poles", "Point", [("P-1", "u-p1"), ("P-2", "u-p2")])}
+if CASE == "no_geometry":
+    TABLES["Manholes"] = ("Manholes", "None", [("M-1", "u-m1"), ("M-2", "u-m2"), ("M-3", "u-m3")])
+for table, (name, geometry, rows) in TABLES.items():
+    if geometry == "None":
+        mem = QgsVectorLayer("None?field=naziv:string&field=fiberq_uuid:string", table, "memory")
+    else:
+        mem = QgsVectorLayer("%s?crs=EPSG:3857&field=naziv:string&field=fiberq_uuid:string" % geometry, table,
+                             "memory")
+    features = []
+    for i, (naziv, value) in enumerate(rows):
+        feature = QgsFeature(mem.fields())
+        if geometry == "Point":
+            feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(10.0 * i, 0.0)))
+        elif geometry == "LineString":
+            feature.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(10.0 * i, 0.0), QgsPointXY(10.0 * i, 9.0)]))
+        feature.setAttribute("naziv", naziv)
+        feature.setAttribute("fiberq_uuid", value)
+        features.append(feature)
+    assert mem.dataProvider().addFeatures(features)[0]
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = table
+    if os.path.exists(PATH):
+        options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(mem, PATH, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+project = QgsProject.instance()
+if hasattr(project, "setTransactionMode"):
+    from qgis.core import Qgis
+    project.setTransactionMode(Qgis.TransactionMode.AutomaticGroups)
+else:
+    project.setAutoTransaction(True)
+layers = {}
+for table, (name, _geometry, _rows) in TABLES.items():
+    layers[name] = QgsVectorLayer("%s|layername=%s" % (PATH, table), name, "ogr")
+    assert layers[name].isValid(), table
+project.addMapLayers(list(layers.values()))
+cables, poles = layers["Aerial cables"], layers["Poles"]
+assert poles.startEditing()
+held = all(layer.dataProvider().transaction() is not None for layer in layers.values())
+reads = {name: [] for name in layers}
+
+
+class Recorded:
+    """The layer, with each read it is asked for written down: its filter expression and whether it reads a box."""
+
+    def __init__(self, layer):
+        self._layer = layer
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    def getFeatures(self, request=None):
+        request = QgsFeatureRequest() if request is None else request
+        expression = request.filterExpression()
+        reads[self._layer.name()].append([expression.expression() if expression is not None else "",
+                                          not request.filterRect().isNull()])
+        return self._layer.getFeatures(request)
+
+
+seen = []
+
+
+def stop(_value, _holder):
+    seen.append({name: layer.featureCount() for name, layer in layers.items()})
+    return False
+
+
+def rows(layer):
+    request = QgsFeatureRequest().setNoAttributes().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+    return sum(1 for _feature in layer.getFeatures(request))
+
+
+wanted = ["u-c2", "u-c4", "u-p1", "u-m2", "u-nobody"]
+found = holders_of(project, wanted, layers=[Recorded(layer) for layer in layers.values()], stop=stop)
+counts = {name: layer.featureCount() for name, layer in layers.items()}
+result = {"held": held, "reads": reads, "seen": seen, "counts": counts,
+          "rows": {name: rows(layer) for name, layer in layers.items()},
+          "found": {value: sorted([holder.layer_name, holder.fid] for holder in found[value]) for value in wanted},
+          "fids": {feature["naziv"]: [name, feature.id()] for name, layer in layers.items()
+                   for feature in layer.getFeatures()}}
+gone = [feature.id() for feature in cables.getFeatures() if feature["naziv"] == "C-5"]
+result["deleted"] = cables.deleteFeature(gone[0])
+result["count_after_delete"] = cables.featureCount()
+result["rows_after_delete"] = rows(cables)
+poles.rollBack()
+print("RESULT " + json.dumps(result), flush=True)
+print("DONE", flush=True)
+sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def _holders_in_an_automatic_group(tmp_path, case="spatial"):
+    """HOLDERS_DRIVER's result and output, after the checks every test of it shares: the group holds a transaction,
+    and the holders found are the right ones."""
+    script = tmp_path / "holders.py"
+    script.write_text(HOLDERS_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)).replace("@@CASE@@", repr(case)),
+                      encoding="utf-8")
+    code, result, output = run_driver(tmp_path, script)
+    assert code == 0 and result is not None, "exited %s (-11 is SIGSEGV):\n%s" % (code, output)
+    assert "DONE" in output, output
+    assert result["held"], "premise: the data providers hold the group's transaction\n%s" % output
+    fids = result["fids"]
+    expected = {"u-c2": [fids["C-2"]], "u-c4": [fids["C-4"]], "u-p1": [fids["P-1"]], "u-nobody": [],
+                "u-m2": [fids["M-2"]] if case == "no_geometry" else []}
+    assert result["found"] == expected, result["found"]
+    return result, output
+
+
+def test_holders_in_an_open_automatic_group_are_found_by_an_in_query(tmp_path):
+    """In a child process: cables and poles of one GeoPackage in an automatic transaction group whose edit session
+    is open. holders_of reads each layer with an IN query for the FiberQ IDs, then once in a box no feature lies in
+    (its filter taken off the layer); it reads no layer whole. A layer read whole reads every one of its features,
+    however few of them hold one of the IDs."""
+    result, output = _holders_in_an_automatic_group(tmp_path)
+    for name, requests in result["reads"].items():
+        assert requests and all(expression or box for expression, box in requests), \
+            "'%s' was read whole in the open group: %r\n%s" % (name, requests, output)
+        assert [box for _expression, box in requests] == [False] * (len(requests) - 1) + [True], \
+            "'%s' was not read in the empty box last: %r" % (name, requests)
+        assert all(" IN (" in expression for expression, _box in requests[:-1]), requests
+
+
+def test_holders_found_in_an_open_automatic_group_leave_every_layer_counting_its_rows(tmp_path):
+    """In a child process, as above: after holders_of, and at each holder it hands on, featureCount() of every layer
+    is its number of rows, and a cable deleted in the open session leaves the cable layer counting the rest. The IN
+    query alone left the cable layer counting the 2 cables it matched, and 1 of the 4 left after the delete (QGIS
+    3.22, 3.40 and 4.4)."""
+    result, output = _holders_in_an_automatic_group(tmp_path)
+    assert result["counts"] == result["rows"] == {"Aerial cables": 5, "Poles": 2}, (result, output)
+    assert result["seen"] and all(counts == result["rows"] for counts in result["seen"]), \
+        "a layer counted other than its rows while its holders were handed on: %r" % result["seen"]
+    assert result["deleted"] and result["count_after_delete"] == result["rows_after_delete"] == 4, result
+
+
+def test_a_layer_with_no_geometry_in_an_open_automatic_group_is_read_whole(tmp_path):
+    """In a child process, as above, with a Manholes table that has no geometry: holders_of reads that layer once,
+    whole, for no box can be read there (GDAL logs "Cannot set spatial filter"), finds its holder, and every layer
+    counts its rows."""
+    result, output = _holders_in_an_automatic_group(tmp_path, "no_geometry")
+    assert "spatial filter" not in output, output
+    assert result["reads"]["Manholes"] == [["", False]], result["reads"]
+    assert result["counts"] == result["rows"] == {"Aerial cables": 5, "Poles": 2, "Manholes": 3}, (result, output)
+
+
 def test_find_duplicates_reports_a_shared_id_across_layers_and_no_blank(project):
     from fiberq.core.identity_sync import describe_holders, find_duplicates
 
@@ -3169,13 +3336,14 @@ assert closures.isValid() and tb.isValid()
 FiberQPlugin._run_schema_migrations = lambda self: None
 plugin = FiberQPlugin(FakeIface())
 plugin.initGui()
-project.addMapLayers([closures, tb])
 
 
 def receivers():
     return [closures.receivers(closures.committedFeaturesAdded), closures.receivers(closures.afterCommitChanges)]
 
 
+bare = receivers()
+project.addMapLayers([closures, tb])
 before = receivers()
 assert closures.startEditing()
 placed = QgsFeature(closures.fields())
@@ -3189,7 +3357,8 @@ saved = closures.commitChanges()
 waiting = receivers()
 plugin.unload()
 after = receivers()
-print("RESULT " + json.dumps({"saved": saved, "before": before, "waiting": waiting, "after": after}), flush=True)
+print("RESULT " + json.dumps({"saved": saved, "bare": bare, "before": before, "waiting": waiting, "after": after}),
+      flush=True)
 print("DONE", flush=True)
 sys.stdout.flush()
 os._exit(0)
@@ -3200,7 +3369,8 @@ def test_unload_lets_go_of_a_buffered_save_that_the_data_source_refused(tmp_path
     """In a child process, with the plugin started by initGui: a FiberQ placement waits in a buffered transaction
     group, and the data source refuses the save after QGIS saved the adds, so FiberQ Undo's connections to the
     layer's committedFeaturesAdded and afterCommitChanges wait for an end that never comes. unload lets both go,
-    and the layer is back at the slots it had. No afterCommitChanges was connected."""
+    with the slot the commit dispatcher keeps on each layer's afterCommitChanges from v1.8.0, and the layer is back
+    at the slots it had before the project held it. No afterCommitChanges was connected."""
     script = tmp_path / "undo_unload.py"
     script.write_text(UNLOAD_DRIVER.replace("@@REPO@@", repr(REPO_ROOT)), encoding="utf-8")
     code, result, output = run_driver(tmp_path, script)
@@ -3212,7 +3382,7 @@ def test_unload_lets_go_of_a_buffered_save_that_the_data_source_refused(tmp_path
     assert result["saved"] is False, "premise: the data source refuses the save\n%s" % output
     assert result["waiting"] == [before[0] + 1, before[1] + 1], \
         "the refused save's places are not waiting for its end: %r\n%s" % (result, output)
-    assert result["after"] == before, "unload left a connection: %r\n%s" % (result, output)
+    assert result["after"] == result["bare"], "unload left a connection: %r\n%s" % (result, output)
 
 
 SWITCH_DRIVER = r'''
@@ -3399,6 +3569,28 @@ def test_a_fiberq_add_that_can_wait_in_a_session_binds_its_id(module, qualname):
     add = source.find("addFeature")
     assert add >= 0, "premise: %s adds a feature" % qualname
     assert "bind_carrier" in source[add:], "%s adds a feature and does not bind its FiberQ ID to it" % qualname
+
+
+#: Every FiberQ write that gives a feature waiting in an open edit session a FiberQ ID of its own, by module and
+#: function: each binds the ID it made to that feature, after making it.
+STAMPING = [
+    ("fiberq.core.cable_links", "_stamp_target"),
+]
+
+
+@pytest.mark.parametrize("module, qualname", STAMPING)
+def test_a_fiberq_id_given_to_a_waiting_feature_is_bound_to_it(module, qualname):
+    """Read from the source, as for the adds above: the ID Place slack gives a cable waiting in a session must stay
+    with that cable at its save. The behaviour is what tests/test_cable_links.py checks."""
+    import importlib
+
+    target = importlib.import_module(module)
+    for part in qualname.split("."):
+        target = getattr(target, part)
+    source = inspect.getsource(target)
+    made = source.find("generate_uuid")
+    assert made >= 0, "premise: %s makes a FiberQ ID" % qualname
+    assert "bind_carrier" in source[made:], "%s gives a feature a FiberQ ID and does not bind it" % qualname
 
 
 def test_fiberq_undo_puts_a_feature_back_with_its_id_beside_a_copy(instance, tmp_path):
@@ -3744,7 +3936,7 @@ def test_the_plugin_installs_it_first_in_the_dispatcher_and_takes_it_down():
 
     initgui = inspect.getsource(mp.FiberQPlugin.initGui)
     assert "install_identity_sync(" in initgui
-    assert "hooks=[self._identity_sync, self._length_sync]" in initgui
+    assert "hooks=[self._identity_sync, self._link_sync, self._length_sync]" in initgui
     assert initgui.index("install_identity_sync(") < initgui.index("install_commit_dispatch(")
     unload = inspect.getsource(mp.FiberQPlugin.unload)
     assert "identity.detach()" in unload and "self._identity_sync = None" in unload

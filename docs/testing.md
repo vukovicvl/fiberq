@@ -1,6 +1,6 @@
 # FiberQ's tests
 
-FiberQ's test suite is in `tests/`: 137 test files and 2,991 tests, run by pytest with the shared
+FiberQ's test suite is in `tests/`: 147 test files and 3,791 tests, run by pytest with the shared
 fixtures of the root [`conftest.py`](../conftest.py). The pipeline in [`ci/`](../ci/README.md) runs it in the
 official QGIS images, from QGIS 3.22 to 4.2, and runs the part that needs no QGIS on its own, in a plain
 Python image. In two of those images it also installs the plugin in the real QGIS desktop and uses it.
@@ -19,8 +19,8 @@ coverage 7.16.2), and every test stage runs them from the pipeline's tool cache
 
 | Tier | Stage | Runs in | What it runs | Time here |
 |---|---|---|---|---|
-| Fast | `pure` | the python image, with no QGIS | the 43 test files that import with no QGIS, GDAL or Qt: 634 of their tests run, and the 468 that do not stop on QGIS or GDAL are its pure items (467 of them pass in the python image, which has no `lrelease`) | under a minute |
-| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 2,991 tests on each leg | 11 to 29 minutes per leg, two legs at a time |
+| Fast | `pure` | the python image, with no QGIS | the 45 test files that import with no QGIS, GDAL or Qt: 660 of their tests run, and the 493 that do not stop on QGIS or GDAL are its pure items (492 of them pass in the python image, which has no `lrelease`) | under a minute |
+| QGIS legs | `test-322`, `test-340`, `test-344`, `test-40`, `test-42` | the QGIS 3.22, 3.40, 3.44, 4.0 and 4.2 images | the whole suite, the fast tests included: 3,791 tests on each leg | 19 to 44 minutes per leg, two legs at a time |
 | App | `app-340`, `app-42` | the QGIS 3.40 and 4.2 images, in host mode only | the real QGIS desktop under xvfb-run: the stage's own zip installed with QGIS's own Install from ZIP code in a fresh profile, its toolbars and keys against the initGui golden file, a short workflow and a reload of the plugin | about half a minute per leg |
 | Coverage | `test-coverage` | the QGIS 4.2 image, in host mode only | the whole suite under coverage.py, child processes included | about 23 minutes, on its own |
 | Gates | `lint`, `qt6`, `floor` | the python image, the Qt6 checker, the QGIS 3.22 image | static checks, the Qt6 source check and the declared minimum QGIS ([ci/README.md](../ci/README.md)) | seconds each |
@@ -196,9 +196,11 @@ stage is the reference.
 
 Core logic is the modules of `fiberq/core/`, `fiberq/utils/` and `fiberq/models/`, without the packages'
 `__init__.py` files: 50 at v1.6.0 and v1.7.0, with 29,277 and 29,299 lines, blank lines and comments
-included, and 54 with v1.8.0's `utils/units.py`, `utils/commit_window.py`, `core/commit_dispatch.py` and
-`core/identity_sync.py`. These are the managers, their helpers, and the schema. This command counts their lines on
-any checkout (29277 on v1.6.0):
+included, and 60 with v1.8.0's `utils/units.py`, `utils/commit_window.py`, `utils/steady_reads.py`,
+`core/commit_dispatch.py`, `core/identity_sync.py`, `core/cable_links.py`, `core/link_sync.py`,
+`core/link_entries.py`, `core/line_cut.py` and `core/cut_links.py`. These are
+the managers, their helpers, and the schema. This command counts their lines on any checkout (29277 on
+v1.6.0):
 
 ```sh
 git ls-files 'fiberq/core/*.py' 'fiberq/utils/*.py' 'fiberq/models/*.py' | grep -v '/__init__\.py$' | xargs cat | wc -l
@@ -621,7 +623,7 @@ processes need QGIS.
 | `tests/test_cable_path_across_routes.py` | the cable path across several routes | memory layers on every leg: each path's order and length, worked out by hand, and the length Lay cable stores; two expected failures | 24 | 0 |
 | `tests/test_layer_ensure.py` | layer creation and legacy layer names | memory layers on every leg: layers under legacy names reused, nothing changed by a second call, groups and moves; six expected failures, eleven on QGIS 4.0 | 80 | 0 |
 | `tests/test_style_smoke.py` | the styling of every layer type | memory layers on every leg: renderers, categories, colours, shapes and labels, never a size or a unit; three expected failures, six on QGIS 3.38 and later | 22 | 0 |
-| `tests/test_relations_candidates.py` | the elements along a cable, and the relations | memory layers and one GeoPackage on every leg, against answers worked out by hand; the plugin's search compared with its second copy; five expected failures, six on QGIS 3 | 16 | 0 |
+| `tests/test_relations_candidates.py` | the elements along a cable, and the relations | memory layers and one GeoPackage on every leg, against answers worked out by hand; the plugin's search compared with its second copy; five expected failures, six on QGIS 3 | 17 | 0 |
 | `tests/test_route_ends.py` | the functions behind Route correction | memory layers and one GeoJSON file on every leg; ground distances worked out by hand | 27 | 0 |
 | `tests/test_legacy_names.py` | legacy names and the element catalogue | the phrase book's answers and round trip, the cable-layer test on legacy names, the icon each new element layer draws, the catalogue's icons in the two copies that draw and the names in the others | 10 | 0 |
 | `tests/test_element_catalogue.py` | the element catalogue | checks of `fiberq/models/element_defs.py`, which needs no QGIS | 3 | 3 |
@@ -633,8 +635,9 @@ processes need QGIS.
 The counts are those of the current tree: v1.8.0 added 2 tests to `tests/test_cable_path_across_routes.py` and
 27 to `tests/test_layer_ensure.py`, on GeoPackages, a CSV file and a saved project too (Change element type,
 Place element and Place Joint Closure keep the element in the file, Lay cable takes such an element for a cable
-end, Draw route snaps to it, and Change element type offers its type first), and they are unclaimed v1.8.0
-work, not WP5's.
+end, Draw route snaps to it, and Change element type offers its type first), and 1 to
+`tests/test_relations_candidates.py` (only a layer that gives a candidate is asked where its FiberQ ID column
+is); they are unclaimed v1.8.0 work, not WP5's.
 
 The app stages run `tests/app/` with `ci/app-smoke.sh` ([The app smoke](#the-app-smoke)).
 
@@ -660,26 +663,28 @@ root nor lrelease, and the same files are picked, so the other two columns follo
 
 | | Python image, uid 1000 (host mode) | Python image, root (GitLab, in place) | A machine with QGIS, GDAL and lrelease (in place) |
 |---|--:|--:|--:|
-| test files picked | 43 | 43 | 43 |
-| test files left out | 94 | 94 | 94 |
-| tests collected | 664 | 664 | 664 |
-| tests deselected (a pytest-qgis fixture) | 30 | 30 | 30 |
-| tests run | 634 | 634 | 634 |
-| skipped by the stage (a hidden module stopped them) | 166 | 166 | 166 |
-| **pure items** (in 33 test files) | **468** | **468** | **468** |
-| of which passed | 467 | 466 | 468 |
+| test files picked | 45 | 45 | 45 |
+| test files left out | 102 | 102 | 102 |
+| tests collected | 741 | 741 | 741 |
+| tests deselected (a pytest-qgis fixture) | 81 | 81 | 81 |
+| tests run | 660 | 660 | 660 |
+| skipped by the stage (a hidden module stopped them) | 167 | 167 | 167 |
+| **pure items** (in 35 test files) | **493** | **493** | **493** |
+| of which passed | 492 | 491 | 493 |
 | of which skipped for another reason | 1 (no lrelease) | 2 (no lrelease; root ignores the write bit) | 0 |
 
-`ci/pure-count` holds the 468 pure items, file by file. Of them, **66** come from WP5's test files: 10 from
+`ci/pure-count` holds the 493 pure items, file by file. Of them, **66** come from WP5's test files: 10 from
 the seed tests, `tests/test_floor_seed.py` (7) and `tests/test_qt6_seed.py` (3), which v1.6.0 already has,
 and 56 from the test files added since: the checks, which need no QGIS, of the initGui snapshot's comparison
 and file format (16), of the lifecycle ratchet's messages (3), of the app stages' JUnit writer (34) and of
 the element catalogue (3). **4** come from WP6's guide test. Another **351** come from earlier work. The last
-**47** are v1.8.0's: the length helper's tests in `tests/test_units.py` (39) and the cases of
-`total_fibers_of` in `tests/test_schema.py` (8). In the python image 467 of the 468 pass, and one skips
-because the image has no `lrelease` (as root, one more skips). The 166 tests the stage skips run on the five
-QGIS legs: 88 of them need GDAL's Python bindings (`osgeo`), and 78 import QGIS while they run, 47 of them in
-a child process.
+**72** are v1.8.0's: the length helper's tests in `tests/test_units.py` (39), the cases of
+`total_fibers_of` in `tests/test_schema.py` (8), the rules by which the relations and the pass-through
+elements follow their cables, in `tests/test_link_entries.py` (22), the benchmark's noise controls, in
+`tests/test_bench_harness.py` (1), and the guard against a decorated slot connected straight to a signal, in
+`tests/test_slot_arguments.py` (2). In the python image 492 of the 493 pass, and one skips because the image
+has no `lrelease` (as root, one more skips). The 167 tests the stage skips run on the five QGIS legs: 88 of
+them need GDAL's Python bindings (`osgeo`), and 79 import QGIS while they run, 47 of them in a child process.
 
 ## Coverage of core logic
 

@@ -1208,10 +1208,10 @@ ASK_COUNT = "1 feature(s) will have their stored length rewritten from the drawn
 ASK_LAYERS = "Underground cables: 1"
 ASK_LARGEST = "Largest change: duzina_m 360.13 -> 320.13 on Underground cables"
 RECALCULATED = "Recalculated lengths on 1 feature(s)."
-CLEAN = "Validation found no issues (14 rules, 24 layers)."
+CLEAN = "Validation found no issues (15 rules, 24 layers)."
 LAID = "Cable has been laid along the route!"
 SLACKS = "Created 2 slacks."
-PANEL_CLEAN = "No issues found — 14 rules ran over 24 layers, 77 features."
+PANEL_CLEAN = "No issues found — 15 rules ran over 24 layers, 77 features."
 REPORT_NAME = "tutorial-validation.html"
 SAVED = "Saved HTML report to tutorial-validation.html"
 VERDICT = "No errors — project is structurally sound"
@@ -1241,7 +1241,7 @@ QUOTED = {
         "two cables show Linden Street in the column Relation", "ID 2, Name Linden Street and M 1",
         "the cable from JC 1 to Outdoor OTB 1", "its **Edit**", "**Latent elements - editing**",
         "its two ends, JC 1 and Outdoor OTB 1, marked NO", "between them TB 1, marked YES",
-        "**Cancel**, then **Close**"),
+        "From FiberQ 1.8.0 the window leaves out the cable's own two ends.", "**Cancel**, then **Close**"),
     4: ("**FiberQ validation**", "with one finding: Warning, rule D3, layer Underground cables, feature 4",
         D3_MESSAGE, FOUND, "The cable from JC 1 to OTB 1"),
     5: (ASK_TEXT, ASK_COUNT, ASK_LAYERS, ASK_LARGEST, "Click **Yes**", RECALCULATED, CLEAN),
@@ -1356,11 +1356,10 @@ def test_looking_around_shows_the_relation_and_the_pass_through_element(tutorial
     assert seen["latent_buttons"] == ["Edit", "Close"]
     assert [row for row in seen["latent"] if row[2] != "0"] == [["2", "Linden Street", "1", "0", True]]
     assert [row[:2] for row in seen["latent"] if row[1]] == [["2", "Linden Street"], ["5", "Linden Street"]]
-    # The row's Edit button opens one window: the elements along the cable, its two ends marked NO and the
-    # terminal box it passes uncut marked YES.
+    # The row's Edit button opens one window: the elements along the cable, without its own two ends (FiberQ 1.7.0
+    # listed them, marked NO), and the terminal box it passes uncut marked YES.
     assert [(e["windows"], e["title"], e["od"], e["do"], e["elements"], e["buttons"]) for e in seen["latent_edit"]] == [
-        (1, "Latent elements - editing", "JC 1", "Outdoor OTB 1",
-         [["1", "JC 1", "NO"], ["2", "TB 1", "YES"], ["3", "Outdoor OTB 1", "NO"]], ["Save", "Cancel"])]
+        (1, "Latent elements - editing", "JC 1", "Outdoor OTB 1", [["1", "TB 1", "YES"]], ["Save", "Cancel"])]
     assert (seen["pushed"], seen["said"]) == ([], [])
 
 
@@ -1371,7 +1370,7 @@ def test_validation_finds_the_planted_fault(tutorial):
     assert seen["panel_summary"] == FOUND
     assert seen["rows"] == [["Warning", "D3", "Underground cables", "4", D3_MESSAGE]]
     assert seen["where"] == [["D3", True]], "a double-click on the finding has nowhere to go"
-    assert (seen["rules"], seen["layers"], seen["features"], seen["rule_errors"]) == (14, 24, 74, [])
+    assert (seen["rules"], seen["layers"], seen["features"], seen["rule_errors"]) == (15, 24, 74, [])
 
 
 def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
@@ -1388,7 +1387,7 @@ def test_recalculating_lengths_fixes_it_and_validates_again(tutorial):
     for field in ("duzina_m", "total_len_m"):
         assert cable["after"][field] == pytest.approx(320.128, abs=1e-3)
     assert seen["rows"] == []
-    assert seen["panel_summary"] == "No issues found — 14 rules ran over 24 layers, 74 features."
+    assert seen["panel_summary"] == "No issues found — 15 rules ran over 24 layers, 74 features."
 
 
 def test_smart_selection_picks_the_two_ends(tutorial):

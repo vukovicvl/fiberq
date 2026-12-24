@@ -239,6 +239,7 @@ SLACK_FIELD_ALIASES: Dict[str, str] = {
     "lokacija": "Location",
     "cable_layer_id": "Cable layer ID",
     "cable_fid": "Cable feature ID",
+    "cable_uuid": "Cable FiberQ UUID",
     "strana": "Side",
     "napomena": "Note",
     "fiberq_uuid": "FiberQ UUID",
@@ -260,6 +261,7 @@ FIBER_BREAK_FIELD_ALIASES: Dict[str, str] = {
     "naziv": "Name",
     "cable_layer_id": "Cable layer ID",
     "cable_fid": "Cable feature ID",
+    "cable_uuid": "Cable FiberQ UUID",
     "distance_m": "Distance (m)",
     "segments_hit": "Segments hit",
     "vreme": "Time",
@@ -374,12 +376,20 @@ ROUTE_FIELDS: List[FieldDefinition] = [
     _uuid_field(),
 ]
 
+# cable_uuid, on the slack and fibre break rosters, is the cable's FiberQ ID
+# (core/cable_links.py). It carries on_demand=True as branch_index does: the
+# project-open step adds the column to file layers (GeoPackage, shapefile,
+# GeoJSON and other files QGIS reads through OGR) and to memory layers, never
+# to a database table, and FiberQ's own new layers are created with it, while
+# make_city_project.py skips it, so the benchmark dataset's content digest
+# does not move.
 SLACK_FIELDS: List[FieldDefinition] = [
     FieldDefinition("tip", "Type", "text", ""),
     FieldDefinition("duzina_m", "Length", "double", 0.0, units="m"),
     FieldDefinition("lokacija", "Location", "text", "", value_map=SLACK_LOCATION_VALUE_MAP),
     FieldDefinition("cable_layer_id", "Cable layer ID", "text", ""),
     FieldDefinition("cable_fid", "Cable feature ID", "int", 0),
+    FieldDefinition("cable_uuid", "Cable FiberQ UUID", "text", "", on_demand=True),
     FieldDefinition("strana", "Side", "text", "", value_map=SLACK_SIDE_VALUE_MAP),
     FieldDefinition("napomena", "Note", "text", ""),
     _uuid_field(),
@@ -465,6 +475,7 @@ FIBER_BREAK_FIELDS: List[FieldDefinition] = [
     FieldDefinition("naziv", "Name", "text", ""),
     FieldDefinition("cable_layer_id", "Cable layer ID", "text", ""),
     FieldDefinition("cable_fid", "Cable feature ID", "int", 0),
+    FieldDefinition("cable_uuid", "Cable FiberQ UUID", "text", "", on_demand=True),
     FieldDefinition("distance_m", "Distance", "double", 0.0, units="m"),
     FieldDefinition("segments_hit", "Segments hit", "int", 0),
     FieldDefinition("vreme", "Time", "text", ""),

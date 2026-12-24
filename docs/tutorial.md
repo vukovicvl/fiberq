@@ -40,7 +40,8 @@ table below it two cables show Linden Street in the column Relation. Close the w
 to Outdoor OTB 1: click its **Edit**.
 *You will see* the window **Latent elements - editing** with the elements along the cable: its two
 ends, JC 1 and Outdoor OTB 1, marked NO, and between them TB 1, marked YES: the cable passes this
-terminal box without being cut. Click **Cancel**, then **Close**.
+terminal box without being cut. From FiberQ 1.8.0 the window leaves out the cable's own two ends.
+Click **Cancel**, then **Close**.
 
 **4. Check the design.** Click **Validate project**.
 *You will see* the **FiberQ validation** panel with one finding: Warning, rule D3, layer
@@ -53,7 +54,8 @@ still stores the length of an older, longer path. Double-click the finding to go
 rewritten from the drawn geometry.", "Underground cables: 1" and "Largest change: duzina_m 360.13
 -> 320.13 on Underground cables". Click **Yes**.
 *You will see* "Recalculated lengths on 1 feature(s)." FiberQ then validates again, because you
-validated in step 4: "Validation found no issues (14 rules, 24 layers)."
+validated in step 4: "Validation found no issues (15 rules, 24 layers)." FiberQ 1.7.0 runs 14 rules;
+rule D4 came in FiberQ 1.8.0.
 
 **6. Pick the ends of a new drop.** A new customer at Station Road 24 is waiting for service: its
 termination outlet, TO 2, has no cable yet (a label "82 m" near it, if your map shows one, belongs
@@ -81,8 +83,8 @@ cable on its short stretch north to TO 2: along Station Road it lies on two othe
 slack, a 20 m loop at each end.
 
 **9. Check again and save the report.** Click **Re-run** in the panel.
-*You will see* "Validation found no issues (14 rules, 24 layers)." and, in the panel, "No issues
-found — 14 rules ran over 24 layers, 77 features." Click **Export report…**, save
+*You will see* "Validation found no issues (15 rules, 24 layers)." and, in the panel, "No issues
+found — 15 rules ran over 24 layers, 77 features." Click **Export report…**, save
 `tutorial-validation.html` in the tutorial folder and open it in a web browser.
 *You will see* "Saved HTML report to tutorial-validation.html" in the message bar, and at the top
 of the report its verdict: "No errors — project is structurally sound".
@@ -116,7 +118,7 @@ come back in FiberQ's colours and with their labels, the other layers in QGIS's 
 and without labels. The import draws the service areas above most other layers, so they cover the
 customers' buildings, the poles, the aerial cables and most other elements inside them: untick
 **Service Area** in the Layers panel to see the poles and the aerial cables. Click **Validate
-project**: "Validation found no issues (14 rules, 24 layers)." The layers an import creates are
+project**: "Validation found no issues (15 rules, 24 layers)." The layers an import creates are
 temporary: save them to keep them (user guide, 2.2).
 
 What next: the [user guide](user-guide.md) covers every tool used here and the ones this

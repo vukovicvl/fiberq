@@ -16,7 +16,8 @@ from .base import (
 
 from qgis.PyQt.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 
-from ..core import interchange_fields as fm
+from ..core.cable_links import link_fields, slack_target, write_link
+from ..core.link_sync import fiberq_retotals
 from ..core.slack_manager import slack_operation
 from ..i18n import safe_format
 from ..models.schema import canonical_layer_name
@@ -367,8 +368,13 @@ class SlackPlaceTool(QgsMapTool):
         with OperationErrors(slack_operation(), self.iface, absorb=True) as errors:
             self._place_slack(self.toMapCoordinates(event.pos()), errors)
 
+    @fiberq_retotals()
     def _place_slack(self, p, errors) -> None:
-        """The body of :meth:`canvasReleaseEvent`, free to raise."""
+        """The body of :meth:`canvasReleaseEvent`, free to raise.
+
+        Inside :func:`~fiberq.core.link_sync.fiberq_retotals`: the cable is
+        re-totalled here, and not again by the slack layer's save.
+        """
         kl, kf, strana_val, place_pt = self._resolve(p)
 
         if kl is None:
@@ -391,7 +397,7 @@ class SlackPlaceTool(QgsMapTool):
             else:
                 lok = "Objekat"
 
-        vl = self._slack_layer()
+        vl = self._slack_layer(kl)
         if vl is None:
             errors.add(None, QCoreApplication.translate(
                 'FiberQSlack', "there is no optical slack layer to write to"))
@@ -400,8 +406,8 @@ class SlackPlaceTool(QgsMapTool):
         # R9: on a pre-1.0 project the pair is kabl_layer_id / kabl_fid.
         # Writing the modern name into such a layer raises KeyError, which is
         # how clicking a cable in an old project used to end the operation.
-        layer_id_field, fid_field = fm.cable_link_fields(vl.fields().names())
-        if not layer_id_field:
+        fields = link_fields(vl)
+        if not fields.layer_id:
             src = QT_TRANSLATE_NOOP(
                 'FiberQSlack',
                 "'{layer}' has no cable reference columns, so no slack was created")
@@ -415,8 +421,9 @@ class SlackPlaceTool(QgsMapTool):
         f["tip"] = self.params.get("tip", "Terminal")
         f["duzina_m"] = int(self.params.get("duzina_m", 20))
         f["lokacija"] = lok
-        f[layer_id_field] = cable_layer_id
-        f[fid_field] = cable_fid
+        # The pair, and the cable's FiberQ ID where the layer has the column
+        # and the ID names that cable (core/cable_links.py).
+        write_link(f, fields, kl, kf, link_layer=vl, errors=errors)
         f["strana"] = strana_val or "sredina"
 
         # Phase 0.1: Set UUID for FiberQ Designer
@@ -428,6 +435,7 @@ class SlackPlaceTool(QgsMapTool):
             # matched on the way back, so it is reported rather than shrugged off.
             errors.add(None, f"could not give the slack an identity: {describe(exc)}")
 
+        was_editing = vl.isEditable()
         vl.startEditing()
         if not vl.addFeature(f):
             errors.add(vl.name(), QCoreApplication.translate(
@@ -435,7 +443,7 @@ class SlackPlaceTool(QgsMapTool):
             return
         # WP5-FU-11: f comes back carrying the fid it was saved under, which
         # the undo record keeps instead of looking the slack up by its point.
-        if not commit_and_take_ids(vl, [f], errors):
+        if not commit_and_take_ids(vl, [f], errors, opened=not was_editing):
             return
         vl.triggerRepaint()
 
@@ -455,20 +463,26 @@ class SlackPlaceTool(QgsMapTool):
                 slack_operation(),
                 QCoreApplication.translate('FiberQSlack', "Slack saved."))
 
-    def _slack_layer(self):
-        """The layer to write the slack into, or None.
+    def _slack_layer(self, cable_layer=None):
+        """The layer to write the slack into, or None: for a loop on one of
+        ``cable_layer``'s cables, the slack layer that cable's slack total
+        counts (:func:`~fiberq.core.cable_links.slack_target`), made when
+        there is none.
 
         Issue #2: the plugin exposes this as ``_ensure_slack_layer`` and the
         SlackManager as ``ensure_slack_layer``.
         """
+        prefer = slack_target(QgsProject.instance(), cable_layer) if cable_layer is not None else None
         if self.plugin:
             for name in ('_ensure_slack_layer', 'ensure_slack_layer'):
                 maker = getattr(self.plugin, name, None)
                 if maker is not None:
-                    vl = maker()
+                    vl = maker(prefer=prefer)
                     if vl is not None:
                         return vl
                     break
+        if prefer is not None:
+            return prefer
         for lyr in QgsProject.instance().mapLayers().values():
             if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.geometryType() == QgsWkbTypes.GeometryType.PointGeometry and canonical_layer_name(lyr.name()) == "Optical slack":
                 return lyr

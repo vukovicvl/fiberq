@@ -475,8 +475,23 @@ def _check_near_miss(ctx):
 # ---------------------------------------------------------------------------
 
 def _check_orphan_elements(ctx):
-    """A node that sits near no cable and no route is probably stranded."""
+    """A node that sits near no cable and no route is probably stranded.
+
+    In an automatic transaction group whose edit session is open, every
+    read of a table shares one reader with QGIS's own reads of it, the map
+    render's among them, and a plain read of the poles gave a pole twice
+    and left others out: there each node layer is read plainly, and when
+    that read did not give every feature ID the provider holds, plainly once
+    more, and by feature ID when the second read did not either
+    (:func:`fiberq.utils.steady_reads.every_feature`). A node read so whose
+    FiberQ ID came blank is read again, on its own, for its finding: a read
+    of the table that asks for fewer columns and starts meanwhile blanks the
+    columns of the rows read after it.
+    """
     from qgis.core import QgsGeometry
+
+    from ..utils import steady_reads
+    from ..utils.uuid_utils import FIBERQ_UUID_FIELD, is_blank
 
     tol = ctx.config.tol
     linears = ctx.layers_for(*_LINEAR_LAYERS)
@@ -484,7 +499,10 @@ def _check_orphan_elements(ctx):
         return  # nothing to be connected to; not a finding
 
     for layer in ctx.layers_for(*_NODE_LAYERS):
-        for feat in layer.getFeatures():
+        with steady_reads.steady():
+            nodes = steady_reads.every_feature(layer)
+            steady = steady_reads.steadily_read(layer)
+        for feat in nodes:
             point = _first_point(feat.geometry())
             if point is None:
                 continue  # geometry health is E2's concern
@@ -504,6 +522,10 @@ def _check_orphan_elements(ctx):
                     break
             if attached:
                 continue
+            fiberq_uuid = _uuid_of(feat)
+            uuid_index = feat.fields().indexOf(FIBERQ_UUID_FIELD)
+            if steady and uuid_index >= 0 and is_blank(feat.attribute(uuid_index)):
+                fiberq_uuid = _uuid_of(layer.getFeature(feat.id()))
             src = QT_TRANSLATE_NOOP(
                 'ValidationRules', "Element is not on or near any cable or route (tolerance {tol})")
             yield ValidationIssue(
@@ -511,7 +533,7 @@ def _check_orphan_elements(ctx):
                 message=_safe_format(
                     QCoreApplication.translate('ValidationRules', src), src, tol=_fmt(tol)),
                 layer_name=layer.name(), layer_id=layer.id(),
-                feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
+                feature_id=feat.id(), fiberq_uuid=fiberq_uuid,
                 where=(point.x(), point.y()),
                 details={"tolerance": tol},
             )
@@ -522,10 +544,15 @@ def _check_orphan_elements(ctx):
 # ---------------------------------------------------------------------------
 
 def _fk_rows(ctx, canonical):
-    """Yield ``(layer, feat, cable_layer_id, cable_fid)`` for features carrying a
-    populated cable reference. Rows with no reference at all are skipped -- an
-    unlinked slack is incomplete (C1's concern), not a broken link."""
+    """Yield ``(layer, feat, cable_layer_id, cable_fid, cable_uuid)`` for features
+    carrying a populated cable reference: the pair, or (on a layer with the
+    ``cable_uuid`` column) the cable's FiberQ ID. Rows with no reference at all
+    are skipped -- an unlinked slack is incomplete (C1's concern), not a broken
+    link. A ``cable_uuid`` column of the user's own is not read
+    (:func:`~fiberq.core.cable_links.owns_link_column`)."""
     from qgis.core import NULL
+
+    from .cable_links import owns_link_column
 
     for layer in ctx.layers_for(canonical):
         names = set(layer.fields().names())
@@ -533,12 +560,19 @@ def _fk_rows(ctx, canonical):
         fid_field = _actual_field(names, "cable_fid")
         if not (layer_id_field and fid_field):
             continue
-        for feat in layer.getFeatures():
+        own = fm.CABLE_REFERENCE_FIELD in names and owns_link_column(layer)
+        uuid_field = fm.CABLE_REFERENCE_FIELD if own else ""
+        # Read whole first: the checks read the feature a row's pair names, in this layer when it names its own,
+        # and in an automatic transaction group whose layers edit, that read started this one over, endlessly.
+        for feat in list(layer.getFeatures()):
             raw_layer_id = feat.attribute(layer_id_field)
             raw_fid = feat.attribute(fid_field)
-            if _is_blank(raw_layer_id, NULL) and _is_blank(raw_fid, NULL):
+            raw_uuid = feat.attribute(uuid_field) if uuid_field else None
+            if _is_blank(raw_uuid, NULL):
+                raw_uuid = None
+            if _is_blank(raw_layer_id, NULL) and _is_blank(raw_fid, NULL) and raw_uuid is None:
                 continue
-            yield layer, feat, raw_layer_id, raw_fid
+            yield layer, feat, raw_layer_id, raw_fid, raw_uuid
 
 
 def _resolve_cable(ctx, raw_layer_id, raw_fid):
@@ -559,56 +593,147 @@ def _resolve_cable(ctx, raw_layer_id, raw_fid):
     return layer, (feat if feat.isValid() else None)
 
 
+def _cable_index(ctx):
+    """Every cable of the project by its FiberQ ID, built once per run when a row carries one."""
+    cached = ctx.cache.get("cable_index")
+    if cached is None:
+        from .cable_links import CableIndex
+        cached = ctx.cache["cable_index"] = CableIndex(ctx.project)
+    return cached
+
+
+def _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid):
+    """The cable a row with a Cable FiberQ UUID names (:mod:`fiberq.core.cable_links`)."""
+    return _cable_index(ctx).resolve(raw_uuid, raw_layer_id, raw_fid, layer)
+
+
 def _fk_checker(canonical, rule_id):
-    """Build the B1/B2 check for one layer -- both carry the identical FK shape."""
+    """Build the B1/B2 check for one layer -- both carry the identical FK shape.
+
+    A row with a Cable FiberQ UUID is checked by that ID first: no cable holds
+    it, or more than one does. A row without one by its pair, as before 1.8.0.
+    """
     def check(ctx):
-        for layer, feat, raw_layer_id, raw_fid in _fk_rows(ctx, canonical):
-            cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
-            if cable_layer is None:
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced cable layer {layer_id} is not in the project")
+        from .cable_links import AMBIGUOUS, GONE
+
+        for layer, feat, raw_layer_id, raw_fid, raw_uuid in _fk_rows(ctx, canonical):
+            details = {"cable_layer_id": str(raw_layer_id), "cable_fid": raw_fid}
+            if raw_uuid is not None:
+                status = _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid).status
+                if status == GONE:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "The referenced cable (FiberQ ID {uuid}) is not in the project")
+                elif status == AMBIGUOUS:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules',
+                        "The referenced cable's FiberQ ID {uuid} belongs to more than one feature (see B4)")
+                else:
+                    continue
                 message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src, layer_id=raw_layer_id)
-            elif cable_feat is None:
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced cable feature {fid} does not exist in layer {layer}")
-                message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src,
-                    fid=raw_fid, layer=cable_layer.name())
-            elif schema.canonical_layer_name(cable_layer.name()) not in _CABLE_LAYERS:
-                # Resolving is not enough: the reference must point at a *cable*.
-                # Found in the field -- a fiber break recorded against the Route
-                # layer, because the break tool searched every line layer. A
-                # break on a trench, or slack on a duct, is not a thing.
-                src = QT_TRANSLATE_NOOP(
-                    'ValidationRules', "Referenced layer {layer} is not a cable layer")
-                message = _safe_format(
-                    QCoreApplication.translate('ValidationRules', src), src,
-                    layer=cable_layer.name())
+                    QCoreApplication.translate('ValidationRules', src), src, uuid=str(raw_uuid).strip())
+                details["cable_uuid"] = str(raw_uuid).strip()
             else:
-                continue
+                cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+                if cable_layer is None:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced cable layer {layer_id} is not in the project")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src, layer_id=raw_layer_id)
+                elif cable_feat is None:
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced cable feature {fid} does not exist in layer {layer}")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src,
+                        fid=raw_fid, layer=cable_layer.name())
+                elif schema.canonical_layer_name(cable_layer.name()) not in _CABLE_LAYERS:
+                    # Resolving is not enough: the reference must point at a *cable*.
+                    # Found in the field -- a fiber break recorded against the Route
+                    # layer, because the break tool searched every line layer. A
+                    # break on a trench, or slack on a duct, is not a thing.
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules', "Referenced layer {layer} is not a cable layer")
+                    message = _safe_format(
+                        QCoreApplication.translate('ValidationRules', src), src,
+                        layer=cable_layer.name())
+                else:
+                    continue
             yield ValidationIssue(
                 rule_id=rule_id, severity=Severity.ERROR, category=_CAT_REFERENTIAL,
                 message=message,
                 layer_name=layer.name(), layer_id=layer.id(),
                 feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
                 where=_feature_xy(feat),
-                details={"cable_layer_id": str(raw_layer_id), "cable_fid": raw_fid},
+                details=details,
             )
     return check
 
 
+def _feature_named(layer_name, fid):
+    """A feature as a user reads it: "'Aerial cables' feature 4"."""
+    from .identity_sync import IdentityHolder, describe_holders
+    return describe_holders([IdentityHolder("", layer_name, fid)])
+
+
+def _other_cable(ctx, raw_layer_id, raw_fid, raw_uuid):
+    """``(layer, feature)`` of the cable a row's pair names, when that cable does not hold the row's Cable FiberQ
+    UUID; else None."""
+    pair_layer, pair_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+    if pair_feat is None or schema.canonical_layer_name(pair_layer.name()) not in _CABLE_LAYERS:
+        return None
+    if _cable_index(ctx).uuid_of(pair_layer.id(), pair_feat.id()) == str(raw_uuid).strip():
+        return None
+    return pair_layer, pair_feat
+
+
 def _check_fk_spatial(ctx):
     """A resolvable cable reference whose point sits far from that cable usually
-    means the cable was re-routed after the slack/break was placed."""
+    means the cable was re-routed after the slack/break was placed.
+
+    A row with a Cable FiberQ UUID is measured against the cable that ID names.
+    One whose pair names another existing cable, which does not hold that ID,
+    is reported as a conflict instead: FiberQ follows the Cable FiberQ UUID.
+    """
     from qgis.core import QgsGeometry
+
+    from .cable_links import OK
 
     tol = ctx.config.tol
     for canonical in _FK_LAYERS:
-        for layer, feat, raw_layer_id, raw_fid in _fk_rows(ctx, canonical):
-            _cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
-            if cable_feat is None:
-                continue  # broken links are B1/B2's finding, not this one
+        for layer, feat, raw_layer_id, raw_fid, raw_uuid in _fk_rows(ctx, canonical):
+            if raw_uuid is not None:
+                resolution = _resolve_by_uuid(ctx, layer, raw_uuid, raw_layer_id, raw_fid)
+                if resolution.status != OK:
+                    continue  # B1/B2's finding, not this one
+                holder = resolution.holder
+                other = _other_cable(ctx, raw_layer_id, raw_fid, raw_uuid)
+                if other is not None:
+                    pair_layer, pair_feat = other
+                    src = QT_TRANSLATE_NOOP(
+                        'ValidationRules',
+                        "{feature}: its cable reference names {pair_cable} and its Cable FiberQ UUID names "
+                        "{uuid_cable}; FiberQ follows the Cable FiberQ UUID")
+                    yield ValidationIssue(
+                        rule_id="B3", severity=Severity.WARNING, category=_CAT_REFERENTIAL,
+                        message=_safe_format(
+                            QCoreApplication.translate('ValidationRules', src), src,
+                            feature=_feature_named(layer.name(), feat.id()),
+                            pair_cable=_feature_named(pair_layer.name(), pair_feat.id()),
+                            uuid_cable=_feature_named(holder.layer_name, holder.fid)),
+                        layer_name=layer.name(), layer_id=layer.id(),
+                        feature_id=feat.id(), fiberq_uuid=_uuid_of(feat),
+                        where=_feature_xy(feat),
+                        details={"cable_uuid": str(raw_uuid).strip(), "cable_layer_id": str(raw_layer_id),
+                                 "cable_fid": raw_fid},
+                    )
+                    continue
+                cable_layer = ctx.project.mapLayer(holder.layer_id)
+                cable_feat = cable_layer.getFeature(holder.fid) if cable_layer is not None else None
+                if cable_feat is None or not cable_feat.isValid():
+                    continue
+            else:
+                _cable_layer, cable_feat = _resolve_cable(ctx, raw_layer_id, raw_fid)
+                if cable_feat is None:
+                    continue  # broken links are B1/B2's finding, not this one
             point = _first_point(feat.geometry())
             cable_geom = cable_feat.geometry()
             if point is None or cable_geom is None or cable_geom.isNull():
@@ -693,7 +818,7 @@ def _check_project_has_layers(ctx):
     """A project with no FiberQ layers has not been validated, only skipped.
 
     Every other rule iterates layers, so an empty or non-FiberQ project sails
-    through all thirteen and reports "no issues" -- which reads as a clean bill of
+    through all fourteen and reports "no issues" -- which reads as a clean bill of
     health for a project nothing was ever checked in.
     """
     if ctx.layers_for():
@@ -1015,6 +1140,184 @@ def _check_length_coherence(ctx):
 
 
 # ---------------------------------------------------------------------------
+# D4 -- a cable's slack total agrees with its slack loops
+# ---------------------------------------------------------------------------
+
+def _summable(slack_layer) -> bool:
+    """True when the loops of ``slack_layer`` can be summed: it has its cable reference columns and its length
+    column. FiberQ's slack totals refuse a cable whose slack layers lack one, so D4 leaves its cables alone."""
+    from .cable_links import link_fields
+
+    return bool(link_fields(slack_layer).layer_id and _actual_field(slack_layer.fields().names(), "duzina_m"))
+
+
+def _loop_metres(value, null):
+    """A loop's length as a slack total adds it: 0 for a blank one, None for one no number reads from (the slack
+    totals leave such a loop out, and say so)."""
+    if _is_blank(value, null):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slack_sums(index, slack_of):
+    """``{(cable layer id, cable fid): [metres, loops]}`` from one read of each slack layer of ``slack_of``,
+    ``{cable layer id: [its slack layers]}``.
+
+    Each loop counts toward the cables whose slack total counts it
+    (:meth:`fiberq.core.cable_links.CableIndex.slack_cables`), on a cable
+    layer whose slack layers it is in. Every loop counts: two loops that share
+    a FiberQ ID, as a QGIS paste leaves them, are two loops.
+    """
+    from qgis.core import NULL, QgsFeatureRequest
+
+    from .cable_links import link_fields
+
+    holding = {}
+    for cable_layer_id, slack_layers in slack_of.items():
+        for slack_layer in slack_layers:
+            holding.setdefault(slack_layer.id(), (slack_layer, set()))[1].add(cable_layer_id)
+    sums = {}
+    for slack_layer, cable_layer_ids in holding.values():
+        fields = link_fields(slack_layer)
+        length = _actual_field(slack_layer.fields().names(), "duzina_m")
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes([name for name in (fields.uuid, fields.layer_id, fields.fid, length) if name],
+                                      slack_layer.fields())
+        for feat in slack_layer.getFeatures(request):
+            metres = _loop_metres(feat.attribute(length), NULL)
+            if metres is None:
+                continue
+            value = feat.attribute(fields.uuid) if fields.uuid else None
+            for cable in index.slack_cables(value, feat.attribute(fields.layer_id), feat.attribute(fields.fid),
+                                            slack_layer):
+                if cable[0] in cable_layer_ids:
+                    found = sums.setdefault(cable, [0.0, 0])
+                    found[0] += metres
+                    found[1] += 1
+    return sums
+
+
+def _copied_cable(index, layer, fid, slack_of, named) -> bool:
+    """True for a cable of a copy of the cables, such as the Preview Map's or a backup GeoPackage's, which D4
+    leaves alone: one that no loop counts toward (the caller asks only then), whose FiberQ ID a cable of another
+    data source holds, as a copy holds every ID of the cables it copies, and whose layer no loop of its slack
+    layers names by its layer id. ``named`` keeps that last answer for each layer, read once, and only for such a
+    cable: a project with no copy reads nothing more. A cable layer its loops name is judged whole, a loop-less
+    cable of it too."""
+    value = index.uuid_of(layer.id(), fid)
+    if not value:
+        return False
+    sources = index.rules.sources
+    own = sources.get(layer.id())
+    if all(sources.get(holder.layer_id) == own for holder in index.holders(value)):
+        return False
+    if layer.id() not in named:
+        named[layer.id()] = _names_layer(slack_of[layer.id()], layer.id())
+    return not named[layer.id()]
+
+
+def _names_layer(slack_layers, layer_id) -> bool:
+    """True when a loop of ``slack_layers`` names the cable layer ``layer_id`` by its layer id (the pair)."""
+    from qgis.core import QgsExpression, QgsFeatureRequest
+
+    from .cable_links import link_fields
+
+    for slack_layer in slack_layers:
+        field = link_fields(slack_layer).layer_id
+        if not field:
+            continue
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setFilterExpression("%s = %s" % (QgsExpression.quotedColumnRef(field),
+                                                 QgsExpression.quotedValue(layer_id)))
+        request.setSubsetOfAttributes([field], slack_layer.fields())
+        if any(str(feat.attribute(field)) == layer_id for feat in slack_layer.getFeatures(request)):
+            return True
+    return False
+
+
+def _check_slack_totals(ctx):
+    """A cable's stored slack total should be the sum of the slack loops that name it.
+
+    The loops are counted as FiberQ's slack totals count them
+    (:mod:`fiberq.core.cable_links`): those of the cable layer's slack layers
+    (:func:`~fiberq.core.cable_links.slack_layers_of`), found without making
+    one, each toward the cable it names, by its Cable FiberQ UUID first. A
+    cable layer with no slack layer, or with one the slack totals cannot sum,
+    is skipped, and the run adds no layer and no column. A cable whose FiberQ
+    ID another cable holds too is B4's finding, and a loop whose cable cannot
+    be named is B1's. A copy's cable is left alone (:func:`_copied_cable`).
+    Only a finding's cable is read with its geometry.
+    """
+    from qgis.core import NULL, QgsFeatureRequest
+
+    from .cable_links import is_cable_layer, slack_layers_of, slack_total_field
+
+    cfg = ctx.config
+    slack_of = {}
+    cable_layers = []
+    for layer in ctx.layers_for(*_CABLE_LAYERS):
+        if not is_cable_layer(layer) or not slack_total_field(layer):
+            continue
+        slack_layers = slack_layers_of(ctx.project, layer)
+        if slack_layers and all(_summable(slack_layer) for slack_layer in slack_layers):
+            slack_of[layer.id()] = slack_layers
+            cable_layers.append(layer)
+    if not slack_of:
+        return
+    index = _cable_index(ctx)
+    sums = _slack_sums(index, slack_of)
+    shared = index.shared_cables()
+    named = {}
+    for layer in cable_layers:
+        field = slack_total_field(layer)
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes([field], layer.fields())
+        # Read whole first: a finding reads its cable again, and in an automatic transaction group whose layers
+        # edit, that read started this one over, endlessly.
+        for feat in list(layer.getFeatures(request)):
+            if (layer.id(), feat.id()) in shared:
+                continue  # B4's finding
+            if (layer.id(), feat.id()) not in sums and _copied_cable(index, layer, feat.id(), slack_of, named):
+                continue  # a copy's cable
+            metres, loops = sums.get((layer.id(), feat.id()), (0.0, 0))
+            raw = feat.attribute(field)
+            stored = _as_number(raw, NULL)
+            if _is_blank(raw, NULL):
+                if not loops:
+                    continue
+                src = QT_TRANSLATE_NOOP(
+                    'ValidationRules',
+                    "{field} is empty but should equal the {count} slack loop(s) that name this cable ({expected})")
+            elif stored is None or _disagrees(stored, metres, cfg):
+                src = QT_TRANSLATE_NOOP(
+                    'ValidationRules',
+                    "{field} ({stored}) should equal the {count} slack loop(s) that name this cable ({expected})")
+            else:
+                continue
+            hint = QT_TRANSLATE_NOOP(
+                'ValidationRules',
+                "FiberQ totals the cable again when one of its slack loops is added, deleted, given another length "
+                "or moved to another cable and the slack layer is saved, except in a project that uses transaction "
+                "groups. Or type the sum into {field}, and update total_len_m to match.")
+            cable = layer.getFeature(feat.id())
+            yield ValidationIssue(
+                rule_id="D4", severity=Severity.WARNING, category=_CAT_DOMAIN,
+                message=_safe_format(
+                    QCoreApplication.translate('ValidationRules', src), src,
+                    field=field, stored=_fmt(raw if stored is None else stored), count=loops,
+                    expected=_fmt(metres)),
+                layer_name=layer.name(), layer_id=layer.id(),
+                feature_id=feat.id(), fiberq_uuid=_uuid_of(cable),
+                where=_feature_xy(cable),
+                details={"field": field, "stored": stored, "expected": metres, "loops": loops},
+                fix_hint=_safe_format(QCoreApplication.translate('ValidationRules', hint), hint, field=field),
+            )
+
+
+# ---------------------------------------------------------------------------
 # E1 -- CRS consistency
 # ---------------------------------------------------------------------------
 
@@ -1253,6 +1556,14 @@ RULES = [
         default_severity=Severity.WARNING,
         check=_check_length_coherence,
         applies_to=tuple(_STORED_LENGTH_FIELD),
+    ),
+    ValidationRule(
+        id="D4",
+        title=QT_TRANSLATE_NOOP('ValidationRules', "Cable slack totals agree with their slack loops"),
+        category=_CAT_DOMAIN,
+        default_severity=Severity.WARNING,
+        check=_check_slack_totals,
+        applies_to=_CABLE_LAYERS,
     ),
     ValidationRule(
         id="E1",

@@ -17,6 +17,7 @@ from qgis.PyQt.QtCore import QCoreApplication, QObject, QT_TRANSLATE_NOOP, Qt, p
 from qgis.core import QgsEditorWidgetSetup, QgsExpression, QgsFeatureRequest, QgsVectorLayer
 
 # Phase 5.2: Logging
+from . import steady_reads
 from .errors import OperationErrors, check_commit
 from .logger import get_logger
 logger = get_logger(__name__)
@@ -109,6 +110,7 @@ SLACK_FIELD_ALIASES: Dict[str, str] = {
     "lokacija": "Location",
     "cable_layer_id": "Cable layer ID",
     "cable_fid": "Cable feature ID",
+    "cable_uuid": "Cable FiberQ UUID",
     "strana": "Side",
     "napomena": "Note",
     "fiberq_uuid": "FiberQ UUID",
@@ -136,6 +138,7 @@ FIBER_BREAK_FIELD_ALIASES: Dict[str, str] = {
     "naziv": "Name",
     "cable_layer_id": "Cable layer ID",
     "cable_fid": "Cable feature ID",
+    "cable_uuid": "Cable FiberQ UUID",
     "distance_m": "Distance (m)",
     "segments_hit": "Segments hit",
     "vreme": "Time",
@@ -367,7 +370,7 @@ def apply_cable_field_aliases(layer: QgsVectorLayer, migrate_values: bool = True
         _migrate_cable_type_values(layer)
 
 
-def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
+def _migrate_cable_type_values(layer: QgsVectorLayer, passes: int = 3) -> None:
     """
     Migrate old Serbian cable type values to English.
 
@@ -387,20 +390,44 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
     be asked for the old values directly, only those rows are read
     (``_old_cable_types_can_be_queried``).
 
+    In an automatic transaction group whose edit session is open the rows
+    are read with the layer's own read, once more when that read did not
+    give every row, and by feature ID when the second read did not either
+    (:func:`fiberq.utils.steady_reads.every_feature`), and read again,
+    ``passes`` reads at most, while an old value is left: a read of the
+    table that asks for fewer columns and starts meanwhile, the map
+    render's, blanks the columns of the rows read after it, which then keep
+    their old value.
+
     Args:
         layer: Cable layer to migrate
+        passes: Reads at most, in an open automatic transaction group
     """
     try:
         tip_idx = layer.fields().indexOf("tip")
         if tip_idx < 0:
             return
 
+        steady = False
         prefiltered = _old_cable_types_can_be_queried(layer)
         if prefiltered:
             # Flags first: setFlags() replaces them all, SubsetOfAttributes too.
             rows = layer.getFeatures(QgsFeatureRequest().setFlags(
                 QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx]).setFilterExpression(
                 f"{QgsExpression.quotedColumnRef('tip')} IN ('opticki', 'bakarnI')"))
+        elif steady_reads.in_open_transaction(layer):
+            # An automatic transaction group whose edit session is open: the
+            # map render after the change this restyle follows reads the same
+            # table through the reader a plain read shares, and the read lost
+            # rows (measured on a city-sized project). The provider's distinct
+            # values first, one query, and only where an old value is held,
+            # the rows, read by feature ID when two of the layer's own reads
+            # did not give them all, in the order of their IDs as before.
+            held = {str(value) for value in layer.uniqueValues(tip_idx) if value is not None}
+            if not held & {"opticki", "bakarnI"}:
+                return
+            steady = True
+            rows = _types_read_steadily(layer, tip_idx)
         else:
             rows = layer.getFeatures()
 
@@ -417,6 +444,8 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
             if new_val:
                 todo.append((feature.id(), new_val))
         if not todo:
+            if steady and passes > 1:
+                _migrate_cable_type_values(layer, passes - 1)
             return
         if prefiltered:
             # The provider's own order is fid order, the order the whole read
@@ -447,9 +476,35 @@ def _migrate_cable_type_values(layer: QgsVectorLayer) -> None:
             src = QT_TRANSLATE_NOOP('FiberQErrors', "Cable types")
             with OperationErrors(QCoreApplication.translate('FiberQErrors', src)) as errors:
                 check_commit(layer, errors)
+        elif steady and not refused and passes > 1:
+            _migrate_cable_type_values(layer, passes - 1)
 
     except Exception as e:
         logger.warning(f"Could not migrate the cable types in '{layer.name()}': {e}")
+
+
+def _types_read_steadily(layer: QgsVectorLayer, tip_idx: int) -> list:
+    """Every row of ``layer``, an open automatic transaction group's, with
+    its type, in the order of their IDs: the layer's own read, or a read by
+    feature ID when two of the layer's own reads did not give every row
+    (:func:`fiberq.utils.steady_reads.every_feature`); a row that came
+    without a type is read again, on its own.
+
+    A read of the table that asks for fewer columns and starts meanwhile --
+    the map render's, a snapping index's -- blanks the columns of the rows
+    read after it; a row read on its own asks for its column again.
+    """
+    # Flags first: setFlags() replaces them all, SubsetOfAttributes too.
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx])
+    with steady_reads.steady():
+        rows = list(steady_reads.every_feature(layer, request))
+    for number, feature in enumerate(rows):
+        value = feature.attribute(tip_idx)
+        if value is None or (hasattr(value, "isNull") and value.isNull()):
+            for again in layer.getFeatures(QgsFeatureRequest(feature.id()).setFlags(
+                    QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes([tip_idx])):
+                rows[number] = again
+    return rows
 
 
 def _old_cable_types_can_be_queried(layer: QgsVectorLayer) -> bool:
@@ -497,6 +552,17 @@ def apply_manhole_field_aliases(layer: QgsVectorLayer) -> None:
         logger.debug(f"Error in apply_manhole_field_aliases: {e}")
 
 
+def _link_aliases(layer: QgsVectorLayer, alias_map: Dict[str, str]) -> Dict[str, str]:
+    """``alias_map`` for a slack or fibre break layer: without ``cable_uuid`` when the layer's column of that
+    name is the user's own (:func:`fiberq.core.cable_links.owns_link_column`), which FiberQ leaves as it is."""
+    if layer is None or not layer.isValid() or layer.fields().indexOf("cable_uuid") < 0:
+        return alias_map
+    from ..core.cable_links import owns_link_column
+    if owns_link_column(layer):
+        return alias_map
+    return {name: alias for name, alias in alias_map.items() if name != "cable_uuid"}
+
+
 def apply_slack_field_aliases(layer: QgsVectorLayer) -> None:
     """
     Apply English field aliases and value maps to a slack layer.
@@ -505,7 +571,7 @@ def apply_slack_field_aliases(layer: QgsVectorLayer) -> None:
         layer: Optical slack layer
     """
     # Apply aliases
-    apply_field_aliases(layer, SLACK_FIELD_ALIASES)
+    apply_field_aliases(layer, _link_aliases(layer, SLACK_FIELD_ALIASES))
 
     # Apply value maps
     apply_value_map(layer, "lokacija", SLACK_LOCATION_VALUE_MAP)
@@ -687,7 +753,7 @@ def apply_fiber_break_aliases(layer: QgsVectorLayer) -> None:
     Args:
         layer: Fiber break layer
     """
-    apply_field_aliases(layer, FIBER_BREAK_FIELD_ALIASES)
+    apply_field_aliases(layer, _link_aliases(layer, FIBER_BREAK_FIELD_ALIASES))
 
     try:
         layer.updateFields()

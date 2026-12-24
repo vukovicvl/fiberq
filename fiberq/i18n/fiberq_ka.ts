@@ -414,6 +414,14 @@
     </message>
 </context>
 <context>
+    <name>FiberQCut</name>
+    <message>
+        <location filename="../addons/infrastructure_cut.py" line="130"/>
+        <source>A column was added to {layer} after {what}, so its values do not line up with the columns until {layer} is saved, and nothing was cut. Save {layer}, then cut it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>FiberQDrawings</name>
     <message>
         <location filename="../core/drawing_manager.py" line="333"/>
@@ -428,6 +436,11 @@
 </context>
 <context>
     <name>FiberQErrors</name>
+    <message>
+        <location filename="../core/cable_links.py" line="511"/>
+        <source>the GeoPackage is read-only</source>
+        <translation type="unfinished"></translation>
+    </message>
     <message>
         <location filename="../utils/errors.py" line="177"/>
         <source>{problem} (+{count} more). See Log Messages &gt; FiberQ for the details.</source>
@@ -2215,6 +2228,11 @@ Type: {type}</source>
     <message>
         <location filename="../core/undo_manager.py" line="50"/>
         <source>{count} of this feature&apos;s earlier values were refused by the layer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location filename="../core/undo_manager.py" line="220"/>
+        <source>FiberQ cannot tell which feature in {layer} it recorded, so nothing was removed: a save since then deleted, added or changed features in that layer, which can give its features new numbers</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

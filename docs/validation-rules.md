@@ -1,7 +1,7 @@
 # FiberQ validation rules
 
 FiberQ can audit a fibre design before it leaves your desk. **Plugins → FiberQ →
-Validate project** runs fourteen rules over the project and lists what it finds in
+Validate project** runs fifteen rules over the project and lists what it finds in
 a dockable panel; from there you can jump to any issue on the map or export the
 whole run as HTML, JSON or CSV.
 
@@ -105,13 +105,26 @@ Every slack loop records which cable it belongs to (`cable_layer_id` +
 `cable_fid`). This checks the reference resolves *and points at a cable*: the
 layer is in the project, it is a cable layer, and the feature is in it.
 
+From FiberQ 1.8.0 a loop also records the cable's FiberQ ID, in the column
+`cable_uuid` (Cable FiberQ UUID). A loop that has one is checked by that ID first,
+and its `cable_layer_id` + `cable_fid` then only pick one cable when several hold
+it. When no cable holds the ID the message is "The referenced cable (FiberQ ID …)
+is not in the project". When more than one does and `cable_layer_id` +
+`cable_fid` name none of them, it is "The referenced cable's FiberQ ID … belongs
+to more than one feature (see B4)". Cables in a copy of the cable layer kept in
+another data source under the same name, as the Preview Map's database copy is,
+count only when no other cable holds the ID. A loop with no Cable FiberQ UUID is
+checked by `cable_layer_id` + `cable_fid` alone.
+
 The layer check is not pedantry. A reference to a route or a duct resolves
 perfectly well, so without it a slack loop recorded against a trench reads as a
 valid link and the whole bill of materials inherits the error.
 
 **Typical causes:** the cable was deleted; the layer was removed or replaced; the
 project was rebuilt from parts; the feature was placed by clicking near a trench
-rather than the cable.
+rather than the cable. From FiberQ 1.8.0 a replaced layer is a cause only for a
+loop with no Cable FiberQ UUID: a loop that has one follows its cable into the
+layer added back. Two cables holding one FiberQ ID (B4) cause the second message.
 
 **What to do:** re-link the slack, or delete it. A slack whose cable is gone
 inflates the bill of materials for a cable that no longer exists.
@@ -119,7 +132,8 @@ inflates the bill of materials for a cable that no longer exists.
 ### B2 — Fiber break references an existing cable
 **Error · Fiber break**
 
-The same check for fibre-break records. A break recorded against the Route layer
+The same check for fibre-break records, from FiberQ 1.8.0 by the Cable FiberQ
+UUID first, as for B1. A break recorded against the Route layer
 is reported here: a fibre break is a break in a fibre, and before v1.4.0 the
 break tool would accept a click near any line — including a trench or a duct.
 
@@ -130,8 +144,17 @@ The reference resolves, but the feature sits far from the cable it names — bey
 tolerance. Usually the cable was re-routed after the slack or break was placed, so
 the link is stale even though it still points somewhere.
 
+From FiberQ 1.8.0 a feature with a Cable FiberQ UUID is measured against the
+cable that ID names. When its `cable_layer_id` + `cable_fid` name another cable,
+one that does not hold that ID, this rule reports the conflict instead, for
+example "'Optical slacks' feature 7: its cable reference names 'Underground
+cables' feature 2 and its Cable FiberQ UUID names 'Underground cables' feature 1;
+FiberQ follows the Cable FiberQ UUID". The slack totals follow the Cable FiberQ
+UUID too.
+
 **What to do:** move the feature onto its cable, or re-link it to the cable it is
-actually on now.
+actually on now. For a conflict, correct the reference that is wrong in the
+attribute table and save the layer.
 
 ### B4 — Feature identity present and unique
 **Error · every FiberQ layer**
@@ -291,6 +314,53 @@ the ellipsoid the CRS itself names — so D3 works in a geographic CRS too. Only
 CRS that names no ellipsoid at all is skipped, and D3 says so rather than
 comparing metres to map units.
 
+### D4 — Cable slack totals agree with their slack loops
+**Warning · Aerial cables, Underground cables**
+
+From FiberQ 1.8.0. The slack a cable stores (`slack_m`, or `slack` or `slacks_m`
+on an older layer) is the sum of the lengths of the slack loops that name it,
+within the same tolerance as D3. It is part of the cable you order: `total_len_m`
+is the laid length plus the slack, and the bill of materials adds it up.
+
+The loops are counted as FiberQ's own slack totals count them, so a total FiberQ
+has just written is one D4 reads as right. They are the loops in the slack layers
+stored with the cable layer (in the same GeoPackage, say) and in the layer the
+slack tools place loops in; a copy of the slack layer in another data source,
+such as the Preview Map's, is not counted beside the one stored with the cables.
+A second layer reading the same table, such as the copy QGIS's Copy Layer and
+Paste Layer/Group make of the slack layer, adds none of its loops again; when
+every layer reading the table is filtered, the loops of each filter count once.
+Each loop counts toward the cable its Cable FiberQ UUID names, or, when it has
+none, the cable its `cable_layer_id` + `cable_fid` name. Every loop counts, two
+that share a FiberQ ID after a copy and paste included. For example: "slack_m (0)
+should equal the 2 slack loop(s) that name this cable (30)". An empty `slack_m` is
+fine on a cable no loop names; on one that loops name, D4 reports it as empty.
+
+D4 leaves alone what it cannot judge, and adds nothing to the project:
+
+- a project with no slack layer: there is nothing to sum, and none is made;
+- the cables of a layer whose slack layers lack a length column or the cable
+  reference columns, which FiberQ's slack totals do not sum either;
+- a cable whose FiberQ ID another cable holds too (B4), unless that other cable
+  is a copy in a second data source under the same FiberQ name, as the Preview
+  Map's database copy is;
+- a cable of a copy of the cables, such as the Preview Map's or a backup
+  GeoPackage's, which holds the totals the cables had when it was made: one no
+  loop counts toward, whose FiberQ ID a cable of another data source holds, in
+  a layer no loop names by its layer id;
+- a loop whose cable reference does not resolve (B1).
+
+**Typical causes:** a loop added, deleted, measured again or moved to another
+cable with QGIS's own tools in a FiberQ older than 1.8.0, or in a project that
+uses transaction groups (Project Properties → Data Sources); a slack typed by
+hand; a project assembled from parts.
+
+**What to do:** FiberQ totals the cable again when one of its slack loops is
+added, deleted, given another length or moved to another cable and the slack
+layer is saved, except in a project that uses transaction groups. Or type the sum
+into `slack_m`, and update `total_len_m` to match. **Recalculate lengths** never
+changes slack.
+
 ---
 
 ## E — Coordinate systems and geometry health
@@ -368,7 +438,7 @@ project validates it the same way. A project that has none uses the defaults:
 | Setting | Default | Meaning |
 |---|---|---|
 | `tol` | `5.0` | snap tolerance, in map units, for the A-rules and B3 |
-| `length_rel_tol` | `0.01` | a stored length agrees with the geometry within this fraction of it (D3, and **Recalculate lengths**)… |
+| `length_rel_tol` | `0.01` | a stored length agrees with the geometry within this fraction of it (D3, and **Recalculate lengths**), and a cable's slack total with its loops (D4)… |
 | `length_abs_tol` | `0.5` | …or within this many metres, whichever is larger |
 | `disabled_rules` | none | rule ids that do not run; the panel names them under its summary, as "Skipped by this project's settings: A2, B2", and a report lists them as **Rules skipped** (HTML) or `run.rules_skipped` (JSON) |
 | `severity_overrides` | none | rule id → `error`, `warning` or `info`, for every issue that rule reports |

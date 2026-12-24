@@ -93,7 +93,7 @@ def test_clean_result_says_so(qgis_app):
 def test_clean_result_states_what_it_covered(qgis_app):
     """"No issues found" must carry its evidence.
 
-    A user who cannot tell "fourteen rules examined 15 layers" from "no rule
+    A user who cannot tell "fifteen rules examined 15 layers" from "no rule
     found anything to look at" has no reason to trust either. Reported from the
     field on a real project that was in fact clean.
     """

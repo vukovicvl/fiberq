@@ -18,7 +18,7 @@ the nearer leg, and ``m`` is where its foot lies along the cable. GEOS gives the
 they are compared to within 1e-9.
 """
 import pytest
-from qgis.core import (Qgis, QgsAnnotationLayer, QgsCoordinateTransformContext, QgsVectorFileWriter,
+from qgis.core import (Qgis, QgsAnnotationLayer, QgsCoordinateTransformContext, QgsFields, QgsVectorFileWriter,
                        QgsVectorLayer)
 
 from support.core_env import CoreIface, canvas_not_rendering, clean_project, is_null, memory_layer, wired_plugin
@@ -199,6 +199,35 @@ def test_a_multipart_cable_measures_m_along_its_parts(project, plugin):
     ])
     for way, found in _ways(plugin, layer, feature).items():
         assert [row[2:] for row in _short(found)] == _near([("ODF-10", 10.0, 2.0), ("ODF-250", 150.0, 2.0)]), way
+
+
+def test_only_a_layer_that_gives_a_candidate_is_asked_for_its_fiberq_id_column(project, plugin, monkeypatch):
+    """A closure and an OTB along a cable, each layer keeping its fiberq_uuid column in another place, and an ODF
+    off the cable: afresh and through the index, each candidate carries its own element's FiberQ ID, and only the
+    two layers that give one are asked where that column is, once each per search (before, the search afresh
+    asked the ODF layer too, as it asked every placing layer it met)."""
+    layer, feature = _cable(project, "LineString (0 0, 100 0)")
+    _points(project, "Joint Closures", [("Point (40 1)", {"naziv": "JC-40", "fiberq_uuid": "u-jc"})],
+            fields=("naziv", "fiberq_uuid"))
+    _points(project, "OTB", [("Point (60 1)", {"fiberq_uuid": "u-otb", "naziv": "OTB-60"})],
+            fields=("fiberq_uuid", "oznaka", "naziv"))
+    _points(project, "ODF", [("Point (500 500)", {"naziv": "ODF-far", "fiberq_uuid": "u-odf"})],
+            fields=("naziv", "fiberq_uuid"))
+    asked = []
+    real = QgsFields.indexFromName
+
+    def counted(fields, name):
+        if name == "fiberq_uuid":
+            asked.append(name)
+        return real(fields, name)
+
+    monkeypatch.setattr(QgsFields, "indexFromName", counted)
+    found = _ways(plugin, layer, feature)
+    monkeypatch.undo()
+
+    for way, candidates in found.items():
+        assert [(c["naziv"], c["fiberq_uuid"]) for c in candidates] == [("JC-40", "u-jc"), ("OTB-60", "u-otb")], way
+    assert len(asked) == 4, "the two layers that give a candidate, once in each of the two searches"
 
 
 # ---------------------------------------------------------------------------

@@ -246,6 +246,25 @@
       "y": 5400100.0
     },
     {
+      "category": "domain",
+      "details": {
+        "expected": 30.0,
+        "field": "slack_m",
+        "loops": 2,
+        "stored": 0.0
+      },
+      "feature_id": 1,
+      "fiberq_uuid": "fe1b0000-0000-4000-8000-000000000004",
+      "fix_hint": "FiberQ totals the cable again when one of its slack loops is added, deleted, given another length or moved to another cable and the slack layer is saved, except in a project that uses transaction groups. Or type the sum into slack_m, and update total_len_m to match.",
+      "layer": "Underground cables",
+      "layer_id": "Underground_cables_ce6fc3ff_f814_4143_a914_f6bd5d375f07",
+      "message": "slack_m (0) should equal the 2 slack loop(s) that name this cable (30)",
+      "rule_id": "D4",
+      "severity": "warning",
+      "x": 1900140.0,
+      "y": 5400000.0
+    },
+    {
       "category": "topology",
       "details": {
         "endpoint": "start",
@@ -284,7 +303,7 @@
     "schema_version": "1.0"
   },
   "run": {
-    "plugin_version": "1.5.0",
+    "plugin_version": "1.7.0",
     "rule_errors": [],
     "rules_run": [
       "A1",
@@ -299,6 +318,7 @@
       "D1",
       "D2",
       "D3",
+      "D4",
       "E1",
       "E2"
     ],
@@ -308,7 +328,7 @@
   "summary": {
     "by_category": {
       "completeness": 1,
-      "domain": 4,
+      "domain": 5,
       "identity": 1,
       "referential": 3,
       "topology": 5
@@ -319,7 +339,7 @@
       "Optical slack": 2,
       "Poles": 3,
       "Route": 1,
-      "Underground cables": 2
+      "Underground cables": 3
     },
     "by_rule": {
       "A1": 3,
@@ -333,14 +353,15 @@
       "D1": 1,
       "D2": 1,
       "D3": 1,
+      "D4": 1,
       "E2": 1
     },
     "by_severity": {
       "error": 4,
       "info": 1,
-      "warning": 9
+      "warning": 10
     },
     "passed": false,
-    "total": 14
+    "total": 15
   }
 }

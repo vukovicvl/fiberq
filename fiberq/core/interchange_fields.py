@@ -136,6 +136,9 @@ SLACK_FIELDS: Dict[str, str] = {
     "lokacija": "location",
     "strana": "side",
     "napomena": "note",
+    # FiberQ's own column since 1.8.0: the cable's FiberQ ID, under its
+    # canonical name (core/cable_links.py). The export prefers it to the pair.
+    "cable_uuid": "cable_uuid",
 }
 
 DUCT_FIELDS: Dict[str, str] = {
@@ -207,6 +210,7 @@ FIBER_BREAK_FIELDS: Dict[str, str] = {
     "distance_m": "distance_m",
     "segments_hit": "segments_hit",
     "vreme": "recorded_at",
+    "cable_uuid": "cable_uuid",
 }
 
 #: roster id -> stored-name mapping.

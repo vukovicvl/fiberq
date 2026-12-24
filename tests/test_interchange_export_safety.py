@@ -15,6 +15,9 @@ Unclaimed (WP3 code), found in the v1.6.0 review. Measured on 3.22, 3.44 and
   value when they matched exactly (an own `name` beside `naziv` was merged into
   it, an own `cable_uuid` on a slack layer was overwritten).
 
+From FiberQ 1.8.0 `cable_uuid` on a slack or fibre break layer is FiberQ's own
+column, and the export writes the value it holds.
+
 Results are read back with sqlite3 as plain data.
 """
 import hashlib
@@ -232,26 +235,35 @@ def test_an_own_column_with_fiberqs_name_keeps_its_value(project, tmp_path):
     assert _extras(out, "ODF") == {"u1": {"name": "own"}, "u2": {}}
 
 
-def test_an_own_cable_uuid_on_a_slack_layer_is_not_overwritten(project, tmp_path):
+def test_a_slack_layers_cable_uuid_is_exported_as_it_is_stored(project, tmp_path):
+    """From FiberQ 1.8.0 a slack or fibre break layer's ``cable_uuid`` is FiberQ's own column, the FiberQ ID of
+    the cable the loop names (core/cable_links.py). The export writes the value the column holds, before the one
+    its pair resolves to, and keeps no copy of it in fq_extra_json. Before, it was a column of the user's own
+    with FiberQ's name, kept there while the pair's cable was written."""
     cables = QgsVectorLayer("LineString?crs=EPSG:4326&field=fiberq_uuid:string(64)",
                             "Underground cables", "memory")
-    cable = QgsFeature(cables.fields())
-    cable.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(LON, LAT),
-                                                  QgsPointXY(LON + 0.01, LAT)]))
-    cable.setAttribute("fiberq_uuid", "c1")
-    ok, (cable,) = cables.dataProvider().addFeatures([cable])
+    features = []
+    for value, dy in (("c1", 0.0), ("c2", 0.001)):
+        cable = QgsFeature(cables.fields())
+        cable.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(LON, LAT + dy),
+                                                      QgsPointXY(LON + 0.01, LAT + dy)]))
+        cable.setAttribute("fiberq_uuid", value)
+        features.append(cable)
+    ok, (first, _second) = cables.dataProvider().addFeatures(features)
     assert ok
     project.addMapLayer(cables)
     slack = _layer(project, UUID + "&field=cable_layer_id:string&field=cable_fid:integer"
                    "&field=cable_uuid:string", "Optical slack",
-                   [{"fiberq_uuid": "s1", "cable_layer_id": cables.id(), "cable_fid": cable.id(),
-                     "cable_uuid": "own-ref"}])
+                   [{"fiberq_uuid": "s1", "cable_layer_id": cables.id(), "cable_fid": first.id(),
+                     "cable_uuid": "c2"}])
     out = tmp_path / "b.gpkg"
 
-    assert _write(project, out, [cables, slack]).ok
+    result = _write(project, out, [cables, slack])
 
-    assert _rows(out, 'SELECT cable_uuid FROM "Optical slack"') == [("c1",)]
-    assert _extras(out, "Optical slack") == {"s1": {"cable_uuid": "own-ref"}}
+    assert result.ok, result.errors
+    assert _rows(out, 'SELECT cable_uuid FROM "Optical slack"') == [("c2",)]
+    assert _extras(out, "Optical slack") == {"s1": {}}
+    assert not [warning for warning in result.warnings if "cable_uuid" in warning], result.warnings
 
 
 @pytest.mark.parametrize("row, carried", [

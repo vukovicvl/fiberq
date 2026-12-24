@@ -34,6 +34,8 @@ from ..i18n import safe_format
 from ..utils.compat import save_file_name, save_style_to_database
 from ..utils.errors import OperationErrors, check_commit, describe
 from ..utils.logger import PLUGIN_NAME, get_logger
+from .cable_links import keep_links_across_renumber
+from .link_sync import fiberq_retotals
 from .gpkg_target import (
     NOTHING, file_identity, gpkg_target_problem, plan_tables, read_contents, same_file,
     sqlite_fold, styled_tables, table_name_for, table_state, unambiguous, used_tables,
@@ -491,6 +493,21 @@ def _written_as_read(layer, fids):
     return True
 
 
+def _saved_first(layers, errors) -> list:
+    """The positions in ``layers`` of the layers a save may move: every one still being edited is saved here
+    first, all of them before the caller moves the first one.
+
+    A slack loop or fibre break added or changed with QGIS's own tools, and
+    not saved yet, takes its cable's FiberQ ID when its layer is saved
+    (:mod:`fiberq.core.link_sync`), from the cable its feature number names.
+    Saved only after its cable layer had moved, it read the numbers the move
+    gave, which name another cable once a deleted cable has left a gap: the
+    loop took that cable's ID, and that cable's slack total took the loop. A
+    layer whose save fails is left out, to be neither written nor repointed.
+    """
+    return [index for index, layer in enumerate(layers) if not layer.isEditable() or check_commit(layer, errors)]
+
+
 class ExportManager:
     """
     Centralized export management for FiberQ plugin.
@@ -705,13 +722,15 @@ class ExportManager:
     # GEOPACKAGE OPERATIONS
     # =========================================================================
 
+    @fiberq_retotals()
     def save_all_layers_to_gpkg(self):
         """Export every vector layer to one GeoPackage and repoint the project at it.
 
-        Each layer is committed, written, and only then repointed, and each of
-        those three can fail on its own. They are collected rather than raised:
-        one unreadable layer out of twelve should not stop the other eleven
-        being saved, and the user needs to know which one it was.
+        Every layer is committed first, then each is written, and only then
+        repointed, and each of those three can fail on its own. They are
+        collected rather than raised: one unreadable layer out of twelve should
+        not stop the other eleven being saved, and the user needs to know which
+        one it was.
 
         **A layer whose commit fails is left alone entirely** -- not written and
         not repointed. Repointing it would swap the data source out from under
@@ -728,6 +747,23 @@ class ExportManager:
         **Auto-save's hook waits** (:func:`hold_auto_save`): a layer added
         while this plans, asks or writes would otherwise be written into the
         same file at once. It is taken the hook's own way once this is done.
+
+        **The slack loops and fibre breaks keep naming their cables**
+        (:func:`~fiberq.core.cable_links.keep_links_across_renumber`): the
+        writer numbers a memory layer's features from 1, and a layer built
+        again from the GeoPackage below QGIS 3.36 has another id. Every layer
+        is committed before the first one moves (:func:`_saved_first`), so a
+        loop or break the commit saves names its cable by the numbers it had
+        before the save. The keeper is told of each layer between its commit
+        and its write, and rewrites the cable references once every layer has
+        moved, under its own collector, so what follows the loop runs whatever
+        it meets.
+
+        **Slack totals** (:func:`~fiberq.core.link_sync.fiberq_retotals`): a
+        slack loop the user added, deleted or changed with QGIS's own tools
+        and had not saved yet is saved by the commit here, and its cable is
+        re-totalled once every layer has moved. The rewrite of the cable
+        references changes no cable's slack, so it re-totals nothing.
         """
         with hold_auto_save(), OperationErrors(GPKG_EXPORT, self.iface, absorb=True) as errors:
             prj = QgsProject.instance()
@@ -750,48 +786,54 @@ class ExportManager:
             moved = self._auto_save_moves(prj, gpkg_path)
             self._remember_target(prj, gpkg_path)
 
+            # Taken before the loop: a layer Save all has to build again from the
+            # GeoPackage is a new object, and the old one is deleted.
+            names = [layer.name() for layer in layers]
             saved = set()
-            for index, layer in enumerate(layers):
-                if layer.isEditable() and not check_commit(layer, errors):
-                    # Not written and not repointed: see the docstring.
-                    continue
+            # The slack loops and fibre breaks keep naming their cables while the
+            # layers move (core/cable_links.py).
+            with keep_links_across_renumber(prj, errors, layers, plan.kept) as links:
+                # Every layer committed before the first one moves; one whose
+                # commit failed is not written and not repointed: see the docstring.
+                for index in _saved_first(layers, errors):
+                    layer = layers[index]
+                    if index in plan.kept:
+                        # Already living in this file, so the commit above IS the
+                        # save. OGR refuses to overwrite a layer it has open
+                        # ("Cannot overwrite an OGR layer in place"), which is why
+                        # every second Save all used to warn once per layer while
+                        # the data on disk was perfectly correct.
+                        #
+                        # The style is not re-saved here. It is already in the
+                        # file's layer_styles table and nothing about it changed,
+                        # and on QGIS 3.22 saveStyleToDatabase over an existing
+                        # entry opens a MODAL prompt -- which in a headless or
+                        # scripted run never gets an answer.
+                        saved.add(index)
+                        continue
 
-                if index in plan.kept:
-                    # Already living in this file, so the commit above IS the
-                    # save. OGR refuses to overwrite a layer it has open
-                    # ("Cannot overwrite an OGR layer in place"), which is why
-                    # every second Save all used to warn once per layer while
-                    # the data on disk was perfectly correct.
-                    #
-                    # The style is not re-saved here. It is already in the
-                    # file's layer_styles table and nothing about it changed,
-                    # and on QGIS 3.22 saveStyleToDatabase over an existing
-                    # entry opens a MODAL prompt -- which in a headless or
-                    # scripted run never gets an answer.
+                    # The plan's name, from the file as it was read just before (and
+                    # again after the question). Nothing of FiberQ's can take one
+                    # meanwhile: auto-save's hook waits (hold_auto_save). Reading
+                    # the file's tables again before every layer cost Save all a read
+                    # of the file's whole schema per layer -- 2% against v1.5.0 at 24
+                    # layers, and growing with layers times tables -- for another
+                    # program writing the same file during the save, which it could
+                    # narrow and never close (the final benchmark's save_gpkg row).
+                    name = plan.tables[index]
+                    old = plan.offers.get(index) if plan.replace else None
+                    links.before_move(layer, gpkg_path, name)
+                    written = (self._write_over(layer, gpkg_path, name, old, errors) if old is not None
+                               else self._write_layer(layer, gpkg_path, name, errors))
+                    if not written:
+                        continue
+                    # Only once the write is in: a write that fails leaves the old
+                    # table's styles where they were (v1.6.0 QA Q18).
+                    if not self._clear_styles(layer, gpkg_path, name, errors, old is not None, styled):
+                        continue
+                    if not self._repoint(layer, prj, f"{gpkg_path}|layername={name}", errors):
+                        continue
                     saved.add(index)
-                    continue
-
-                # The plan's name, from the file as it was read just before (and
-                # again after the question). Nothing of FiberQ's can take one
-                # meanwhile: auto-save's hook waits (hold_auto_save). Reading
-                # the file's tables again before every layer cost Save all a read
-                # of the file's whole schema per layer -- 2% against v1.5.0 at 24
-                # layers, and growing with layers times tables -- for another
-                # program writing the same file during the save, which it could
-                # narrow and never close (the final benchmark's save_gpkg row).
-                name = plan.tables[index]
-                old = plan.offers.get(index) if plan.replace else None
-                written = (self._write_over(layer, gpkg_path, name, old, errors) if old is not None
-                           else self._write_layer(layer, gpkg_path, name, errors))
-                if not written:
-                    continue
-                # Only once the write is in: a write that fails leaves the old
-                # table's styles where they were (v1.6.0 QA Q18).
-                if not self._clear_styles(layer, gpkg_path, name, errors, old is not None, styled):
-                    continue
-                if not self._repoint(layer, prj, f"{gpkg_path}|layername={name}", errors):
-                    continue
-                saved.add(index)
 
             prj.setDirty(True)
 
@@ -801,7 +843,6 @@ class ExportManager:
 
             moved_to = (safe_format(_tr(_AUTO_SAVE_MOVED), _AUTO_SAVE_MOVED, file=os.path.basename(gpkg_path))
                         if moved else None)
-            names = [layer.name() for layer in layers]
             if not errors.failed:
                 push_saved(self.iface.messageBar(), GPKG_EXPORT,
                            safe_format(_tr(_SAVED), _SAVED, file=os.path.basename(gpkg_path)),
@@ -1135,6 +1176,12 @@ class ExportManager:
           :meth:`QgsMapLayer.setId` arrived in QGIS 3.36; below that the id
           cannot be kept, and the message says so rather than letting the user
           discover it.
+
+        From 1.8.0 the relation and latent-element stores name the cables and
+        elements by FiberQ ID too, and the keeping around the save
+        (:func:`fiberq.core.cable_links.keep_links_across_renumber`) brings their
+        layer ids and feature numbers up to date after it, from the FiberQ IDs
+        the moved layers held before the save.
         """
         fresh = QgsVectorLayer(uri, layer.name(), "ogr")
         if not fresh.isValid():
@@ -1204,6 +1251,7 @@ class ExportManager:
         if not written:
             errors.add("_fiberq_metadata", reason)
 
+    @fiberq_retotals()
     def export_one_layer_to_gpkg(self, layer, gpkg_path, errors=None, table=None, replacing=False):
         """Write one layer into the GeoPackage and point it at its new home.
 
@@ -1230,14 +1278,23 @@ class ExportManager:
             True when the data reached the GeoPackage **and** the layer now
             reads from it. A layer that returns False is still readable from
             wherever it was before.
+
+        A slack edit the layer's commit saves re-totals its cable once the
+        layer has moved, as in :meth:`save_all_layers_to_gpkg`.
         """
         if errors is not None:
-            return self._export_one_layer(layer, gpkg_path, errors, table, replacing)
-        with OperationErrors(GPKG_EXPORT, self.iface) as own:
-            return self._export_one_layer(layer, gpkg_path, own, table, replacing)
+            with keep_links_across_renumber(QgsProject.instance(), errors, [layer]) as links:
+                return self._export_one_layer(layer, gpkg_path, errors, table, replacing, links)
+        with OperationErrors(GPKG_EXPORT, self.iface) as own, \
+                keep_links_across_renumber(QgsProject.instance(), own, [layer]) as links:
+            return self._export_one_layer(layer, gpkg_path, own, table, replacing, links)
 
-    def _export_one_layer(self, layer, gpkg_path, errors, table=None, replacing=False):
-        """The body of :meth:`export_one_layer_to_gpkg`, given a collector."""
+    def _export_one_layer(self, layer, gpkg_path, errors, table=None, replacing=False, links=None):
+        """The body of :meth:`export_one_layer_to_gpkg`, given a collector.
+
+        ``links`` is the keeper of :func:`~fiberq.core.cable_links.keep_links_across_renumber`
+        the caller holds around its writes, told of the layer before it is written.
+        """
         if layer.isEditable() and not check_commit(layer, errors):
             # Uncommitted edits plus a repoint is how work disappears. R1's
             # docstring has the long version.
@@ -1255,6 +1312,8 @@ class ExportManager:
             errors.add(layer.name(), exc)
             return False
         old = name if replacing is True else (replacing or None)
+        if links is not None:
+            links.before_move(layer, gpkg_path, name)
         written = (self._write_over(layer, gpkg_path, name, old, errors) if old
                    else self._write_layer(layer, gpkg_path, name, errors))
         if not written:
@@ -1549,21 +1608,28 @@ def plan_gpkg_tables(layers, gpkg_path, iface, title, heading=GPKG_EXPORT):
     return em._plan(QgsProject.instance(), layers, gpkg_path, title, ["layer"] * len(layers), heading)
 
 
+@fiberq_retotals()
 def export_planned_layers(layers, gpkg_path, iface, errors, plan, plugin=None):
     """Write auto-save's ``layers`` where ``plan`` puts them; the indexes of the layers saved.
 
     Each as :func:`export_one_layer_to_gpkg` writes one, under the plan's
     name for it, as Save all does (see there why a name is not looked up
-    again before each write). ``plugin`` is how FiberQ Undo learns that the
+    again before each write, and when a slack total follows). Every layer is
+    committed before the first one moves, as Save all commits them
+    (:func:`_saved_first`). ``plugin`` is how FiberQ Undo learns that the
     layers moved (``_repoint``).
     """
     em = ExportManager(iface, plugin)
     saved = set()
-    for index, layer in enumerate(layers):
-        table = plan.tables[index]
-        replacing = plan.offers.get(index) if plan.replace else None
-        if em._export_one_layer(layer, gpkg_path, errors, table, replacing):
-            saved.add(index)
+    # The slack loops and fibre breaks keep naming their cables while the
+    # layers move (core/cable_links.py).
+    with keep_links_across_renumber(QgsProject.instance(), errors, layers) as links:
+        for index in _saved_first(layers, errors):
+            layer = layers[index]
+            table = plan.tables[index]
+            replacing = plan.offers.get(index) if plan.replace else None
+            if em._export_one_layer(layer, gpkg_path, errors, table, replacing, links):
+                saved.add(index)
     return saved
 
 

@@ -7,6 +7,8 @@ tube is opened to splice a few fibres. The cable's order of elements is kept
 as listed, and a bundle carries it in its ``fq_path_stop`` table.
 """
 
+from collections import Counter
+
 from qgis.PyQt.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -22,8 +24,11 @@ from qgis.PyQt.QtWidgets import (
 
 from qgis.core import QgsVectorLayer, QgsProject
 
+from ..core import link_entries
 from ..core.data_manager import PlacingElementIndex
 from ..core.interchange import latent_records
+from ..core.link_entries import (DETACHED, element_matches, element_uuid, is_detached_key, latent_keys_by_uuid,
+                                 latent_record, latent_record_key, record_uuid, set_aside_elements, uuid_text)
 from ..utils.batch import features_by_id
 
 # Phase 5.2: Logging
@@ -41,10 +46,14 @@ class LatentElementsDialog(QDialog):
         self.resize(820, 520)
 
         self.data = self.core._load_latent()
-        # Normalised once, not per row: every row asking latent_records for the
-        # whole store made opening the list quadratic again (WP4 PF-2).
-        self._records = latent_records(self.data)
-        self._rel_map = self.core._relation_name_by_cable()
+        self._records = self._read_records()
+        # Each cable's record is found by its FiberQ ID first (core/link_entries.py).
+        self._keys_by_uuid = latent_keys_by_uuid(self.data)
+        # The cables first: the relation names are read from them, each under its current pair.
+        self.cables = self.core.list_all_cables()
+        self._rel_map = self.core._relation_name_by_cable(self.cables)
+        # As list_all_cables gives it, already stripped text: latent_record_key reads it through uuid_text again.
+        self._held = {(c["layer_id"], int(c["fid"])): c.get("fiberq_uuid") for c in self.cables}
 
         layout = QVBoxLayout(self)
         self.tbl = QTableWidget()
@@ -61,7 +70,6 @@ class LatentElementsDialog(QDialog):
         layout.addWidget(btn_close)
 
     def _load_cables(self):
-        self.cables = self.core.list_all_cables()
         self.tbl.setRowCount(len(self.cables))
         # WP4 PF-2: one read per cable layer and one index of the elements,
         # instead of a scan of the cable's layer and a search of every element
@@ -115,12 +123,14 @@ class LatentElementsDialog(QDialog):
                 can_edit = len(cands) > 0
             btn.setEnabled(can_edit)
 
-            def open_edit(lyr=layer, feat=feat, cdict=c, row=row):
+            # QPushButton.clicked passes its checked flag first; it must not land in lyr.
+            def open_edit(_checked=False, lyr=layer, feat=feat, cdict=c, row=row):
                 try:
                     d = CablePitstopsDialog(self.core, lyr, feat, cdict, self.data)
                     if d.exec() == QDialog.DialogCode.Accepted:
                         # save updated data already saved in dialog; just refresh counts
-                        self._records = latent_records(self.data)
+                        self._records = self._read_records()
+                        self._keys_by_uuid = latent_keys_by_uuid(self.data)
                         m_cnt, sm_cnt = self._latent_counts_for_cable(cdict)
                         self.tbl.setItem(row, 3, QTableWidgetItem(str(m_cnt)))
                         self.tbl.setItem(row, 4, QTableWidgetItem(str(sm_cnt)))
@@ -129,12 +139,26 @@ class LatentElementsDialog(QDialog):
             btn.clicked.connect(open_edit)
             self.tbl.setCellWidget(row, 5, btn)
 
+    def _read_records(self):
+        """Every record of the store, ``{key: [elements]}``, read once per opening.
+
+        Normalised once, not per row: every row asking latent_records for the
+        whole store made opening the list quadratic again (WP4 PF-2). The
+        records set aside for cables that are gone are read too: a cable that
+        comes back with one's FiberQ ID finds it (core/link_entries.py).
+        """
+        records = latent_records(self.data)
+        records.update(set_aside_elements(self.data))
+        return records
+
     def _latent_counts_for_cable(self, c):
-        key = self.core._cable_key(c["layer_id"], c["fid"])
+        # The record keeping the cable's FiberQ ID, else the one under its key (core/link_entries.py).
+        key = latent_record_key(self.data, c["layer_id"], c["fid"], c.get("fiberq_uuid"), self._keys_by_uuid,
+                                held_at=lambda layer_id, fid: self._held.get((layer_id, fid), ""))
         # Through latent_records: a cable a v1.5.0 bundle import wrote is a list
         # of elements, not this dialog's {"elements": [...]}, and reading it as
         # the latter raised on every such cable.
-        elems = self._records.get(key, [])
+        elems = self._records.get(key, []) if key is not None else []
         m_cnt = sum(1 for e in elems if e.get("latent"))
         sm_cnt = sum(1 for e in elems if not e.get("latent"))
         return m_cnt, sm_cnt
@@ -177,17 +201,28 @@ class CablePitstopsDialog(QDialog):
         # double-click toggles
         self.tbl.itemDoubleClicked.connect(self._toggle_row)
 
+    def _cable_uuid(self):
+        """The FiberQ ID of the cable being edited: as listed, else read from its layer, found through the
+        project by the listed layer id."""
+        if "fiberq_uuid" in self.cable_dict:
+            return uuid_text(self.cable_dict.get("fiberq_uuid"))
+        return _held_at(self.cable_dict["layer_id"], self.cable_dict["fid"])
+
     def _load_elements(self):
         # candidates ordered
         cands = self.core._find_candidate_elements_for_cable(self.cable_layer, self.cable_feat)
-        key = self.core._cable_key(self.cable_dict["layer_id"], self.cable_dict["fid"])
-        record = (self.store.get("cables") or {}).get(key)
-        saved = latent_records({"cables": {key: record}}).get(key, [])
-        by_element = {}
+        # The cable's record: the one keeping its FiberQ ID, else the one under its key (core/link_entries.py).
+        self._found_key = latent_record_key(self.store, self.cable_dict["layer_id"], self.cable_dict["fid"],
+                                            self._cable_uuid(), held_at=_held_at)
+        record = latent_record(self.store, self._found_key)
+        saved = latent_records({"cables": {"record": record}}).get("record", []) if record is not None else []
+        by_element, by_uuid = {}, {}
         for element in saved:
             ident = _element_key(element)
             if ident is not None:
                 by_element.setdefault(ident, element)
+            if element_uuid(element):
+                by_uuid.setdefault(element_uuid(element), element)
         # The stored sequence, which Save keeps: it holds what this list does
         # not show -- an element more than the search distance from the line, a
         # manhole or pole (never a candidate), one a bundle import kept by
@@ -196,8 +231,15 @@ class CablePitstopsDialog(QDialog):
         self._initial = {}
         self.elements = []
         self.tbl.setRowCount(len(cands))
+        # A stored element is the candidate holding its FiberQ ID when no other candidate holds it, else the one at
+        # its pair: a copy of the element, holding its FiberQ ID, is not the element (core/link_entries.py).
+        listed = Counter(uuid_text(it.get("fiberq_uuid")) for it in cands)
         for i, it in enumerate(cands, start=1):
-            before = by_element.get((it["layer_id"], int(it["fid"])), {})
+            value = uuid_text(it.get("fiberq_uuid"))
+            before = by_uuid.get(value) if value and listed[value] == 1 else None
+            if before is None:
+                before = by_element.get((it["layer_id"], int(it["fid"])))
+                before = before if before is not None and element_matches(before, it) else {}
             latent = before.get("latent", False)
             self._initial[(it["layer_id"], int(it["fid"]))] = latent
             # Keep what the stored element carried beyond the four keys
@@ -214,21 +256,106 @@ class CablePitstopsDialog(QDialog):
             self.tbl.setItem(row, 2, QTableWidgetItem("YES" if self.elements[row]["latent"] else "NO"))
 
     def _on_save(self):
-        # save to store and project
-        key = self.core._cable_key(self.cable_dict["layer_id"], self.cable_dict["fid"])
-        rec = {"elements": merged_record(getattr(self, "_saved", []), self.elements,
-                                         getattr(self, "_initial", {}))}
+        # save to store and project, under the cable's key as it is now
+        layer_id, fid = self.cable_dict["layer_id"], int(self.cable_dict["fid"])
+        key = self.core._cable_key(layer_id, fid)
+        found = getattr(self, "_found_key", key)
+        project = QgsProject.instance()
+        cable_uuid = self._cable_uuid()
+        rows = [dict(row) for row in self.elements]
+        # Each element keeps its FiberQ ID where the ID names it alone (core/link_entries.py).
+        storable = link_entries.storable_uuids(
+            project, [(row.get("fiberq_uuid"), row["layer_id"], row["fid"]) for row in rows], kind="element")
+        for row in rows:
+            value = uuid_text(row.get("fiberq_uuid"))
+            if (value, row["layer_id"], int(row["fid"])) in storable:
+                row["element_uuid"] = value
+        rec = {"elements": merged_record(getattr(self, "_saved", []), rows, getattr(self, "_initial", {}))}
+        if cable_uuid and link_entries.storable_uuids(project, [(cable_uuid, layer_id, fid)]):
+            rec["cable_uuid"] = cable_uuid
         data = dict(self.store)
-        data.setdefault("cables", {})[key] = rec
+        cables = dict(data.get("cables") or {})
+        stored = data.get(DETACHED)
+        detached = dict(stored) if isinstance(stored, dict) else {}
+        if is_detached_key(found):
+            # Set aside when its cable was gone (core/link_entries.py): the cable is back, under this key.
+            detached.pop(found[1], None)
+        elif found is not None and found != key:
+            # Found by the cable's FiberQ ID under the key it had: it moves to the key it has now.
+            cables.pop(found, None)
+        if key != found and key in cables and not _move_aside(project, cables, key, detached):
+            QMessageBox.warning(self, "Latent elements",
+                                "The elements of another cable are stored under this cable's feature number and "
+                                "could not be moved to their own cable, so nothing was saved.")
+            return
+        cables[key] = rec
+        data["cables"] = cables
+        if detached:
+            data[DETACHED] = detached
+        elif isinstance(stored, dict):
+            data.pop(DETACHED, None)
         self.core._save_latent(data)
         self.store.clear()
         self.store.update(data)
         self.accept()
 
 
+def _held_at(layer_id, fid):
+    """The FiberQ ID the feature ``fid`` of the project's layer ``layer_id`` holds; '' for none."""
+    layer = QgsProject.instance().mapLayer(layer_id)
+    if not isinstance(layer, QgsVectorLayer) or layer.fields().indexOf("fiberq_uuid") < 0:
+        return ""
+    feature = layer.getFeature(int(fid))
+    return uuid_text(feature["fiberq_uuid"]) if feature.isValid() else ""
+
+
+def _move_aside(project, cables, key, detached, seen=None):
+    """Move the record under ``key``, another cable's, out of the way; False, with ``cables`` and ``detached``
+    unchanged, when it cannot be.
+
+    To the key of the saved cable its FiberQ ID names, the record under that
+    key moved aside first in the same way, each key once (``seen``); or, when
+    no cable holds its FiberQ ID, saved or not, into ``detached``, the
+    entry's part for the records of cables that are gone, under that ID
+    (core/link_entries.py), where the cable finds it if it comes back. Not
+    when it keeps no FiberQ ID, several cables or an unsaved one hold it,
+    ``detached`` already keeps a record under it, or the records want each
+    other's keys.
+    """
+    from ..core.cable_links import GONE, OK, resolve_links
+
+    seen = set() if seen is None else seen
+    if key in seen:
+        return False
+    seen.add(key)
+    record = cables[key]
+    value = record_uuid(record)
+    pair = link_entries.key_pair(key)
+    if not value or pair is None:
+        return False
+    resolution = resolve_links(project, {key: (value, pair[0], pair[1])})[key]
+    if resolution.status == GONE:
+        if any(uuid_text(kept) == value for kept in detached):
+            return False
+        detached[value] = cables.pop(key)
+        return True
+    if resolution.status != OK or resolution.holder.fid < 0:
+        return False
+    layer = project.mapLayer(resolution.holder.layer_id)
+    buffer = layer.editBuffer() if layer is not None else None
+    if buffer is not None and buffer.isFeatureAdded(resolution.holder.fid):
+        return False
+    target = link_entries.cable_key(resolution.holder.layer_id, resolution.holder.fid)
+    if target == key or (target in cables and not _move_aside(project, cables, target, detached, seen)):
+        return False
+    cables[target] = cables.pop(key)
+    return True
+
+
 #: Keys the editor rebuilds for every row it lists, or that only ordered a stored
-#: element. The row's position gives the order from here on.
-_ROW_KEYS = ("layer_id", "fid", "naziv", "latent", "layer_name", "distance", "order_index", "m")
+#: element. The row's position gives the order from here on. A row's
+#: ``fiberq_uuid`` is the listed element's own; what is stored is ``element_uuid``.
+_ROW_KEYS = ("layer_id", "fid", "naziv", "latent", "layer_name", "distance", "order_index", "m", "fiberq_uuid")
 _ORDER_KEYS = ("order_index", "m")
 
 
@@ -253,24 +380,36 @@ def merged_record(saved, rows, initial):
     the record goes in after the element listed before it. Position gives the
     order from here on, so the keys that ordered a stored element go.
     """
-    by_key = {}
+    by_key, by_uuid = {}, {}
     for row in rows:
         key = _element_key(row)
         if key is not None:
             by_key.setdefault(key, row)
+        if uuid_text(row.get("fiberq_uuid")):
+            by_uuid.setdefault(uuid_text(row.get("fiberq_uuid")), []).append(row)
+    # By FiberQ ID only where one row holds it: where a copy of the element holds it too, the row at the
+    # element's pair is the element's, as the editor showed it.
+    by_uuid = {value: held[0] for value, held in by_uuid.items() if len(held) == 1}
     changed = {key for key, row in by_key.items()
                if bool(row.get("latent")) != bool(initial.get(key, False))}
     merged, placed = [], set()
     for element in saved:
-        key = _element_key(element)
-        row = by_key.get(key) if key is not None else None
+        # The row holding the element's FiberQ ID, else the row at its pair (core/link_entries.py).
+        row = by_uuid.get(element_uuid(element)) if element_uuid(element) else None
+        if row is None:
+            row = by_key.get(_element_key(element)) if _element_key(element) is not None else None
+            row = row if row is not None and element_matches(element, row) else None
         if row is None:
             merged.append(_unordered(element))
             continue
+        key = _element_key(row)
         latent = row.get("latent") if key in changed else element.get("latent")
-        merged.append({**_carried(element), "layer_id": row["layer_id"], "fid": int(row["fid"]),
-                       "naziv": row.get("naziv") or element.get("naziv", ""),
-                       "latent": bool(latent)})
+        entry = {**_carried(element), "layer_id": row["layer_id"], "fid": int(row["fid"]),
+                 "naziv": row.get("naziv") or element.get("naziv", ""),
+                 "latent": bool(latent)}
+        if row.get("element_uuid") and not element_uuid(element):
+            entry["element_uuid"] = row["element_uuid"]
+        merged.append(entry)
         placed.add(key)
     previous = None
     for row in rows:

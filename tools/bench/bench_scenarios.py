@@ -14,6 +14,7 @@ Dev tooling. Never shipped: the plugin zip holds committed ``fiberq/`` files onl
 """
 import os
 import random
+import time
 
 from qgis.core import (Qgis, QgsFeature, QgsFeatureRequest, QgsGeometry, QgsPointXY,
                        QgsProject, QgsVectorLayer)
@@ -588,25 +589,38 @@ def _module(name):
     return importlib.import_module(name)
 
 
-def _install_hooks():
+def _slack_manager_of(link_sync, ctx):
+    """``{"slack_manager": ...}`` for a cable reference keeping that takes the plugin's slack manager, as initGui
+    gives it (v1.8.0's slack totals); ``{}`` for one that takes none."""
+    import inspect
+    if "slack_manager" not in inspect.signature(link_sync.install).parameters:
+        return {}
+    plugin = ctx["plugin"]
+    return {"slack_manager": lambda: plugin.slack_manager}
+
+
+def _install_hooks(ctx):
     """The commit-time hooks initGui installs, on whichever tree is measured; the callable that detaches them.
 
     The worker builds the plugin without ``initGui``, so no other row runs a
     commit-time hook. v1.7.0 has LengthSync alone, connected to the layers'
-    own commit signals; v1.8.0 runs the FiberQ ID sweep and LengthSync from one
-    commit dispatcher, in that order.
+    own commit signals; v1.8.0 runs the FiberQ ID sweep, the cable reference
+    keeping and LengthSync from one commit dispatcher, in that order, the
+    keeping with the slack manager of ``ctx``'s plugin where it takes one.
     """
     project = QgsProject.instance()
     length = _module("fiberq.core.length_sync").install(project)
     installed = [length]
     dispatch = _module("fiberq.core.commit_dispatch")
     if dispatch is not None:
-        identity = _module("fiberq.core.identity_sync")
-        hooks = [length]
+        first = []
+        identity, links = _module("fiberq.core.identity_sync"), _module("fiberq.core.link_sync")
         if identity is not None:
-            hooks.insert(0, identity.install(project))
-            installed.append(hooks[0])
-        installed.append(dispatch.install(project, hooks=hooks))
+            first.append(identity.install(project))
+        if links is not None:
+            first.append(links.install(project, **_slack_manager_of(links, ctx)))
+        installed += first
+        installed.append(dispatch.install(project, hooks=first + [length]))
 
     def detach():
         for hook in reversed(installed):
@@ -653,7 +667,7 @@ def _paste_commit(ctx, target, source=None):
     """Paste ``PASTED`` poles into ``target`` outside the timed region; time the commit of ``target``."""
     if source is None:
         source = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         assert target.startEditing()
         ids, _copies = _paste(source, target)
@@ -676,34 +690,66 @@ def _paste_commit(ctx, target, source=None):
     return run, after
 
 
-@scenario("hooked_place_commit", pf="FU-2", mutating=True, needs=("poles",),
-          post="the placed pole is saved with the FiberQ ID it was placed with")
-def sc_hooked_place_commit(ctx):
-    """The commit of one pole that FiberQ placed, with a FiberQ ID it generated, into an open edit session."""
+def _placed(layer, origin, offset):
+    """A new feature of ``layer`` at ``offset`` metres from ``origin``, with a FiberQ ID FiberQ generated."""
     from fiberq.utils.uuid_utils import set_feature_uuid
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(origin.x() + offset, origin.y() + offset)))
+    set_feature_uuid(feature)
+    return feature
+
+
+def _place_commit(ctx, other=None):
+    """Time the commit of one pole FiberQ placed into an open edit session; ``other`` holds an unsaved add meanwhile."""
     layer = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         origin = a_route_vertex()
-        feature = QgsFeature(layer.fields())
-        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(origin.x() + 3.0, origin.y() + 3.0)))
-        set_feature_uuid(feature)
+        if other is not None:
+            assert other.startEditing() and other.addFeature(_placed(other, origin, 6.0))
+        feature = _placed(layer, origin, 3.0)
         placed = str(feature["fiberq_uuid"])
         assert layer.startEditing() and layer.addFeature(feature)
         saved, disconnect = _committed(layer)
     except BaseException:
+        if other is not None and other.isEditable():
+            other.rollBack()
         detach()        # a row that cannot be built leaves no hook on the project
         raise
 
     def run():
         assert layer.commitChanges(), layer.commitErrors()
         assert [str(f["fiberq_uuid"]) for f in saved] == [placed], [f.attributes() for f in saved]
-        return {"saved": len(saved), "kept_its_id": True}
+        facts = {"saved": len(saved), "kept_its_id": True}
+        if other is not None:
+            assert other.isEditable() and len(other.editBuffer().addedFeatures()) == 1
+            facts["other_unsaved_adds"] = 1
+        return facts
 
     def after():
         disconnect()
+        if other is not None and other.isEditable():
+            other.rollBack()
         detach()
     return run, after
+
+
+@scenario("hooked_place_commit", pf="FU-2", mutating=True, needs=("poles",),
+          post="the placed pole is saved with the FiberQ ID it was placed with")
+def sc_hooked_place_commit(ctx):
+    """The commit of one pole that FiberQ placed, with a FiberQ ID it generated, into an open edit session."""
+    return _place_commit(ctx)
+
+
+@scenario("hooked_place_commit_other_open", pf="FU-20.8", mutating=True, needs=("poles", "manholes"),
+          post="the placed pole is saved with the FiberQ ID it was placed with; the manhole add stays unsaved")
+def sc_hooked_place_commit_other_open(ctx):
+    """``hooked_place_commit`` while the Manholes layer holds an unsaved add of its own.
+
+    The FiberQ ID sweep reads the other FiberQ layers through their edit
+    buffers, so an edit session open elsewhere is on the path being timed.
+    """
+    return _place_commit(ctx, other=role("manholes"))
 
 
 @scenario("hooked_paste_commit", pf="FU-2", mutating=True, needs=("poles",),
@@ -760,7 +806,7 @@ def sc_hooked_paste_commit_auto_keep(ctx):
     else:
         project.setAutoTransaction(True)
     layer = role("poles")
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     try:
         assert layer.startEditing()
         ids, copies = _paste(role("poles"), layer)
@@ -804,9 +850,10 @@ def _hooked(ctx, factory, ctx_k=None):
     ``after()``, or at once when the setup raises (a factory raises SystemExit
     on a dataset that cannot support its row). Which hooks ran is reported
     under ``_hooks``, left out of the digest: v1.7.0 runs LengthSync alone,
-    v1.8.0 the FiberQ ID sweep and LengthSync from one commit dispatcher.
+    v1.8.0 the FiberQ ID sweep, the cable reference keeping and LengthSync
+    from one commit dispatcher.
     """
-    detach = _install_hooks()
+    detach = _install_hooks(ctx)
     if ctx_k is not None:
         ctx = dict(ctx, k=ctx_k)
     try:
@@ -889,10 +936,85 @@ def sc_hooked_slack_generate_auto(ctx):
     return run, back_to_plain
 
 
-# --- controls: these must NOT change. They detect noise. ------------------
-@scenario("run_validation", control=True, needs=("route",),
+def _slack_delete_commit(ctx, count):
+    """Delete ``count`` slack loops with QGIS, each on a cable of its own, outside the timed region; time the commit
+    of the slack layer, with the hooks initGui installs."""
+    from fiberq.core.interchange_fields import cable_link_fields
+    project = QgsProject.instance()
+    slack = role("slack")
+    detach = _install_hooks(ctx)
+    commits = []
+    watched = []
+    try:
+        layer_id, fid = cable_link_fields(slack.fields().names())
+        assert layer_id, "the slack layer has no cable reference columns"
+        picked, cables = [], set()
+        for loop_fid in sorted_fids(slack):
+            loop = slack.getFeature(loop_fid)
+            cable = (str(loop[layer_id]), loop[fid])
+            if cable in cables or project.mapLayer(cable[0]) is None:
+                continue
+            cables.add(cable)
+            picked.append(loop_fid)
+            if len(picked) == count:
+                break
+        if len(picked) < count:
+            raise SystemExit("the dataset has %d slack loops on cables of their own, not %d" % (len(picked), count))
+        for cable_layer in {project.mapLayer(cable_layer_id) for cable_layer_id, _fid in cables}:
+            def committed(*_signal_extras):
+                commits.append(1)
+            cable_layer.afterCommitChanges.connect(committed)
+            watched.append((cable_layer, committed))
+        before = slack.featureCount()
+        assert slack.startEditing()
+        slack.beginEditCommand("Features deleted")
+        assert slack.deleteFeatures(picked)
+        slack.endEditCommand()
+    except BaseException:
+        if slack.isEditable():
+            slack.rollBack()
+        for cable_layer, committed in watched:
+            cable_layer.afterCommitChanges.disconnect(committed)
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert slack.commitChanges(), slack.commitErrors()
+        left = slack.featureCount()
+        assert left == before - len(picked), (before, left, len(picked))
+        # v1.8.0 re-totals the cables in one commit of their layer; v1.7.0 writes none.
+        return {"deleted": len(picked), "loops_left": left, "_cable_commits": len(commits), "_hooks": detach.hooks}
+
+    def after():
+        try:
+            for cable_layer, committed in watched:
+                cable_layer.afterCommitChanges.disconnect(committed)
+        finally:
+            detach()
+    return run, after
+
+
+@scenario("hooked_slack_delete_commit", pf="FU-18", mutating=True, needs=("underground", "slack"),
+          post="the deleted slack loop is saved")
+def sc_hooked_slack_delete_commit(ctx):
+    """The commit of one slack loop deleted with QGIS, with the hooks attached: v1.8.0 re-totals its cable."""
+    return _slack_delete_commit(ctx, 1)
+
+
+@scenario("hooked_slack_delete_commit_k", pf="FU-18", mutating=True, needs=("underground", "slack"),
+          post="the deleted slack loops are saved")
+def sc_hooked_slack_delete_commit_k(ctx):
+    """The same for loops on the run's ``--k`` cables (50 by default), one loop each, deleted with QGIS and saved at
+    once: v1.8.0 re-totals the cables in one commit of each cable layer."""
+    return _slack_delete_commit(ctx, int(ctx["k"]))
+
+
+# --- Validate project ---------------------------------------------------------
+@scenario("run_validation", needs=("route",),
           post="the same issue and rule-error counts every time")
 def sc_run_validation(ctx):
+    """Validate project on the whole dataset. A control until v1.8.0, which adds rule D4 here and checks cable
+    references by FiberQ ID: a cost of v1.8.0's, measured as any other row."""
     from fiberq.core.validation_manager import run_validation
 
     def run():
@@ -901,6 +1023,7 @@ def sc_run_validation(ctx):
     return run
 
 
+# --- controls: these must NOT change. They detect noise. ------------------
 @scenario("plan_recalculation", control=True, needs=("route",),
           post="the same plan every time; nothing is written")
 def sc_plan_recalculation(ctx):
@@ -934,13 +1057,183 @@ def sc_save_gpkg(ctx):
     return run
 
 
-@scenario("project_open", control=True, mutating=True,
+def _memory_copy(layer, gap=False):
+    """A memory layer of ``layer``'s name, fields and features, and ``{fid: copy's fid}``.
+
+    Without the GeoPackage's own ``fid`` column, as a layer FiberQ makes in
+    memory has none: the writer would take it for the fids. With ``gap``, a
+    placeholder feature is added first and deleted, so the copy's fids start at
+    2 and QGIS's writer numbers every feature after it again.
+    """
+    from qgis.core import QgsWkbTypes
+    uri = "%s?crs=%s" % (QgsWkbTypes.displayString(layer.wkbType()), layer.crs().authid())
+    copy = QgsVectorLayer(uri, layer.name(), "memory")
+    fields = [field for field in layer.fields() if field.name().lower() != "fid"]
+    assert copy.dataProvider().addAttributes(fields)
+    copy.updateFields()
+    if gap:
+        ok, (placeholder,) = copy.dataProvider().addFeatures([QgsFeature(copy.fields())])
+        assert ok and copy.dataProvider().deleteFeatures([placeholder.id()])
+    originals = sorted(layer.getFeatures(), key=lambda feature: feature.id())
+    clones = []
+    for feature in originals:
+        clone = QgsFeature(copy.fields())
+        clone.setGeometry(feature.geometry())
+        for field in fields:
+            clone.setAttribute(field.name(), feature[field.name()])
+        clones.append(clone)
+    ok, added = copy.dataProvider().addFeatures(clones)
+    assert ok
+    copy.updateExtents()
+    return copy, {original.id(): clone.id() for original, clone in zip(originals, added)}
+
+
+@scenario("save_all_memory", pf="FU-20.8", mutating=True, needs=("underground", "slack"),
+          post="a non-empty GeoPackage is written, with every layer")
+def sc_save_all_memory(ctx):
+    """``save_gpkg`` with the cable, slack and fibre break layers as memory layers, each cable layer with a gap.
+
+    The copies are made in the factory, untimed, and take the place of the
+    dataset's layers: a gap before the first cable, so the writer numbers every
+    cable again, and the loops and breaks naming the copies' cables. v1.8.0
+    keeps their cable references through the save (core/cable_links.py), which
+    is what this row measures; how many references name the cable they named
+    before is reported out of the digest, since v1.7.0 keeps none.
+    """
+    from fiberq.core.interchange_fields import cable_link_fields
+    plugin = ctx["plugin"]
+    target = ctx["save_path"]
+    if os.path.exists(target):          # as in save_gpkg: not part of the save
+        os.remove(target)
+    project = QgsProject.instance()
+    renumbered, cable_of = {}, {}
+    for layer in cable_layers():
+        copy, fids = _memory_copy(layer, gap=True)
+        uuids = {feature.id(): feature["fiberq_uuid"] for feature in copy.getFeatures()} \
+            if copy.fields().indexOf("fiberq_uuid") >= 0 else {}
+        renumbered[layer.id()] = (copy, fids)
+        project.removeMapLayer(layer.id())
+        project.addMapLayer(copy)
+        cable_of[copy.id()] = uuids
+    expected = []
+    for layer in [lyr for lyr in project.mapLayers().values() if lyr.name() in LINK_LAYER_NAMES]:
+        layer_id, fid = cable_link_fields(layer.fields().names())
+        copy, _fids = _memory_copy(layer)
+        if layer_id:
+            changes = {}
+            for feature in copy.getFeatures():
+                moved = renumbered.get(feature[layer_id])
+                if moved is None or feature[fid] not in moved[1]:
+                    continue
+                cable, number = moved[0], moved[1][feature[fid]]
+                changes[feature.id()] = {copy.fields().indexOf(layer_id): cable.id(),
+                                         copy.fields().indexOf(fid): number}
+                expected.append((copy.name(), feature.id(), cable_of[cable.id()].get(number)))
+            assert copy.dataProvider().changeAttributeValues(changes)
+        project.removeMapLayer(layer.id())
+        project.addMapLayer(copy)
+    assert expected, "no slack loop or fibre break names a cable"
+
+    def run():
+        plugin.save_all_layers_to_gpkg()
+        assert os.path.exists(target), "no file at the patched save path"
+        size = os.path.getsize(target)
+        assert size > 0, "the saved GeoPackage is empty"
+        return {"_bytes": size, "layers": len(QgsProject.instance().mapLayers()),
+                "_references": len(expected), "_references_kept": _references_kept(expected)}
+    return run
+
+
+def _references_kept(expected):
+    """How many of ``expected``'s rows, each (layer name, feature number, the FiberQ ID of the cable it named),
+    name after the save a cable that holds that FiberQ ID: each layer found once by its name, and read in one
+    request without geometry for all the rows or cables asked of it."""
+    from fiberq.core.interchange_fields import cable_link_fields
+    rows_of = {}
+    for name, row_fid, cable_uuid in expected:
+        rows_of.setdefault(name, {})[row_fid] = cable_uuid
+    named = {}      # cable layer id -> [(feature number, FiberQ ID)]
+    for name, rows in rows_of.items():
+        layer = layer_by_name(name)
+        layer_id, cable_fid = cable_link_fields(layer.fields().names())
+        request = (QgsFeatureRequest().setFilterFids(sorted(rows)).setFlags(QgsFeatureRequest.Flag.NoGeometry)
+                   .setSubsetOfAttributes([layer_id, cable_fid], layer.fields()))
+        for row in layer.getFeatures(request):
+            try:
+                number = int(row[cable_fid])
+            except (TypeError, ValueError):      # a blank one names no cable
+                continue
+            named.setdefault(row[layer_id], []).append((number, rows[row.id()]))
+    kept = 0
+    for cable_layer_id, pairs in named.items():
+        cable = QgsProject.instance().mapLayer(cable_layer_id) if isinstance(cable_layer_id, str) else None
+        if cable is None:
+            continue
+        request = (QgsFeatureRequest().setFilterFids(sorted({number for number, _uuid in pairs}))
+                   .setFlags(QgsFeatureRequest.Flag.NoGeometry).setSubsetOfAttributes(["fiberq_uuid"], cable.fields()))
+        held = {feature.id(): feature["fiberq_uuid"] for feature in cable.getFeatures(request)}
+        kept += sum(1 for number, cable_uuid in pairs if number in held and held[number] == cable_uuid)
+    return kept
+
+
+def _project_save(ctx, edit):
+    """Project > Save (``QgsProject.write`` of the dataset copy's own file), timed, with the hooks initGui installs.
+
+    The factory attaches the hooks and saves once, untimed: v1.8.0 heals the
+    relation and pass-through entries at the first save after the hooks are
+    attached (core/link_sync.py), and the timed save is a later one. With
+    ``edit``, a cable's attribute is then changed and its layer saved, untimed:
+    in v1.8.0 that save of a cable layer makes the next project save heal the
+    entries again, which is the save this row times. v1.7.0 runs no hook at a
+    project save, so A has nothing to run in either row.
+    """
+    project = QgsProject.instance()
+    detach = _install_hooks(ctx)
+    try:
+        assert project.write(), "the project could not be saved"
+        if edit:
+            cables = cable_layers()[0]
+            fid = sorted_fids(cables)[0]
+            index = cables.fields().indexOf("stanje_kabla")
+            if index < 0:
+                index = cables.fields().indexOf("naziv")
+            assert index >= 0, "the cable layer has no text column to change"
+            assert cables.startEditing()
+            assert cables.changeAttributeValue(fid, index, "bench %d" % fid)
+            assert cables.commitChanges(), cables.commitErrors()
+    except BaseException:
+        detach()        # a row that cannot be built leaves no hook on the project
+        raise
+
+    def run():
+        assert project.write(), "the project could not be saved"
+        return {"written": True, "dirty": project.isDirty(), "_hooks": detach.hooks}
+    return run, detach
+
+
+@scenario("project_save", mutating=True,
+          post="the project file is written and the project is not modified after it")
+def sc_project_save(ctx):
+    """A project save with nothing changed since the last one: v1.8.0 heals nothing (core/link_entries.py)."""
+    return _project_save(ctx, edit=False)
+
+
+@scenario("project_save_after_edit", mutating=True, needs=("underground",),
+          post="the project file is written and the project is not modified after it")
+def sc_project_save_after_edit(ctx):
+    """A project save after a cable's attribute was saved: v1.8.0 heals the relation and pass-through entries."""
+    return _project_save(ctx, edit=True)
+
+
+@scenario("project_open", mutating=True,
           post="every layer in the dataset comes back")
 def sc_project_open(ctx):
     """Read the project with the two hooks ``initGui`` wires, then migrate.
 
     The fresh copy is made in the factory, so the timed region is the read and
-    the migration pass -- not ``shutil.copy`` of an 8 MB GeoPackage.
+    the migration pass -- not ``shutil.copy`` of an 8 MB GeoPackage. A control
+    until v1.8.0, which adds the ``cable_uuid`` column to the slack and fibre
+    break layers here: a cost of v1.8.0's, measured as any other row.
     """
     from bench_support import copy_dataset, disable_project_snapping
     plugin = ctx["plugin"]
@@ -961,6 +1254,42 @@ def sc_project_open(ctx):
         count = len(project.mapLayers())
         assert count == expected, (count, expected)
         return {"layers": count}
+    return run
+
+
+@scenario("project_open_twice", pf="FU-20.8", mutating=True,
+          post="every layer in the dataset comes back on the second open")
+def sc_project_open_twice(ctx):
+    """``project_open`` of a copy already opened once, the open a user makes after the first.
+
+    The first open happens in the factory: v1.8.0 adds the ``cable_uuid``
+    column to the slack and fibre break layers there, once. The timed region
+    is the second read and migration pass, which has nothing left to add.
+    """
+    from bench_support import copy_dataset, disable_project_snapping
+    plugin = ctx["plugin"]
+    project = QgsProject.instance()
+    work, files = copy_dataset(ctx["data"], ctx["scratch"])
+    ctx["temp_dirs"].append(work)              # cleaned up with the session's copy
+    expected = ctx["layer_count"]
+
+    def open_once():
+        project.clear()
+        project.layersAdded.connect(plugin._on_layers_added)
+        try:
+            assert project.read(os.path.join(work, files["qgz"]))
+            plugin._run_schema_migrations()
+        finally:
+            project.layersAdded.disconnect(plugin._on_layers_added)
+        disable_project_snapping(project)
+        return len(project.mapLayers())
+
+    open_once()
+
+    def run():
+        count = open_once()
+        assert count == expected, (count, expected)
+        return {"layers": count, "_with_cable_uuid": len(_link_layers_with_cable_uuid())}
     return run
 
 
@@ -995,6 +1324,392 @@ def sc_branch_offset(ctx):
         groups, updated = counted
         return {"groups": int(groups), "updated": int(updated)}
     return run
+
+
+# --- v1.8.0: Cut infrastructure --------------------------------------------
+#: Where along the cable the click lands, as a share of its length: off the
+#: middle, so the two parts differ in length.
+CUT_AT = 0.4
+
+
+def _loops_per_cable(slack, cables):
+    """How many slack loops name each cable of ``cables``: {fid: loops}, by the reference the dataset stores with
+    each loop (``cable_layer_id`` and ``cable_fid``, under whichever names the dataset uses)."""
+    from fiberq.core.interchange_fields import actual_field
+    names = slack.fields().names()
+    layer_field, fid_field = actual_field(names, "cable_layer_id"), actual_field(names, "cable_fid")
+    if not layer_field or not fid_field:
+        raise SystemExit("the slack layer has no cable reference columns")
+    counts = {}
+    for loop in slack.getFeatures():
+        if str(loop[layer_field]) != cables.id():
+            continue
+        try:
+            fid = int(loop[fid_field])
+        except (TypeError, ValueError):
+            continue
+        counts[fid] = counts.get(fid, 0) + 1
+    return counts
+
+
+def _unnamed_cables(cables):
+    """The fids of the cables of ``cables`` that nothing names, lowest first, as the dataset stores what names a
+    cable, so that every tree measured picks the same: no slack loop or fibre break names one by its layer and
+    feature number or by its FiberQ ID, and the project's relations and pass-through records name it neither way."""
+    import json
+    from fiberq.core.interchange_fields import actual_field
+    project = QgsProject.instance()
+    by_pair, by_uuid = set(), set()
+
+    def text(value):
+        """Stripped text; '' for None, a NULL (a null QVariant on QGIS 3) and QGIS's unset value."""
+        if value is None or type(value).__name__ == "QgsUnsetAttributeValue":
+            return ""
+        if hasattr(value, "isNull") and value.isNull():
+            return ""
+        return str(value).strip()
+
+    def note(layer_id, fid, value):
+        if text(layer_id) == cables.id():
+            try:
+                by_pair.add(int(fid))
+            except (TypeError, ValueError):
+                pass
+        if text(value):
+            by_uuid.add(text(value))
+
+    for layer in project.mapLayers().values():
+        if layer.name() not in LINK_LAYER_NAMES or not hasattr(layer, "fields"):
+            continue
+        names = layer.fields().names()
+        layer_field, fid_field = actual_field(names, "cable_layer_id"), actual_field(names, "cable_fid")
+        uuid_field = "cable_uuid" if "cable_uuid" in names else None
+        for row in layer.getFeatures():
+            note(row[layer_field] if layer_field else None, row[fid_field] if fid_field else None,
+                 row[uuid_field] if uuid_field else None)
+    for key in ("Relacije/relations_v1", "LatentElements/latent_v1"):
+        raw = project.readEntry("StuboviPlugin", key, "")[0]
+        data = json.loads(raw) if raw else {}
+        for relation in data.get("relations") or []:
+            for member in relation.get("cables") or []:
+                note(member.get("layer_id"), member.get("fid"), member.get("member_uuid"))
+        for record_key, record in (data.get("cables") or {}).items():
+            layer_id, _colon, fid = str(record_key).rpartition(":")
+            note(layer_id, fid, record.get("cable_uuid") if isinstance(record, dict) else None)
+        for value in data.get("detached") or {}:       # set aside, under the FiberQ ID of a cable that is gone
+            note(None, None, value)
+    uuid_index = cables.fields().indexOf("fiberq_uuid")
+    found = []
+    for cable in cables.getFeatures():
+        value = text(cable.attribute(uuid_index)) if uuid_index >= 0 else ""
+        if cable.id() in by_pair or (value and value in by_uuid):
+            continue
+        if cable.geometry().isEmpty():
+            continue
+        found.append(cable.id())
+    if not found:
+        raise SystemExit("every underground cable is named by a loop, a break, a relation or a record")
+    return sorted(found)
+
+
+def _cut_cable(ctx, unnamed=False):
+    """One click of Cut infrastructure ``CUT_AT`` along the underground cable with the most slack loops, or with
+    ``unnamed`` along the first one nothing names (:func:`_unnamed_cables`)."""
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    iface = ctx["iface"]
+    cables = role("underground")
+    loops = _loops_per_cable(role("slack"), cables)
+    if unnamed:
+        fid = _unnamed_cables(cables)[0]
+    else:
+        if not loops:
+            raise SystemExit("no underground cable has a slack loop")
+        fid = min(loops, key=lambda key: (-loops[key], key))
+    cable = cables.getFeature(fid)
+    length = cable.geometry().length()
+    point = QgsPointXY(cable.geometry().interpolate(CUT_AT * length).asPoint())
+    canvas = centre_canvas(iface, point.x(), point.y())
+    iface.setActiveLayer(cables)
+    tool = InfrastructureCutTool(iface, ctx["plugin"])
+    # What the mouse move before the click leaves (canvasMoveEvent): the line
+    # it found and the point on it. The click cuts that line.
+    tool._last_preview_ok = True
+    tool._last_preview_layer, tool._last_preview_feat, tool._last_preview_point = cables, cable, point
+    event = release_event(canvas, point)
+    before = cables.featureCount()
+
+    def run():
+        tool.canvasReleaseEvent(event)
+        buffer = cables.editBuffer()
+        assert buffer is not None, "the click left the cable layer out of edit mode"
+        # A part is a feature the cut added or one whose shape it changed: the
+        # tree measured may keep the cable as one of them or replace it. Read
+        # from the edit buffer alone, so that the row times the click and no
+        # read of the layer's data source.
+        added = list(buffer.addedFeatures().values())
+        shapes = list(buffer.changedGeometries().values())
+        deleted = buffer.deletedFeatureIds()
+        after_count = before + len(added) - len(deleted)
+        assert after_count == before + 1 and len(added) + len(shapes) == 2, (
+            before, after_count, len(added), len(shapes))
+        total = sum(part.geometry().length() for part in added) + sum(shape.length() for shape in shapes)
+        assert abs(total - length) <= 1e-6 * length, (total, length)
+        queue = getattr(ctx["plugin"], "_pending_cuts", None)
+        queued = bool(queue is not None and queue._families)
+        assert not (unnamed and queued), "the cut of a cable nothing names was queued"
+        return {"parts": len(added) + len(shapes), "features_added": after_count - before, "_loops": loops.get(fid, 0),
+                "_kept_fid": fid not in deleted, "_queued": queued}
+
+    def after():
+        iface.setActiveLayer(None)
+        if cables.isEditable():
+            cables.rollBack()
+    return run, after
+
+
+@scenario("cut_cable", mutating=True, needs=("underground", "slack"),
+          post="one click cuts the cable in two parts whose lengths add up to the cable's")
+def sc_cut_cable(ctx):
+    """One click of Cut infrastructure on a cable with slack loops, with the commit-time hooks initGui installs
+    attached: the plan of the cut, the slack totals of its two parts and the edit command.
+
+    The click uses the line the mouse move before it found, as the tool does.
+    The tool never saves, so of the hooks only LengthSync's live path, which
+    follows a change of shape in an open session, can run; ``after()``
+    discards the cut.
+    """
+    return _hooked(ctx, _cut_cable)
+
+
+@scenario("cut_cable_unnamed", mutating=True, needs=("underground", "slack"),
+          post="one click cuts the cable in two parts whose lengths add up to the cable's, and queues nothing")
+def sc_cut_cable_unnamed(ctx):
+    """``cut_cable`` on the first cable nothing names (:func:`_unnamed_cables`): v1.8.0 looks for what names the
+    cable and, finding nothing, queues nothing for the save."""
+    return _hooked(ctx, lambda inner: _cut_cable(inner, unnamed=True))
+
+
+#: How long a saved cut's row turns the event loop at most for the queue of cut cables to empty, in seconds.
+CUT_SAVE_LIMIT_S = 60.0
+
+
+def _automatic_groups(on):
+    """Put the project in "Automatic transaction groups", or back to its default with every layer's edits
+    rolled back first (QGIS refuses to change the mode while a layer is editable)."""
+    project = QgsProject.instance()
+    if not on:
+        for layer in project.mapLayers().values():
+            if getattr(layer, "isEditable", lambda: False)():
+                layer.rollBack()
+    if hasattr(project, "setTransactionMode"):
+        mode = Qgis.TransactionMode.AutomaticGroups if on else Qgis.TransactionMode.Disabled
+        assert project.setTransactionMode(mode), "QGIS refused the transaction mode %s" % mode
+    else:
+        project.setAutoTransaction(on)
+
+
+def _in_automatic_groups(ctx, factory):
+    """``factory``'s row with the project in "Automatic transaction groups", set before the row is built, so
+    before ``_hooked`` attaches the hooks too, and put back in ``after()``, or at once when the setup raises."""
+    _automatic_groups(True)
+    try:
+        run, after = factory(ctx)
+    except BaseException:
+        _automatic_groups(False)
+        raise
+
+    def back():
+        try:
+            after()
+        finally:
+            _automatic_groups(False)
+    return run, back
+
+
+def _feature_count(layer):
+    """``layer``'s features. While a layer of a transaction group is editable, QGIS's ``featureCount()`` is not
+    its count (1 for a cable layer of 209 rows after one cut, measured on QGIS 4.4), so such a layer is counted
+    by reading it, without geometry or attributes."""
+    provider = layer.dataProvider()
+    if layer.isEditable() and provider is not None and provider.transaction() is not None:
+        request = QgsFeatureRequest().setNoAttributes().setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        return sum(1 for _feature in layer.getFeatures(request))
+    return layer.featureCount()
+
+
+def _cut_save(ctx, count):
+    """``count`` clicks of Cut infrastructure, each ``CUT_AT`` along one of the ``count`` underground cables with
+    the most slack loops, outside the timed region; then time the save of the cable layer and the event loop
+    turned until the queue of cut cables is empty."""
+    from qgis.PyQt.QtCore import QCoreApplication
+    from fiberq.addons.infrastructure_cut import InfrastructureCutTool
+    project = QgsProject.instance()
+    iface, plugin = ctx["iface"], ctx["plugin"]
+    cables = role("underground")
+    loops = _loops_per_cable(role("slack"), cables)
+    picked = sorted(loops, key=lambda key: (-loops[key], key))[:count]
+    if len(picked) < count:
+        raise SystemExit("the dataset has %d underground cables with slack loops, not %d" % (len(picked), count))
+    tool = InfrastructureCutTool(iface, plugin)
+    iface.setActiveLayer(cables)
+    before = cables.featureCount()
+    for fid in picked:
+        cable = cables.getFeature(fid)
+        point = QgsPointXY(cable.geometry().interpolate(CUT_AT * cable.geometry().length()).asPoint())
+        canvas = centre_canvas(iface, point.x(), point.y())
+        tool._last_preview_ok = True
+        tool._last_preview_layer, tool._last_preview_feat, tool._last_preview_point = cables, cable, point
+        tool.canvasReleaseEvent(release_event(canvas, point))
+    buffer = cables.editBuffer()
+    assert buffer is not None, "the clicks left the cable layer out of edit mode"
+    net = len(buffer.addedFeatures()) - len(buffer.deletedFeatureIds())
+    assert net == count, (net, count)
+    queue = getattr(plugin, "_pending_cuts", None)
+
+    def waiting():
+        return queue is not None and bool(queue._families)
+
+    def run():
+        assert cables.commitChanges(), cables.commitErrors()
+        limit = time.perf_counter() + CUT_SAVE_LIMIT_S
+        while waiting() and time.perf_counter() < limit:
+            QCoreApplication.processEvents()
+        assert not waiting(), "the queue of cut cables did not empty in %.0f s" % CUT_SAVE_LIMIT_S
+        after_count = _feature_count(cables)
+        assert after_count == before + count, (before, after_count, count)
+        return {"cuts": count, "cables": after_count, "_queued": queue is not None,
+                "_loops": sum(loops[fid] for fid in picked)}
+
+    def after():
+        iface.setActiveLayer(None)
+        for other in project.mapLayers().values():
+            if getattr(other, "isEditable", lambda: False)():
+                other.rollBack()
+    return run, after
+
+
+@scenario("cut_save", mutating=True, needs=("underground", "slack"),
+          post="the cut cable is saved and the queue of cut cables is empty")
+def sc_cut_save(ctx):
+    """The save of one cut cable with slack loops, and what follows it until the queue of cut cables is empty:
+    v1.8.0 moves the loops, the fibre breaks and the entries that named the cable to its parts after the save,
+    with the commit-time hooks initGui installs attached."""
+    return _hooked(ctx, lambda inner: _cut_save(inner, 1))
+
+
+@scenario("cut_save_5", mutating=True, needs=("underground", "slack"),
+          post="the five cut cables are saved and the queue of cut cables is empty")
+def sc_cut_save_5(ctx):
+    """``cut_save`` with five cables cut before one save."""
+    return _hooked(ctx, lambda inner: _cut_save(inner, 5))
+
+
+@scenario("cut_save_auto", mutating=True, needs=("underground", "slack"),
+          post="the cut cable is saved and the queue of cut cables is empty")
+def sc_cut_save_auto(ctx):
+    """``cut_save`` in "Automatic transaction groups": the whole GeoPackage is one group."""
+    return _in_automatic_groups(ctx, lambda inner: _hooked(inner, lambda hooked: _cut_save(hooked, 1)))
+
+
+@scenario("cut_save_5_auto", mutating=True, needs=("underground", "slack"),
+          post="the five cut cables are saved and the queue of cut cables is empty")
+def sc_cut_save_5_auto(ctx):
+    """``cut_save_5`` in "Automatic transaction groups"."""
+    return _in_automatic_groups(ctx, lambda inner: _hooked(inner, lambda hooked: _cut_save(hooked, 5)))
+
+
+def _foreign_commit(ctx):
+    """One point added to a layer of the user's own, a table written into the dataset copy's GeoPackage outside
+    the timed region; time the save of that layer."""
+    from qgis.core import QgsCoordinateTransformContext, QgsVectorFileWriter
+    project = QgsProject.instance()
+    poles = role("poles")
+    path = poles.source().split("|")[0]
+    survey = QgsVectorLayer("Point?crs=%s&field=note:string" % poles.crs().authid(), "survey", "memory")
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "my_survey_points"
+    options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    written = QgsVectorFileWriter.writeAsVectorFormatV3(survey, path, QgsCoordinateTransformContext(), options)
+    assert written[0] == QgsVectorFileWriter.WriterError.NoError, written
+    layer = QgsVectorLayer("%s|layername=my_survey_points" % path, "My survey points", "ogr")
+    assert layer.isValid(), "the survey table could not be read back"
+    project.addMapLayer(layer)
+    assert layer.startEditing()
+    point = QgsFeature(layer.fields())
+    point.setGeometry(QgsGeometry.fromPointXY(poles.extent().center()))
+    point.setAttribute("note", "surveyed")
+    assert layer.addFeature(point)
+
+    def run():
+        assert layer.commitChanges(), layer.commitErrors()
+        assert layer.featureCount() == 1, layer.featureCount()
+        return {"saved": layer.featureCount()}
+    return run, None
+
+
+@scenario("hooked_foreign_commit_auto", pf="FU-2", mutating=True, needs=("poles",),
+          post="the point added to a layer that is not FiberQ's is saved")
+def sc_hooked_foreign_commit_auto(ctx):
+    """The save of one point added to a layer of the user's own, a table of the dataset's GeoPackage, in
+    "Automatic transaction groups", with the hooks attached.
+
+    The whole GeoPackage is one group, so the save commits every layer of the
+    group, and the hooks run for the FiberQ layers in it, which nothing
+    changed.
+    """
+    return _in_automatic_groups(ctx, lambda inner: _hooked(inner, _foreign_commit))
+
+
+# --- v1.8.0: the dataset variant with a blank cable_uuid column ------------
+#: The layers a slack loop or a fibre break is kept in, by every name the dataset may use.
+LINK_LAYER_NAMES = LAYER_ALIASES["slack"] + ("Opticke_rezerve", "Fiber break", "Prekid vlakna")
+
+#: The rows run again on the variant. The column is blank, so v1.8.0's readers
+#: still name each cable by its pair, while its writers look the cable's FiberQ
+#: ID up among the cables before storing it; v1.7.0 ignores the column.
+CABLE_UUID_ROWS = (
+    "slack_click", "slack_generate", "run_validation", "latent_open",
+    "hooked_place_commit", "hooked_paste_commit", "hooked_paste_commit_memory",
+    "hooked_paste_commit_cross_layer", "hooked_paste_commit_auto_keep", "hooked_manhole_click",
+    "hooked_slack_click", "hooked_lay_cable", "hooked_slack_generate", "hooked_slack_generate_auto",
+)
+
+
+def _link_layers_with_cable_uuid():
+    """The slack and fibre break layers of the project that have a ``cable_uuid`` column."""
+    found = []
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.name() in LINK_LAYER_NAMES and hasattr(layer, "fields") and layer.fields().indexOf("cable_uuid") >= 0:
+            found.append(layer)
+    return found
+
+
+def _add_blank_cable_uuid():
+    """Add a blank ``cable_uuid`` column to the slack and fibre break layers, through their data source."""
+    from fiberq.utils.compat import FieldType, new_field
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.name() not in LINK_LAYER_NAMES or not hasattr(layer, "fields"):
+            continue
+        if layer.fields().indexOf("cable_uuid") < 0:
+            assert layer.dataProvider().addAttributes([new_field("cable_uuid", FieldType.String)])
+            layer.updateFields()
+    assert _link_layers_with_cable_uuid(), "the dataset has no slack or fibre break layer"
+
+
+def _on_cable_uuid_dataset(factory):
+    """``factory``'s row on the dataset variant: the blank column is added before the row is built, untimed."""
+    def variant(ctx):
+        _add_blank_cable_uuid()
+        return factory(ctx)
+    variant.__doc__ = factory.__doc__
+    return variant
+
+
+for _base in CABLE_UUID_ROWS:
+    _spec = REGISTRY[_base]
+    scenario(_base + "_cable_uuid", pf=_spec.pf, control=_spec.control, mutating=True,
+             post=_spec.post, needs=_spec.needs)(_on_cable_uuid_dataset(_spec.factory))
 
 
 def names(include_controls=True):

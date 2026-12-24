@@ -320,7 +320,7 @@ def check_commit(layer, errors, what=None) -> bool:
     return False
 
 
-def commit_and_take_ids(layer, features, errors, what=None) -> bool:
+def commit_and_take_ids(layer, features, errors, what=None, opened=False) -> bool:
     """:func:`check_commit`, after which each of ``features`` carries the fid it was saved under.
 
     WP5-FU-11. ``addFeature`` gives a feature the id it has in the edit
@@ -341,11 +341,41 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
     feature this cannot match keeps its temporary id, and the commit's answer
     is :func:`check_commit`'s either way. In an automatic transaction group
     ``addFeature`` writes at once and gives the saved fid itself, and nothing
-    here changes it.
+    here changes it. A shapefile is packed at a save that deletes features
+    (:func:`packs_on_save`), after the commit listed its adds, so the fids
+    listed then are the ones before the pack: the features keep their
+    temporary ids, and the undo record looks each one up by its shape, as it
+    did before. A FlatGeobuf file is written again in the order of its
+    spatial index at a save that adds features (:func:`sorts_on_save`), and
+    the fids the commit lists are the ones before that (measured on 3.22,
+    3.40 and 4.4): the same holds there at every save. The features of a
+    GeoJSON file can carry "id" members, which QGIS reads as their fids
+    (:func:`keeps_file_ids`), while the commit lists the first add at the
+    number of features before it and each next add one higher: with ids 1,
+    2 and 3 it lists the add at 3, which is the third feature's, and QGIS
+    reads the add at 4 (measured on 4.4). There a feature takes the fid
+    listed for it only when the feature read back at that fid agrees with it
+    the same way; otherwise it keeps its temporary id, and the undo record
+    looks it up by its shape.
+
+    A save the user made with Save Layer Edits, which keeps the layer in edit
+    mode, leaves the records of the features it deleted in a shapefile, and
+    QGIS packs the file once editing stops (measured on 3.40 and 4.4; QGIS
+    3.22 packs it at that save): a commit here that ends such a session
+    packs the file after it listed its adds, so the fids listed are the ones
+    before the pack. So when ``opened`` is False, a session the caller did
+    not open itself, a feature takes the fid listed for it in a shapefile
+    only when the feature read back at that fid has its geometry, once both
+    are made multi and 2D (:func:`_same_saved`); otherwise it keeps its
+    temporary id, and the undo record looks it up by its shape. A session
+    the caller opened itself (``opened`` True) held no earlier save, so
+    nothing waits to be packed, and nothing is read back.
     """
     try:
         buffer = layer.editBuffer()
         pending = sorted(buffer.addedFeatures(), reverse=True) if buffer is not None else []
+        packed = bool(buffer is not None and buffer.deletedFeatureIds()) and packs_on_save(layer)
+        packed = packed or sorts_on_save(layer)
         signal = layer.committedFeaturesAdded
     except (AttributeError, RuntimeError) as exc:
         # Not a vector layer, or its C++ object is gone: check_commit says so.
@@ -361,13 +391,176 @@ def commit_and_take_ids(layer, features, errors, what=None) -> bool:
         committed = check_commit(layer, errors, what)
     finally:
         signal.disconnect(took)
-    if committed:
-        _take_saved_ids(features, pending, saved)
+    if committed and not packed:
+        waits = packs_on_save(layer) and not opened
+        stored = _read_back(layer, saved, what) if waits or keeps_file_ids(layer) else None
+        _take_saved_ids(features, pending, saved, stored, loose=waits)
     return committed
 
 
-def _take_saved_ids(features, pending, saved) -> None:
-    """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``."""
+def packs_on_save(layer) -> bool:
+    """True when a save that deletes features gives ``layer``'s later features other fids: an OGR shapefile, which
+    the save packs then."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "ESRI Shapefile"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def pack_pending(layer, low) -> bool:
+    """True when ``layer`` is a shapefile that still holds the records of features a save deleted, which QGIS packs
+    only once editing stops after a save with Save Layer Edits (measured on 3.40 and 4.4). ``low`` is the lowest fid
+    such a save deleted: the file's DBF marks its record ``low`` deleted until the pack, which gives that record to a
+    later feature or ends the file before it, so the DBF's header and that record's first byte are read
+    (:func:`_dbf_record_deleted`). Where that DBF cannot be read, the data provider counts more features than it
+    reads, or, with a filter on the layer, where it counts only the features that pass it, the mark of every record
+    is read (:func:`_dbf_marks_deleted`). A shapefile in a zip file (.shz, .shp.zip) has no DBF file to read, and
+    QGIS 3.40 and 4.4 read it as it was before such a save until editing stops, the features the save deleted
+    included: there the answer is False at the save that deleted features, so the places FiberQ Undo recorded at
+    the lowest fid deleted or above are dropped at that save, and FiberQ Undo refuses them rather than guess which
+    feature holds them now."""
+    if not packs_on_save(layer):
+        return False
+    try:
+        from qgis.core import QgsFeatureRequest
+        provider = layer.dataProvider()
+        uri = provider.dataSourceUri()
+        marked = _dbf_record_deleted(uri, low, provider)
+        if marked is not None:
+            return marked
+        if provider.subsetString():
+            return _dbf_marks_deleted(uri)
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.Flag.NoGeometry).setNoAttributes()
+        return int(provider.featureCount()) > sum(1 for _feature in provider.getFeatures(request))
+    except (AttributeError, RuntimeError) as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", layer, describe(exc))
+        return False
+
+
+def _dbf_file(uri, provider=None):
+    """The DBF file of the shapefile ``uri``: beside its .shp file, or, for a shapefile opened through its folder,
+    the one of the layer's name in that folder; None when there is none. A folder opened by a layer's index
+    ("<folder>|layerid=N"), or alone, which opens its layer of index 0, names no layer: there the entry of that
+    index in the list of layers of ``provider``, the layer's data provider, gives the name, every field between the
+    index and the last four, as QGIS writes a name that holds the list's separator as it is."""
+    import os
+    from qgis.core import QgsProviderRegistry
+    parts = QgsProviderRegistry.instance().decodeUri("ogr", str(uri))
+    path = parts.get("path") or str(uri).split("|")[0]
+    layer_name = parts.get("layerName")
+    if os.path.isdir(path) and not layer_name and provider is not None:
+        from qgis.core import QgsDataProvider
+        try:
+            index = str(int(parts.get("layerId")))
+        except (TypeError, ValueError):
+            index = "0"
+        separator = QgsDataProvider.sublayerSeparator()
+        for entry in provider.subLayers():
+            # index, name, feature count, geometry type, geometry column, driver: a name may hold the separator
+            fields = entry.split(separator)
+            if len(fields) >= 6 and fields[0] == index:
+                layer_name = separator.join(fields[1:-4])
+                break
+    if os.path.isdir(path) and layer_name:
+        stem = os.path.join(path, layer_name)
+    elif path.lower().endswith(".shp"):
+        stem = path[:-4]
+    else:
+        return None
+    names = [name for name in (stem + ".dbf", stem + ".DBF") if os.path.isfile(name)]
+    return names[0] if names else None
+
+
+def _dbf_record_deleted(uri, fid, provider=None):
+    """True when the DBF file of the shapefile ``uri`` marks its record ``fid`` deleted, False when it marks it a
+    feature's or holds no such record: its header and that record's first byte read. None when there is no such
+    file to read (:func:`_dbf_file`, which ``provider``, the layer's data provider, helps find)."""
+    import struct
+    name = _dbf_file(uri, provider)
+    if name is None:
+        return None
+    try:
+        with open(name, "rb") as handle:
+            head = handle.read(12)
+            if len(head) < 12:
+                return None
+            records, start, size = struct.unpack("<IHH", head[4:12])
+            if fid < 0 or fid >= records or size <= 0:
+                return False
+            handle.seek(start + fid * size)
+            return handle.read(1) == b"*"
+    except OSError as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", name, describe(exc))
+        return None
+
+
+def _dbf_marks_deleted(uri) -> bool:
+    """True when the DBF file of the shapefile ``uri`` marks a record deleted, as it marks each record a save deleted
+    until QGIS packs the file (measured on 3.22, 3.40 and 4.4): read from the file itself, its header and the first
+    byte of each record. False, with a warning, when there is no such file to read."""
+    import os
+    import struct
+    path = str(uri).split("|")[0]
+    stem = path[:-4] if path.lower().endswith(".shp") else path
+    names = [name for name in (stem + ".dbf", stem + ".DBF") if os.path.isfile(name)]
+    if not names:
+        logger.warning("found no DBF file beside %s to read whether it waits for its pack", path)
+        return False
+    try:
+        with open(names[0], "rb") as handle:
+            head = handle.read(12)
+            records, start, size = struct.unpack("<IHH", head[4:12]) if len(head) == 12 else (0, 0, 0)
+            handle.seek(start)
+            while records > 0 and size > 0:
+                chunk = handle.read(size * min(records, 4096))
+                if b"*" in chunk[::size]:
+                    return True
+                if len(chunk) < size:
+                    break
+                records -= len(chunk) // size
+            return False
+    except OSError as exc:
+        logger.warning("could not read whether %s waits for its pack: %s", names[0], describe(exc))
+        return False
+
+
+def sorts_on_save(layer) -> bool:
+    """True when a save that adds or deletes features, or changes a geometry, can give ``layer``'s features other
+    fids, whatever else it holds: an OGR FlatGeobuf file, written again in the order of its spatial index then."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "FlatGeobuf"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def keeps_file_ids(layer) -> bool:
+    """True when ``layer``'s features can be read under ids its file gives them, which the fids a commit lists for
+    its adds need not follow: an OGR GeoJSON file, whose features can carry "id" members."""
+    try:
+        provider = layer.dataProvider()
+        return provider is not None and provider.name() == "ogr" and provider.storageType() == "GeoJSON"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _read_back(layer, saved, what):
+    """The features ``layer`` holds at the fids ``saved`` lists, by fid; none when it cannot read them."""
+    from qgis.core import QgsFeatureRequest
+    try:
+        request = QgsFeatureRequest().setFilterFids([row.id() for row in saved])
+        return {feature.id(): feature for feature in layer.getFeatures(request)}
+    except (AttributeError, RuntimeError) as exc:
+        logger.warning("could not read back the features %s saved; the undo record looks them up: %s", what,
+                       describe(exc))
+        return {}
+
+
+def _take_saved_ids(features, pending, saved, stored=None, loose=False) -> None:
+    """Give each of ``features`` the fid ``saved`` lists at its temporary id's place in ``pending``; when ``stored``
+    holds the features read back at those fids, only where the one read back agrees with it too: with ``loose``,
+    a shapefile's, by :func:`_same_saved`."""
     if len(saved) != len(pending):
         # In an automatic transaction group nothing is listed, and each
         # feature already carries its saved fid: nothing to say then.
@@ -378,8 +571,27 @@ def _take_saved_ids(features, pending, saved) -> None:
     by_temporary_id = dict(zip(pending, saved))
     for feature in features:
         row = by_temporary_id.get(feature.id())
-        if row is not None and _same_feature(feature, row):
-            feature.setId(row.id())
+        if row is None or not _same_feature(feature, row):
+            continue
+        same = _same_saved if loose else _same_feature
+        if stored is not None and (row.id() not in stored or not same(feature, stored[row.id()])):
+            continue
+        feature.setId(row.id())
+
+
+def _same_saved(feature, row) -> bool:
+    """True when ``row``, read back from a shapefile at the fid the commit listed for ``feature``, has its geometry
+    once both are made multi and 2D: a shapefile reads a line back as a multi line, and one with z values stores a
+    2D add with z 0 (z and m values are dropped)."""
+    from qgis.core import QgsGeometry
+    from .compat import geometries_equal
+    mine, theirs = QgsGeometry(feature.geometry()), QgsGeometry(row.geometry())
+    for geometry in (mine, theirs):
+        geometry.convertToMultiType()
+        if not geometry.isEmpty():
+            geometry.get().dropZValue()
+            geometry.get().dropMValue()
+    return geometries_equal(mine, theirs)
 
 
 def _same_feature(feature, row) -> bool:
@@ -569,8 +781,8 @@ def add_and_save(layer, features, errors, what=None, save_open_session=True) -> 
         return False
     if was_editing and not save_open_session:
         return True
-    return commit_and_take_ids(layer, features, errors, what)
+    return commit_and_take_ids(layer, features, errors, what, opened=not was_editing)
 
 
 __all__ = ['OperationErrors', 'add_and_save', 'add_columns', 'check_commit', 'commit_and_take_ids', 'describe',
-           'report_error']
+           'pack_pending', 'packs_on_save', 'report_error', 'sorts_on_save']
