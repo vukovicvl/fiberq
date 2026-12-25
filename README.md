@@ -27,6 +27,8 @@ Built for telecommunications engineers, network planners and GIS professionals.
 <img src="assets/fiberq-optical-schematic-ultrasharp-scaled.png" alt="FiberQ network design in QGIS" width="50%" />
 <img src="assets/fiberq_network_design_1.webp" alt="FiberQ network design in QGIS" width="50%" />
 <img src="assets/vaildation panel.png" alt="FiberQ network design in QGIS" width="50%" />
+<img src="assets/bom report 1.png" alt="FiberQ network design in QGIS" width="50%" />
+<img src="assets/bom report 2.png" alt="FiberQ network design in QGIS" width="50%" />
 
 </div>
 
