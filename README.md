@@ -26,7 +26,7 @@ Built for telecommunications engineers, network planners and GIS professionals.
 **Windows · Linux · macOS | QGIS desktop**
 
 <!-- Replace the path below with an actual FiberQ application screenshot. -->
-<img src="[assets/fiberq_network_design_1.webp]" alt="FiberQ network design in QGIS" width="100%" />
+<img src="assets/fiberq_network_design_1.webp" alt="FiberQ network design in QGIS" width="100%" />
 
 </div>
 
