@@ -36,6 +36,7 @@ Built for telecommunications engineers, network planners and GIS professionals.
   </tr>
   <tr>
   <td width="50%"><img src="assets/vaildation panel.png" alt="FiberQ network design" width="100%" /></td>
+    <td width="50%"><img src="assets/boom 3.png" alt="FiberQ network design" width="100%" /></td>
   </tr>
 </table>
 
