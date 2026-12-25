@@ -28,7 +28,7 @@ Built for telecommunications engineers, network planners and GIS professionals.
 <table>
   <tr>
     <td width="50%"><img src="assets/fiberq-optical-schematic-ultrasharp-scaled.png" alt="FiberQ optical schematic" width="100%" /></td>
-    <td width="50%"><img src="assets/bom report 1.png" alt="FiberQ BOM report summary" width="100%" /></td>
+    <td width="50%"><img src="assets/preview map.png" alt="FiberQ BOM report summary" width="100%" /></td>
   </tr>
   <tr>
     <td width="50%"><img src="assets/fiberq_network_design_1.webp" alt="FiberQ network design in QGIS" width="100%" /></td>
