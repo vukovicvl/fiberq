@@ -1,7 +1,7 @@
 <div align="center">
 
 <!-- Replace the path below with the actual repository logo path. -->
-<img src="assets/fiberq-logo.png" alt="FiberQ logo" width="150" />
+<img src="assets/fiberq_logo_transparent.png" alt="FiberQ logo" width="150" />
 
 # FiberQ
 
