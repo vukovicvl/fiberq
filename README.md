@@ -1,6 +1,6 @@
 <div align="center">
 
-# FiberQ FTTH & GPON NETWORK DESIGN TOOL
+# FiberQ - FTTH & GPON NETWORK DESIGN TOOL
 
 **Free and open-source QGIS plugin for fiber optic network design.**
 
