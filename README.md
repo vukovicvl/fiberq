@@ -1,9 +1,6 @@
 <div align="center">
 
-<!-- Replace the path below with the actual repository logo path. -->
-<img src="assets/fiberq_github_avatar_icon_1024.png" alt="FiberQ logo" width="150" />
-
-# FiberQ
+# FiberQ FTTH & GPON NETWORK DESIGN TOOL
 
 **Free and open-source QGIS plugin for fiber optic network design.**
 
